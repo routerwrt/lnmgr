@@ -1,96 +1,123 @@
-#include "config.h"
+#define JSMN_HEADER
+#include "json/jsmn.h"
 
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define JSMN_HEADER
-#include "json/jsmn.h"
+#include "features/features.h"
+#include "config_helper.h"
+#include "config.h"
 
-static int jsoneq(const char *js, const jsmntok_t *t, const char *s)
+
+void node_tmp_add_feature(struct node_tmp *n,
+                          struct node_feature *f)
 {
-    size_t n = (size_t)(t->end - t->start);
-    return (t->type == JSMN_STRING &&
-            strlen(s) == n &&
-            strncmp(js + t->start, s, n) == 0) ? 0 : -1;
+    f->next = n->features;
+    n->features = f;
 }
 
-static char *tok_strdup(const char *js, const jsmntok_t *t)
+int parse_vlan_array(const char *js,
+                     const jsmntok_t *toks,
+                     int *idx,
+                     struct l2_vlan_tmp **out)
 {
-    size_t n = (size_t)(t->end - t->start);
-    char *s = calloc(1, n + 1);
-    if (!s)
-        return NULL;
+    const jsmntok_t *a = &toks[*idx];
+    if (a->type != JSMN_ARRAY)
+        return -EINVAL;
 
-    memcpy(s, js + t->start, n);
-    s[n] = '\0';
-    return s;
-}
+    struct l2_vlan_tmp *head = NULL;
 
-static int tok_int(const char *js, const jsmntok_t *t, int *out)
-{
-    if (t->type != JSMN_PRIMITIVE)
-        return -1;
+    int count = a->size;
+    int i = *idx + 1;
 
-    char *tmp = tok_strdup(js, t);
-    if (!tmp)
-        return -1;
+    for (int n = 0; n < count; n++) {
+        const jsmntok_t *o = &toks[i];
+        if (o->type != JSMN_OBJECT)
+            goto fail;
 
-    char *end = NULL;
-    long v = strtol(tmp, &end, 10);
-    int ok = (end && *end == '\0');
-    free(tmp);
-    if (!ok)
-        return -1;
-    *out = (int)v;
-    return 0;
-}
+        struct l2_vlan_tmp *v = calloc(1, sizeof(*v));
+        if (!v)
+            goto fail;
 
-static int tok_bool(const char *js, const jsmntok_t *t, int *out)
-{
-    if (t->type != JSMN_PRIMITIVE)
-        return -1;
-    int n = t->end - t->start;
-    const char *p = js + t->start;
-    if (n == 4 && strncmp(p, "true", 4) == 0) {
-        *out = 1;
-        return 0;
-    }
-    if (n == 5 && strncmp(p, "false", 5) == 0) {
-        *out = 0;
-        return 0;
-    }
-    return -1;
-}
+        int pairs = o->size;
+        i++;
 
-/* Skip a token (and all its children) and return next index */
-static int tok_skip(const jsmntok_t *toks, int i)
-{
-    int j = i;
-    switch (toks[j].type) {
-    case JSMN_PRIMITIVE:
-    case JSMN_STRING:
-        return j + 1;
-    case JSMN_ARRAY: {
-        int count = toks[j].size;
-        j++;
-        for (int k = 0; k < count; k++)
-            j = tok_skip(toks, j);
-        return j;
-    }
-    case JSMN_OBJECT: {
-        int count = toks[j].size; /* number of key/value pairs */
-        j++;
-        for (int k = 0; k < count; k++) {
-            j = tok_skip(toks, j); /* key */
-            j = tok_skip(toks, j); /* value */
+        for (int p = 0; p < pairs; p++) {
+            const jsmntok_t *k = &toks[i++];
+            const jsmntok_t *val = &toks[i];
+
+            if (jsoneq(js, k, "vid") == 0) {
+                int vid;
+
+                if (tok_int(js, val, &vid) < 0)
+                    goto fail;
+
+                if (vid < 1 || vid > 4094)
+                    goto fail;
+
+                v->vid = (uint16_t)vid;
+            } else if (jsoneq(js, k, "tagged") == 0) {
+                if (tok_bool(js, val, (int *)&v->tagged) < 0)
+                    goto fail;
+            } else if (jsoneq(js, k, "pvid") == 0) {
+                if (tok_bool(js, val, (int *)&v->pvid) < 0)
+                    goto fail;
+            } else {
+                goto fail;
+            }
+
+            i = tok_skip(toks, i);
         }
-        return j;
+
+        v->next = head;
+        head = v;
     }
-    default:
-        return j + 1;
+
+    *out = head;
+    *idx = tok_skip(toks, *idx);
+    return 0;
+
+fail:
+    free_l2_vlan_tmp(head);
+    return -EINVAL;
+}
+
+void free_l2_vlan_tmp(struct l2_vlan_tmp *v)
+{
+    while (v) {
+        struct l2_vlan_tmp *n = v->next;
+        free(v);
+        v = n;
     }
+}
+
+void node_tmp_free(struct node_tmp *n)
+{
+    if (!n)
+        return;
+
+    free(n->id);
+    free(n->master_id);
+
+    for (int i = 0; i < n->signals_n; i++)
+        free(n->signals[i]);
+    free(n->signals);
+
+    for (int i = 0; i < n->requires_n; i++)
+        free(n->requires[i]);
+    free(n->requires);
+
+    /* NEW: free features */
+    struct node_feature *f = n->features;
+    while (f) {
+        struct node_feature *next = f->next;
+        free(f); /* feature-specific data already owned by feature */
+        f = next;
+    }
+
+    memset(n, 0, sizeof(*n));
 }
 
 static int parse_kind(const char *s,
@@ -106,22 +133,6 @@ static int parse_kind(const char *s,
     *kind = d->kind;
     *type = d->type;
     return 0;
-}
-
-static void node_tmp_free(struct node_tmp *n)
-{
-    if (!n)
-        return;
-    free(n->id);
-    for (int i = 0; i < n->signals_n; i++)
-        free(n->signals[i]);
- 
-    free(n->signals);
-    for (int i = 0; i < n->requires_n; i++)
-        free(n->requires[i]);
-
-    free(n->requires);
-    memset(n, 0, sizeof(*n));
 }
 
 static int parse_string_array(const char *js, const jsmntok_t *toks, int *i,
@@ -161,126 +172,138 @@ static int parse_string_array(const char *js, const jsmntok_t *toks, int *i,
     return 0;
 }
 
-static int parse_node_object(const char *js, const jsmntok_t *toks, int *i,
-                             struct node_tmp *out)
+static int parse_feature(const char *js,
+              const jsmntok_t *toks,
+              int *idx,
+              struct node_tmp *n)
+{
+    char key[64];
+    const jsmntok_t *k = &toks[*idx - 1];
+
+    tok_strncpy(js, k, key, sizeof(key));
+
+    const struct node_feature_ops *ops =
+        node_feature_ops_lookup_name(key);
+
+    if (!ops || !ops->parse)
+        return -EINVAL;
+
+    return ops->parse(js, toks, idx, n);
+}
+
+static int parse_node_object(const char *js,
+                  const jsmntok_t *toks,
+                  int *i,
+                  struct node_tmp *out)
 {
     const jsmntok_t *o = &toks[*i];
     if (o->type != JSMN_OBJECT)
-        return -1;
+        return -EINVAL;
 
     struct node_tmp n = {0};
-    n.enabled = 0;
-    n.auto_up = 0;
+    n.enabled  = 0;
+    n.auto_up  = 0;
+    n.have_kind = 0;
 
     int pairs = o->size;
     int idx = *i + 1;
 
     for (int p = 0; p < pairs; p++) {
+
         const jsmntok_t *k = &toks[idx++];
         const jsmntok_t *v = &toks[idx];
 
         if (k->type != JSMN_STRING) {
-                node_tmp_free(&n);
-                return -1;
+            node_tmp_free(&n);
+            return -EINVAL;
         }
 
+        /* ---------- core fields ---------- */
+
         if (jsoneq(js, k, "id") == 0) {
-            if (v->type != JSMN_STRING) {
-                node_tmp_free(&n);
-                return -1;
-            }
+            if (v->type != JSMN_STRING) goto fail;
+
             n.id = tok_strdup(js, v);
-            if (!n.id) {
-                node_tmp_free(&n);
-                return -1;
-            }
+            if (!n.id) goto fail;
+
             idx = tok_skip(toks, idx);
             continue;
         }
 
-         if (jsoneq(js, k, "type") == 0) {
-            if (v->type != JSMN_STRING) {
-                node_tmp_free(&n);
-                return -1;
-            }
+        if (jsoneq(js, k, "type") == 0) {
+            if (v->type != JSMN_STRING) goto fail;
 
             char *ts = tok_strdup(js, v);
-            if (!ts) {
-                node_tmp_free(&n);
-                return -1;
-            }
+            if (!ts) goto fail;
 
             int rc = parse_kind(ts, &n.kind, &n.type);
             free(ts);
 
-            if (rc < 0) {
-                node_tmp_free(&n);
-                return -1;
-            }
+            if (rc < 0) goto fail;
 
             n.have_kind = 1;
-
             idx = tok_skip(toks, idx);
             continue;
         }
 
         if (jsoneq(js, k, "enabled") == 0) {
-            int b = 0;
-            if (tok_bool(js, v, &b) < 0) {
-                node_tmp_free(&n);
-                return -1;
-            }
+            int b;
+            if (tok_bool(js, v, &b) < 0) goto fail;
+
             n.enabled = b;
             idx = tok_skip(toks, idx);
             continue;
         }
 
         if (jsoneq(js, k, "auto") == 0) {
-            int b = 0;
-            if (tok_bool(js, v, &b) < 0) {
-                node_tmp_free(&n);
-                return -1;
-            }
+            int b;
+            if (tok_bool(js, v, &b) < 0) goto fail;
+
             n.auto_up = b;
             idx = tok_skip(toks, idx);
             continue;
         }
 
         if (jsoneq(js, k, "signals") == 0) {
-            if (parse_string_array(js, toks, &idx, &n.signals, &n.signals_n) < 0) {
-                node_tmp_free(&n);
-                return -1;
-            }
+            if (parse_string_array(js, toks,
+                                   &idx,
+                                   &n.signals,
+                                   &n.signals_n) < 0)
+                goto fail;
             continue;
         }
 
         if (jsoneq(js, k, "requires") == 0) {
-            if (parse_string_array(js, toks, &idx, &n.requires, &n.requires_n) < 0) {
-                node_tmp_free(&n);
-                return -1;
-            }
+            if (parse_string_array(js, toks,
+                                   &idx,
+                                   &n.requires,
+                                   &n.requires_n) < 0)
+                goto fail;
             continue;
         }
 
-        /* Unknown key: strict */
-        node_tmp_free(&n);
-        return -1;
+        /* ---------- feature dispatch ---------- */
+
+        if (parse_feature(js, toks, &idx, &n) < 0)
+                goto fail;
+        continue;
+
+        /* ---------- unknown key ---------- */
+        goto fail;
     }
 
-    /* required fields */
-    if (!n.id) {
-        node_tmp_free(&n);
-        return -1;
-    }
-    /* type must have been set by parse_type; default is 0 which equals NODE_DEVICE,
-       so we must require explicit "type" to avoid silent surprises. */
-    /* We detect it by requiring the "type" key to have been present; easiest is to
-       enforce by checking that "type" was parsed: but we didn't store that boolean.
-       Quick strictness: require that the JSON contains "type" by adding a flag. */
+    /* ---------- required fields ---------- */
+
+    if (!n.id || !n.have_kind)
+        goto fail;
 
     *out = n;
     *i = idx;
     return 0;
+
+fail:
+    node_tmp_free(&n);
+    return -EINVAL;
 }
 
 /* Read file into memory */

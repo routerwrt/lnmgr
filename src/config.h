@@ -5,6 +5,17 @@
 #include <stdint.h>
 
 #include "graph.h"
+#include "node.h"   /* for struct node_feature */
+
+/* jsmn.h: declarations-only in headers */
+#ifndef JSMN_HEADER
+#define JSMN_HEADER
+#include "json/jsmn.h"
+#undef JSMN_HEADER
+#else
+#include "json/jsmn.h"
+#endif
+
 
 struct l2_vlan_tmp {
     uint16_t vid;
@@ -16,7 +27,7 @@ struct l2_vlan_tmp {
 struct node_tmp {
     char *id;
     node_kind_t     kind;
-    node_type_t     type;   /* derived from kind */
+    node_type_t     type;
     int             have_kind;
     int             enabled;
     int             auto_up;
@@ -27,15 +38,27 @@ struct node_tmp {
     char            **requires;
     int             requires_n;
 
-    /* NEW: topology */
-    char            *master_id; /* "bridge": "br-lan" */
+    /* Topology intent */
+    char            *master_id;
 
-    /* NEW: VLAN intent */
-    struct l2_vlan_tmp *vlans;
+    /* Feature intent (parsed, unresolved) */
+    struct node_feature *features;
 
     struct node     *gn;
 };
 
 int config_load_file(struct graph *g, const char *path);
+
+void node_tmp_add_feature(struct node_tmp *n,
+                          struct node_feature *f);
+
+int parse_vlan_array(const char *js,
+                     const jsmntok_t *toks,
+                     int *idx,
+                     struct l2_vlan_tmp **out);
+
+void free_l2_vlan_tmp(struct l2_vlan_tmp *v);
+
+void node_tmp_free(struct node_tmp *n);
 
 #endif
