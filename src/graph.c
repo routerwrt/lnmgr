@@ -8,6 +8,10 @@
 #include "actions.h"
 #include "enum_str.h"
 
+#include "features/features.h"
+#include "features/features_master.h"
+#include "features/features_bridge.h"
+#include "features/features_bridge_port.h"
 
 static struct signal *find_signal(struct node *n, const char *name)
 {
@@ -329,7 +333,7 @@ static int graph_features_validate(struct graph *g)
         for (struct node_feature *f = n->features; f; f = f->next) {
 
             const struct node_feature_ops *ops =
-                node_feature_ops_lookup(f->type);
+                node_feature_ops_lookup_type(f->type);
 
             if (!ops) {
                 graph_error(g, n,
@@ -351,7 +355,7 @@ static int graph_features_resolve(struct graph *g)
     for (struct node *n = g->nodes; n; n = n->next) {
         for (struct node_feature *f = n->features; f; f = f->next) {
             const struct node_feature_ops *ops =
-                node_feature_ops_lookup(f->type);
+                node_feature_ops_lookup_type(f->type);
 
             if (!ops || !ops->resolve)
                 continue;
@@ -368,7 +372,7 @@ static int graph_features_cap_check(struct graph *g)
     for (struct node *n = g->nodes; n; n = n->next) {
         for (struct node_feature *f = n->features; f; f = f->next) {
             const struct node_feature_ops *ops =
-                node_feature_ops_lookup(f->type);
+                node_feature_ops_lookup_type(f->type);
 
             if (!ops || !ops->cap_check)
                 continue;
@@ -766,16 +770,14 @@ vlan_inherit_from_bridge(struct node *port, struct node *bridge)
 
 static int
 vlan_apply_port_overrides(struct node *port,
-                          struct feat_bridge_port *bp,
-                          struct node *bridge)
+                          struct l2_vlan *port_vlans)
 {
-    (void)bridge;
-    
-    for (struct l2_vlan *pv = bp->vlans; pv; pv = pv->next) {
+    for (struct l2_vlan *pv = port_vlans; pv; pv = pv->next) {
 
-        struct l2_vlan *v = vlan_find(port->topo.vlans, pv->vid);
+        struct l2_vlan *v =
+            vlan_find(port->topo.vlans, pv->vid);
         if (!v)
-            return FAIL_TOPOLOGY;   /* port introduces unknown VLAN */
+            return FAIL_TOPOLOGY;
 
         v->tagged = pv->tagged;
         v->pvid   = pv->pvid;
@@ -835,7 +837,7 @@ static int graph_resolve_vlans(struct graph *g)
         if (r) return r;
 
         if (bp) {
-            r = vlan_apply_port_overrides(n, bp, br);
+            r = vlan_apply_port_overrides(n, n->topo.vlans);
             if (r) return r;
         }
 

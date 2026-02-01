@@ -117,31 +117,6 @@ struct l2_vlan {
     struct l2_vlan *next;
 };
 
-struct feat_master {
-    struct node_feature base;
-
-    /* config intent: the master node id */
-    char *master_id;
-
-    /* resolved pointer after graph build (optional) */
-    struct node *master;
-};
-
-struct feat_bridge {
-    struct node_feature base;
-
-    /* vlan filtering + default behavior (you can add knobs later) */
-    bool vlan_filtering;        /* default true for vlan-aware */
-    struct l2_vlan *vlans;      /* bridge-wide allowed VLANs / membership */
-};
-
-struct feat_bridge_port {
-    struct node_feature base;
-
-    /* per-port membership within the master bridge */
-    struct l2_vlan *vlans;      /* tagged/untagged/pvid per VID */
-};
-
 struct feat_vlan_domain {
     struct node_feature base;
 
@@ -166,23 +141,6 @@ struct feat_dsa_port {
 };
 
 #define FEAT_CAST(_p, _type) ((struct _type *)(_p))
-
-struct node_feature_ops {
-    node_feature_type_t type;
-    const char         *name;
-
-    int (*validate)(struct graph *g,
-                    struct node *n,
-                    struct node_feature *f);
-
-    int (*resolve)(struct graph *g,
-                   struct node *n,
-                   struct node_feature *f);
-
-    int (*cap_check)(struct graph *g,
-                     struct node *n,
-                     struct node_feature *f);
-};
 
 struct node_topology {
     /* Master/slave (generic) */
@@ -218,11 +176,8 @@ typedef enum {
 
 /* ---------- lookup API ---------- */
 
-struct node_feature *
-node_feature_find(struct node *n, node_feature_type_t type);
-
-const struct node_feature_ops *
-node_feature_ops_lookup(node_feature_type_t type);
+struct node_feature *node_feature_find(struct node *n,
+                                node_feature_type_t type);
 
 const struct node_kind_desc *node_kind_lookup(node_kind_t kind);
 
@@ -231,6 +186,5 @@ const struct node_kind_desc *node_kind_lookup_name(const char *name);
 void node_on_present(struct node *n);
 
 void node_on_absent(struct node *n);
-
 
 #endif /* LNMGR_NODE_H */

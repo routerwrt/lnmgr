@@ -4,6 +4,11 @@
 #include "kernel/kernel_link.h"
 #include "kernel/kernel_bridge.h"
 
+#include "features/features_master.h"
+#include "features/features_bridge.h"
+#include "features/features_bridge_port.h"
+
+
 /* ---- DEVICE ---- */
 
 static action_result_t device_activate(struct node *n)

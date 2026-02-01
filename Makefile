@@ -31,12 +31,14 @@ all: lnmgrd lnmgr
 # Daemon
 # -----------------------------
 
+
 SRC = \
     src/lnmgrd.c \
     src/node.c \
     src/graph.c \
     src/actions.c \
     src/lnmgr_status.c \
+    src/config_helper.c \
     src/config.c \
     src/socket.c \
     src/json/jsmn_impl.c \
@@ -44,8 +46,11 @@ SRC = \
     src/signal/signal_netlink.c \
     src/signal/signal_nl80211.c \
     src/kernel/kernel_link.c \
-    src/kernel/kernel_bridge.c
-
+    src/kernel/kernel_bridge.c \
+    src/features/features.c \
+    src/features/features_master.c \
+    src/features/features_bridge.c \
+    src/features/features_bridge_port.c
 
 DAEMON_OBJ = $(SRC:.c=.daemon.o)
 
