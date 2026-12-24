@@ -17,7 +17,7 @@ bridge_materialize(struct node *n)
         return ACTION_OK;
 
     /* Idempotent: create if missing */
-    if (kernel_bridge_create(n->id) < 0)
+    if (kernel_bridge_create(n->id, n->topo.vlan_filtering) < 0)
         return ACTION_FAIL;
 
     return ACTION_OK;
@@ -33,9 +33,10 @@ bridge_activate(struct node *n)
         DPRINTF("bridge %s not materialized yet\n", n->id);
         return ACTION_FAIL;
     }
-    /* VLAN filtering is a policy */
-    if (n->topo.vlan_filtering) {
-        if (kernel_bridge_set_vlan_filtering(n->id, true) < 0)
+    /* Bridge-local (self) membership, before bringing the bridge up. */
+    for (struct l2_vlan *v = n->topo.vlans; v; v = v->next) {
+        if (kernel_bridge_vlan_add(n->id, v->vid, v->untagged,
+                                   v->pvid, true) < 0)
             return ACTION_FAIL;
     }
 

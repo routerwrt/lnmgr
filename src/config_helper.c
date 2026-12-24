@@ -118,11 +118,17 @@ struct l2_vlan *l2_vlan_from_tmp(struct l2_vlan_tmp *t)
 
     for (; t; t = t->next) {
         struct l2_vlan *v = calloc(1, sizeof(*v));
-        if (!v)
+        if (!v) {
+            while (head) {
+                v = head;
+                head = head->next;
+                free(v);
+            }
             return NULL;
+        }
 
-        v->vid    = t->vid;
-        v->tagged = t->tagged;
+        v->vid      = t->vid;
+        v->untagged = t->untagged;
         v->pvid   = t->pvid;
 
         v->next = head;

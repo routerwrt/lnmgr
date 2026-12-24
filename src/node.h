@@ -112,9 +112,8 @@ struct node_feature {
 
 struct l2_vlan {
     uint16_t vid;        /* 1..4094 */
-    bool     tagged;     /* false => untagged */
+    bool     untagged;   /* egress untagged */
     bool     pvid;       /* ingress default VLAN */
-    bool     inherited;   /* true if inherited from bridge */
     struct l2_vlan *next;
 };
 
@@ -151,7 +150,7 @@ struct node_topology {
     bool vlan_filtering;
 
     /* VLANs (resolved intent) */
-    struct l2_vlan *vlans;      /* bridge-wide or per-port */
+    struct l2_vlan *vlans;      /* bridge self or per-port membership */
 };
 
 /* ---------- descriptor ---------- */

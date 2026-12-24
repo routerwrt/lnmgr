@@ -19,7 +19,7 @@
 
 struct l2_vlan_tmp {
     uint16_t vid;
-    bool tagged;
+    bool untagged;
     bool pvid;
     struct l2_vlan_tmp *next;
 };

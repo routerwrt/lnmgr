@@ -26,6 +26,8 @@ static int feat_bridge_parse(const char *js,
 
     fb->base.type = FEAT_BRIDGE;
 
+    bool have_vlans = false;
+    bool have_filtering = false;
     int pairs = obj->size;
     int i = *idx + 1;
 
@@ -37,12 +39,23 @@ static int feat_bridge_parse(const char *js,
             goto fail;
 
         if (jsoneq(js, k, "vlans") == 0) {
-            if (v->type != JSMN_ARRAY)
+            if (have_vlans || v->type != JSMN_ARRAY)
                 goto fail;
+            have_vlans = true;
 
             if (parse_vlan_array(js, toks, &i, &fb->vlans) < 0)
                 goto fail;
 
+            continue;
+        }
+
+        if (jsoneq(js, k, "vlan_filtering") == 0) {
+            int enable;
+            if (have_filtering || tok_bool(js, v, &enable) < 0)
+                goto fail;
+            have_filtering = true;
+            fb->vlan_filtering = enable;
+            i++;
             continue;
         }
 
@@ -65,6 +78,8 @@ static int feat_bridge_validate(struct graph *g,
                                 struct node_feature *f)
 {
     (void)g;
+    if (node_feature_find(n, FEAT_BRIDGE) != f)
+        return FAIL_TOPOLOGY;
     if (n->kind != KIND_L2_BRIDGE)
         return FAIL_TOPOLOGY;
 
@@ -101,10 +116,14 @@ static int feat_bridge_resolve(struct graph *g,
     (void)g;
     struct feat_bridge *fb = (struct feat_bridge *)f;
 
-    /* Convert config-time VLAN intent into runtime VLAN state */
-    n->topo.vlans = l2_vlan_from_tmp(fb->vlans);
-    if (!n->topo.vlans && fb->vlans)
-        return -ENOMEM;
+    n->topo.vlan_filtering = fb->vlan_filtering;
+
+    /* Convert config-time VLAN intent into resolved membership */
+    if (fb->vlans) {
+        n->topo.vlans = l2_vlan_from_tmp(fb->vlans);
+        if (!n->topo.vlans)
+            return -ENOMEM;
+    }
 
     /* Config intent is no longer needed after resolve */
     free_l2_vlan_tmp(fb->vlans);

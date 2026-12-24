@@ -26,6 +26,7 @@ static int feat_bridge_port_parse(const char *js,
 
     bp->base.type = FEAT_BRIDGE_PORT;
 
+    bool have_vlans = false;
     int pairs = obj->size;
     int i = *idx + 1;
 
@@ -37,8 +38,9 @@ static int feat_bridge_port_parse(const char *js,
             goto fail;
 
         if (jsoneq(js, k, "vlans") == 0) {
-            if (v->type != JSMN_ARRAY)
+            if (have_vlans || v->type != JSMN_ARRAY)
                 goto fail;
+            have_vlans = true;
 
             if (parse_vlan_array(js, toks, &i, &bp->vlans) < 0)
                 goto fail;
@@ -65,6 +67,8 @@ static int feat_bridge_port_validate(struct graph *g,
                                      struct node_feature *f)
 {
     (void)g;
+    if (node_feature_find(n, FEAT_BRIDGE_PORT) != f)
+        return FAIL_TOPOLOGY;
     struct feat_bridge_port *bp = (struct feat_bridge_port *)f;
 
     /* Must have a master */
@@ -101,9 +105,11 @@ static int feat_bridge_port_resolve(struct graph *g,
     struct feat_bridge_port *bp = (struct feat_bridge_port *)f;
 
     /* Convert VLAN intent → runtime VLANs */
-    n->topo.vlans = l2_vlan_from_tmp(bp->vlans);
-    if (!n->topo.vlans && bp->vlans)
-        return -ENOMEM;
+    if (bp->vlans) {
+        n->topo.vlans = l2_vlan_from_tmp(bp->vlans);
+        if (!n->topo.vlans)
+            return -ENOMEM;
+    }
 
     /* Free config intent */
     free_l2_vlan_tmp(bp->vlans);

@@ -21,25 +21,16 @@ static action_result_t bridge_port_activate(struct node *n)
     if (kernel_bridge_add_port(br->id, n->id) < 0)
         return ACTION_FAIL;
 
-    /* 2. Ensure port admin UP */
-    if (kernel_link_set_up(n->id) < 0)
-        return ACTION_FAIL;
-
-    /* 3. Program VLANs (resolved intent) */
+    /* 2. Program explicit membership before bringing the port up. */
     for (struct l2_vlan *v = n->topo.vlans; v; v = v->next) {
-
-        /* Skip inherited-only entries if you ever add that flag */
-        /* if (v->inherited)
-            continue; */
-
-        if (kernel_bridge_vlan_add(
-                br->id,
-                n->id,
-                v->vid,
-                v->tagged,
-                v->pvid) < 0)
+        if (kernel_bridge_vlan_add(n->id, v->vid, v->untagged,
+                                   v->pvid, false) < 0)
             return ACTION_FAIL;
     }
+
+    /* 3. Ensure port admin UP */
+    if (kernel_link_set_up(n->id) < 0)
+        return ACTION_FAIL;
 
     return ACTION_OK;
 }

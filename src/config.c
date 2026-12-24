@@ -41,6 +41,9 @@ int parse_vlan_array(const char *js,
         if (!v)
             goto fail;
 
+        v->next = head;
+        head = v;
+
         int pairs = o->size;
         i++;
 
@@ -58,12 +61,16 @@ int parse_vlan_array(const char *js,
                     goto fail;
 
                 v->vid = (uint16_t)vid;
-            } else if (jsoneq(js, k, "tagged") == 0) {
-                if (tok_bool(js, val, (int *)&v->tagged) < 0)
+            } else if (jsoneq(js, k, "untagged") == 0) {
+                int untagged;
+                if (tok_bool(js, val, &untagged) < 0)
                     goto fail;
+                v->untagged = untagged;
             } else if (jsoneq(js, k, "pvid") == 0) {
-                if (tok_bool(js, val, (int *)&v->pvid) < 0)
+                int pvid;
+                if (tok_bool(js, val, &pvid) < 0)
                     goto fail;
+                v->pvid = pvid;
             } else {
                 goto fail;
             }
@@ -71,8 +78,8 @@ int parse_vlan_array(const char *js,
             i = tok_skip(toks, i);
         }
 
-        v->next = head;
-        head = v;
+        if (!v->vid)
+            goto fail;
     }
 
     *out = head;

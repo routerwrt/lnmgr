@@ -7,9 +7,9 @@
       "enabled": true,
       "auto": true,
       "bridge": {
+        "vlan_filtering": true,
         "vlans": [
-          { "vid": 100 },
-          { "vid": 200 }
+          { "vid": 100 }
         ]
       }
     },
@@ -21,8 +21,8 @@
       "master": "br-lan",
       "bridge-port": {
         "vlans": [
-          { "vid": 100, "pvid": true, "tagged": false },
-          { "vid": 200, "tagged": true }
+          { "vid": 100, "pvid": true, "untagged": true },
+          { "vid": 200 }
         ]
       }
     },
@@ -34,8 +34,8 @@
       "master": "br-lan",
       "bridge-port": {
         "vlans": [
-          { "vid": 100, "tagged": true },
-          { "vid": 200, "tagged": true }
+          { "vid": 100 },
+          { "vid": 200 }
         ]
       }
     }

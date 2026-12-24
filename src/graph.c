@@ -625,6 +625,20 @@ static int node_cmp_id(const void *a, const void *b)
     return strcmp(na->id, nb->id);
 }
 
+static void save_vlans(int fd, const struct l2_vlan *v)
+{
+    dprintf(fd, "[");
+    for (; v; v = v->next) {
+        dprintf(fd, "{ \"vid\": %u", v->vid);
+        if (v->pvid)
+            dprintf(fd, ", \"pvid\": true");
+        if (v->untagged)
+            dprintf(fd, ", \"untagged\": true");
+        dprintf(fd, " }%s", v->next ? "," : "");
+    }
+    dprintf(fd, "]");
+}
+
 int graph_save_json(struct graph *g, int fd)
 {
     size_t count = 0;
@@ -664,6 +678,16 @@ int graph_save_json(struct graph *g, int fd)
         if (n->topo.parent)
             dprintf(fd, ", \"parent\": \"%s\", \"vid\": %u",
                     n->topo.parent->id, n->topo.vid);
+
+        if (n->topo.is_bridge && n->topo.vlan_filtering) {
+            dprintf(fd, ", \"bridge\": { \"vlan_filtering\": true, \"vlans\": ");
+            save_vlans(fd, n->topo.vlans);
+            dprintf(fd, " }");
+        } else if (n->topo.is_bridge_port && n->topo.vlans) {
+            dprintf(fd, ", \"bridge-port\": { \"vlans\": ");
+            save_vlans(fd, n->topo.vlans);
+            dprintf(fd, " }");
+        }
 
         /* signals */
         dprintf(fd, ", \"signals\": [");
@@ -824,120 +848,16 @@ static int graph_validate_topology(struct graph *g)
     return 0;
 }
 
-static struct l2_vlan *
-vlan_find(struct l2_vlan *list, uint16_t vid)
-{
-    for (; list; list = list->next)
-        if (list->vid == vid)
-            return list;
-    return NULL;
-}
-
-static int
-vlan_inherit_from_bridge(struct node *port, struct node *bridge)
-{
-    for (struct l2_vlan *bv = bridge->topo.vlans; bv; bv = bv->next) {
-
-        if (vlan_find(port->topo.vlans, bv->vid))
-            continue;
-
-        struct l2_vlan *v = calloc(1, sizeof(*v));
-        if (!v)
-            return -ENOMEM;
-
-        *v = *bv;
-        v->pvid = false;
-        v->inherited = true;
-
-        v->next = port->topo.vlans;
-        port->topo.vlans = v;
-    }
-
-    return 0;
-}
-
-static int
-vlan_apply_port_overrides(struct node *port,
-                          struct l2_vlan *port_vlans)
-{
-    for (struct l2_vlan *pv = port_vlans; pv; pv = pv->next) {
-
-        struct l2_vlan *v =
-            vlan_find(port->topo.vlans, pv->vid);
-        if (!v)
-            return FAIL_TOPOLOGY;
-
-        v->tagged = pv->tagged;
-        v->pvid   = pv->pvid;
-        v->inherited = false;
-    }
-
-    return 0;
-}
-
-static int
-vlan_resolve_pvid(struct node *port)
-{
-    struct l2_vlan *pvid = NULL;
-
-    for (struct l2_vlan *v = port->topo.vlans; v; v = v->next) {
-
-        if (v->tagged && v->pvid)
-            return FAIL_TOPOLOGY;
-
-        if (v->pvid) {
-            if (pvid)
-                return FAIL_TOPOLOGY;
-            pvid = v;
-        }
-    }
-
-    if (!pvid) {
-        for (struct l2_vlan *v = port->topo.vlans; v; v = v->next) {
-            if (!v->tagged) {
-                v->pvid = true;
-                pvid = v;
-                break;
-            }
-        }
-    }
-
-    if (!pvid)
-        return FAIL_TOPOLOGY;
-
-    return 0;
-}
-
+/* Membership is explicit: no inheritance and no implicit PVID. */
 static int graph_resolve_vlans(struct graph *g)
 {
     for (struct node *n = g->nodes; n; n = n->next) {
-
-        /* VID programming is not implemented for this milestone. */
-        if (n->topo.vlans)
-            return -EOPNOTSUPP;
-
-        if (!n->topo.is_bridge_port)
+        if (!n->topo.vlans)
             continue;
 
-        struct node *br = n->topo.master;
-        if (!br->topo.vlan_filtering)
-            continue;
-
-        struct feat_bridge_port *bp =
-            (struct feat_bridge_port *)node_feature_find(n, FEAT_BRIDGE_PORT);
-
-        int r;
-
-        r = vlan_inherit_from_bridge(n, br);
-        if (r) return r;
-
-        if (bp) {
-            r = vlan_apply_port_overrides(n, n->topo.vlans);
-            if (r) return r;
-        }
-
-        r = vlan_resolve_pvid(n);
-        if (r) return r;
+        struct node *br = n->topo.is_bridge ? n : n->topo.master;
+        if (!br || !br->topo.is_bridge || !br->topo.vlan_filtering)
+            return -EINVAL;
     }
 
     return 0;

@@ -88,3 +88,30 @@ For this milestone, VLAN interfaces cannot themselves be enslaved to a
 bridge. Bridge VLAN filtering and membership are separate operations.
 Automatic rematerialization on deletion of a virtual interface is not
 implemented.
+
+## VLAN-aware bridges
+
+A bridge optionally has a `bridge` feature with `vlan_filtering: true`
+and a `vlans` array. The latter describes bridge-local (`self`) membership.
+A member interface has `master: "br-lan"` and optionally a `bridge-port`
+feature with its own `vlans` array, as in `examples/bridge_vlan.json`.
+
+Each entry has a VID (1–4094), with optional boolean `pvid` (ingress
+classification) and `untagged` (egress tag removal). Both default to false,
+so `{"vid": 100}` means tagged membership, without a PVID. Only one PVID
+per device is allowed. No membership is inherited from the bridge; port
+membership does not imply bridge-local membership.
+
+An aware bridge is created with `vlan_default_pvid 0` to avoid implicit
+VLAN 1 entries. Membership is installed before administrative activation.
+A port without memberships on an aware bridge will not switch VLAN traffic.
+Plain bridges retain Linux defaults. A VLAN netdevice such as `br-lan.100`
+is separate from membership; for host access on an aware bridge configure
+the corresponding bridge-local VID too.
+
+SAVE serializes the configured VLAN memberships and filtering policy.
+Existing bridges are accepted only with matching filtering policy (and
+default PVID 0 for aware bridges). This milestone adds requested memberships;
+it does not remove stale memberships on existing devices or reconcile
+live configuration changes. Test changed VLAN configurations on a clean
+bridge or after reboot.
