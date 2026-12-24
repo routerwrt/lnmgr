@@ -174,7 +174,7 @@ int main(int argc, char **argv)
 
     /* ---------- main event loop ---------- */
     while (running) {
-        struct pollfd pfds[4];
+        struct pollfd pfds[4 + SOCKET_MAX_WAITERS];
         nfds_t nfds = 0;
 
         pfds[nfds++] = (struct pollfd){
@@ -199,6 +199,9 @@ int main(int argc, char **argv)
             .events = POLLIN | POLLERR | POLLHUP,
         };
 
+        nfds_t waiter_start = nfds;
+        nfds += socket_waiter_pollfds(pfds + waiter_start);
+
         int rc = poll(pfds, nfds, -1);
         if (rc < 0) {
             if (errno == EINTR)
@@ -206,6 +209,8 @@ int main(int argc, char **argv)
             perror("poll");
             break;
         }
+
+        socket_waiter_reap(pfds + waiter_start, nfds - waiter_start);
 
         bool changed = false;
         bool nl_activity = false;
@@ -247,6 +252,14 @@ int main(int argc, char **argv)
                 changed = true;
             }
             i++;
+        }
+
+        /* Resolve kernel events before serving a new WAIT or STATUS. */
+        if (changed || nl_activity) {
+            if (config_valid)
+                graph_evaluate(g);
+            socket_notify_subscribers(g, true);
+            changed = nl_activity = false;
         }
 
         /* ---------- control socket ---------- */

@@ -87,6 +87,11 @@ static bool clear_link_state(struct graph *g, const char *ifname)
     if (!n)
         return false;
 
+    if (n->kernel_present) {
+        n->kernel_present = false;
+        changed = true;
+    }
+
     /* ---- absence edge ---- */
     if (n->present) {
         node_on_absent(n);
@@ -110,6 +115,11 @@ static bool apply_link_state(struct graph *g,
     struct node *n = graph_find_node(g, ifname);
     if (!n)
         return false;
+
+    if (!n->kernel_present) {
+        n->kernel_present = true;
+        changed = true;
+    }
 
     /* ---- presence edge ---- */
     if (!n->present) {

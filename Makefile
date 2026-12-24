@@ -84,7 +84,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli
 
 .PHONY: all clean test-protocol
 
@@ -95,3 +95,12 @@ test-basic-bridge: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-basic-bridge
 
 .PHONY: test-basic-bridge
+
+test-wait: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-wait tests/wait.c $^
+	./build-test-wait
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-wait-cli cli/lnmgr.c tests/wait_cli_socket.c -Wl,--wrap=socket,--wrap=connect
+	python3 tests/wait_cli.py
+	rm -f build-test-wait build-test-wait-cli
+
+.PHONY: test-wait

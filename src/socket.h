@@ -1,6 +1,8 @@
 #ifndef LNMGR_SOCKET_H
 #define LNMGR_SOCKET_H
 
+#include <poll.h>
+
 #include "lnmgr_status.h"
 
 struct graph;
@@ -55,5 +57,10 @@ void socket_close(int fd, const char *path);
 void socket_add_subscriber(struct graph *g, int fd);
 
 void socket_notify_subscribers(struct graph *g, bool admin_up);
+
+/* Bound pending WAIT connections; monitor disconnects in the main poll(). */
+#define SOCKET_MAX_WAITERS 32
+nfds_t socket_waiter_pollfds(struct pollfd *pfds);
+void socket_waiter_reap(const struct pollfd *pfds, nfds_t count);
 
 #endif

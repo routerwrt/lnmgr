@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <errno.h>
+#include <ctype.h>
 
 #define LNMGR_SOCKET_PATH "/run/lnmgr.sock"
 
@@ -78,6 +79,40 @@ static void read_one_message(int fd, bool print)
     }
 }
 
+/* WAIT has a single, fixed success reply. EOF is never success. */
+static int read_wait_reply(int fd)
+{
+    char buf[128];
+    size_t i = 0;
+    while (i + 1 < sizeof(buf)) {
+        ssize_t n = read(fd, buf + i, 1);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        if (buf[i++] == '\n') {
+            buf[i] = '\0';
+            if (!strcmp(buf, "{ \"type\": \"wait\", \"result\": \"ok\" }\n"))
+                return 0;
+            fprintf(stderr, "lnmgr: %s", buf);
+            return 1;
+        }
+    }
+
+    fprintf(stderr, "lnmgr: wait ended without success\n");
+    return 1;
+}
+
+static bool valid_arg(const char *arg)
+{
+    if (!*arg)
+        return false;
+    for (; *arg; arg++)
+        if (isspace((unsigned char)*arg))
+            return false;
+    return true;
+}
+
 static void usage(const char *argv0)
 {
     fprintf(stderr,
@@ -85,13 +120,15 @@ static void usage(const char *argv0)
         "  %s status [node]\n"
         "  %s dump\n"
         "  %s save\n"
-        "  %s watch\n",
-        argv0, argv0, argv0, argv0);
+        "  %s watch\n"
+        "  %s wait <node> [condition]\n",
+        argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv)
 {
     bool want_watch = false;
+    bool want_wait = false;
     bool show_hello = false;
     char cmd[256];
 
@@ -135,6 +172,20 @@ int main(int argc, char **argv)
         snprintf(cmd, sizeof(cmd), "SUBSCRIBE");
         want_watch = true;
 
+    } else if (strcmp(argv[1], "wait") == 0) {
+        if ((argc != 3 && argc != 4) || !valid_arg(argv[2]) ||
+            (argc == 4 && !valid_arg(argv[3]))) {
+            usage(argv[0]);
+            return 1;
+        }
+        int len = snprintf(cmd, sizeof(cmd), "WAIT %s %s", argv[2],
+                           argc == 4 ? argv[3] : "up");
+        if (len < 0 || len >= (int)sizeof(cmd)) {
+            fprintf(stderr, "lnmgr: wait arguments too long\n");
+            return 1;
+        }
+        want_wait = true;
+
     } else {
         usage(argv[0]);
         return 1;
@@ -161,7 +212,8 @@ int main(int argc, char **argv)
 
     /* -------- send command -------- */
 
-    fprintf(stderr, "sending command: %s\n", cmd);
+    if (!want_wait)
+        fprintf(stderr, "sending command: %s\n", cmd);
     
     if (send_command(fd, cmd) < 0) {
         perror("lnmgr: send command");
@@ -170,6 +222,12 @@ int main(int argc, char **argv)
     }
 
     /* -------- response handling -------- */
+
+    if (want_wait) {
+        int result = read_wait_reply(fd);
+        close(fd);
+        return result;
+    }
 
     if (want_watch) {
         /*

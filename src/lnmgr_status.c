@@ -55,7 +55,14 @@ lnmgr_status_for_node(struct graph *g,
                       bool admin_up)
 {
     struct explain ex = graph_explain_node(g, n->id);
-    return lnmgr_status_from_graph(&ex, admin_up);
+    struct lnmgr_explain out = lnmgr_status_from_graph(&ex, admin_up);
+
+    /* EXPLAIN_NONE alone does not imply activation/readiness. */
+    if (out.status == LNMGR_STATUS_UP && n->state != NODE_ACTIVE) {
+        out.status = LNMGR_STATUS_WAITING;
+        out.code = LNMGR_CODE_SIGNAL;
+    }
+    return out;
 }
 
 bool lnmgr_explain_equal(const struct lnmgr_explain *a,

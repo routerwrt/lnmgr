@@ -16,6 +16,157 @@
 
 static struct subscriber *subscribers = NULL;
 
+/* A WAIT client needs no per-node snapshots or signal history. */
+struct waiter {
+    int fd;
+    struct waiter *next;
+    char args[];        /* node followed by condition, both NUL-terminated */
+};
+
+static struct waiter *waiters;
+static unsigned int waiter_count;
+
+static const char wait_ok[] = "{ \"type\": \"wait\", \"result\": \"ok\" }\n";
+
+static bool wait_reply(int fd, const char *error)
+{
+    char buf[128];
+    const char *reply = wait_ok;
+    if (error) {
+        snprintf(buf, sizeof(buf), "{ \"error\": \"%s\" }\n", error);
+        reply = buf;
+    }
+
+    size_t len = strlen(reply);
+    return send(fd, reply, len, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)len;
+}
+
+/* Return 1 when ready, 0 while pending, or -1 on a terminal error. */
+static int wait_condition(struct graph *g, const char *id,
+                          const char *condition, const char **error)
+{
+    struct node *n = graph_find_node(g, id);
+    if (!n) {
+        *error = "unknown node";
+        return -1;
+    }
+
+    if (!strcmp(condition, "up") || !strcmp(condition, "activated")) {
+        if (!n->enabled || n->state == NODE_FAILED) {
+            *error = n->enabled ? "node failed" : "node disabled";
+            return -1;
+        }
+        if (!strcmp(condition, "activated"))
+            return n->activated;
+        return n->state == NODE_ACTIVE;
+    }
+
+    if (!strcmp(condition, "present")) {
+        /* Virtual nodes are logically present before materialization. */
+        return n->kernel_present;
+    }
+
+    for (struct signal *s = n->signals; s; s = s->next)
+        if (!strcmp(s->name, condition))
+            return s->value;
+
+    /* Signals can be registered dynamically by a later kernel event. */
+    return 0;
+}
+
+static void drop_waiter(struct waiter **pp)
+{
+    struct waiter *w = *pp;
+    *pp = w->next;
+    close(w->fd);
+    free(w);
+    waiter_count--;
+}
+
+static void notify_waiters(struct graph *g)
+{
+    struct waiter **pp = &waiters;
+    while (*pp) {
+        struct waiter *w = *pp;
+        const char *error = NULL;
+        const char *condition = w->args + strlen(w->args) + 1;
+        int result = wait_condition(g, w->args, condition, &error);
+
+        if (result) {
+            wait_reply(w->fd, error);
+            drop_waiter(pp);
+        } else {
+            pp = &w->next;
+        }
+    }
+}
+
+/* No timer or POLLIN: WAIT is one-shot, including for half-closed clients. */
+nfds_t socket_waiter_pollfds(struct pollfd *pfds)
+{
+    nfds_t count = 0;
+    for (struct waiter *w = waiters; w; w = w->next)
+        pfds[count++] = (struct pollfd){ .fd = w->fd };
+    return count;
+}
+
+void socket_waiter_reap(const struct pollfd *pfds, nfds_t count)
+{
+    for (nfds_t i = 0; i < count; i++) {
+        if (!(pfds[i].revents & (POLLHUP | POLLERR | POLLNVAL)))
+            continue;
+
+        for (struct waiter **pp = &waiters; *pp; pp = &(*pp)->next) {
+            if ((*pp)->fd == pfds[i].fd) {
+                drop_waiter(pp);
+                break;
+            }
+        }
+    }
+}
+
+static int handle_wait_cmd(int fd, struct graph *g, char *args)
+{
+    char *saveptr;
+    const char *id = strtok_r(args, " \t", &saveptr);
+    const char *condition = strtok_r(NULL, " \t", &saveptr);
+
+    if (!id || strtok_r(NULL, " \t", &saveptr)) {
+        wait_reply(fd, "invalid syntax");
+        return SOCKET_CLOSE;
+    }
+    if (!condition)
+        condition = "up";
+
+    const char *error = NULL;
+    int result = wait_condition(g, id, condition, &error);
+    if (result) {
+        wait_reply(fd, error);
+        return SOCKET_CLOSE;
+    }
+
+    if (waiter_count >= SOCKET_MAX_WAITERS) {
+        wait_reply(fd, "too many waiters");
+        return SOCKET_CLOSE;
+    }
+
+    size_t id_len = strlen(id) + 1;
+    size_t condition_len = strlen(condition) + 1;
+    struct waiter *w = malloc(sizeof(*w) + id_len + condition_len);
+    if (!w) {
+        wait_reply(fd, "out of memory");
+        return SOCKET_CLOSE;
+    }
+
+    w->fd = fd;
+    memcpy(w->args, id, id_len);
+    memcpy(w->args + id_len, condition, condition_len);
+    w->next = waiters;
+    waiters = w;
+    waiter_count++;
+    return SOCKET_KEEP;
+}
+
 static bool write_all(int fd, const char *buf, size_t len)
 {
     while (len > 0) {
@@ -255,6 +406,7 @@ static void notify_subscribers(struct graph *g, bool admin_up)
 void socket_notify_subscribers(struct graph *g, bool admin_up)
 {
     notify_subscribers(g, admin_up);
+    notify_waiters(g);
 }
 
 static bool send_snapshot(int fd, struct subscriber *s, struct graph *g)
@@ -476,11 +628,12 @@ static bool reply_status_all(int fd, struct graph *g)
         const char *code = lnmgr_code_to_str(lex.code);
 
         if (!fd_printf_nb(fd,
-            "{ \"id\": \"%s\", \"state\": \"%s\"%s%s }",
+            "{ \"id\": \"%s\", \"state\": \"%s\"%s%s%s }",
             n->id,
             lnmgr_status_to_str(lex.status),
             code ? ", \"code\": \"" : "",
-            code ? code : ""))
+            code ? code : "",
+            code ? "\"" : ""))
             return false;
  
         n = n->next;
@@ -628,7 +781,7 @@ int socket_handle_client(int fd, struct graph *g)
         if (strcmp(line, "HELLO") == 0) {
             if (!fd_printf_nb(fd,
                 "{ \"type\": \"hello\", \"version\": 1, "
-                "\"features\": [\"status\",\"dump\",\"save\",\"subscribe\"] }\n"))
+                "\"features\": [\"status\",\"dump\",\"save\",\"subscribe\",\"wait\"] }\n"))
                 return SOCKET_ERROR;
             continue;
         }
@@ -638,6 +791,14 @@ int socket_handle_client(int fd, struct graph *g)
             socket_add_subscriber(g, fd);
             return SOCKET_KEEP;   /* DO NOT CLOSE */
         }
+
+        if (strcmp(line, "WAIT") == 0) {
+            wait_reply(fd, "invalid syntax");
+            return SOCKET_CLOSE;
+        }
+
+        if (strncmp(line, "WAIT ", 5) == 0)
+            return handle_wait_cmd(fd, g, line + 5);
 
         if (strcmp(line, "STATUS") == 0) {
             if (!reply_status_all(fd, g))
@@ -675,6 +836,8 @@ int socket_handle_client(int fd, struct graph *g)
 
 void socket_close(int fd, const char *path)
 {
+    while (waiters)
+        drop_waiter(&waiters);
     if (fd >= 0)
         close(fd);
     if (path)

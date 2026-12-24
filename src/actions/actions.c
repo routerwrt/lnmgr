@@ -16,13 +16,16 @@ static const struct action_ops *all_actions[] = {
     /* future */
 };
 
-
 const struct action_ops *
 action_ops_for_kind(node_kind_t kind)
 {
+    if (kind == KIND_LINK_LOOPBACK)
+        return &action_device_ops;
+
     for (size_t i = 0; i < ARRAY_SIZE(all_actions); i++) {
         if (all_actions[i]->kind == kind)
             return all_actions[i];
     }
+
     return NULL;
 }

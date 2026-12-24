@@ -69,7 +69,8 @@ struct node {
     bool                enabled;
  
     bool                auto_up;
-    bool present;        /* kernel presence */
+    bool present;        /* eligible for activation/materialization */
+    bool kernel_present; /* observed RTNL interface presence */
     bool auto_latched;   /* auto-up already attempted this lifecycle */
     bool                activated;
 
