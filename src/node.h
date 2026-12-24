@@ -64,6 +64,7 @@ typedef enum {
 #define NKF_HAS_IP      (1U << 2)
 #define NKF_PRODUCES_L2 (1U << 3)
 #define NKF_PRODUCES_L3 (1U << 4)
+#define NKF_PHYSICAL    (1U << 5)
 
 enum node_kind_flags {
     KF_NONE            = 0,
@@ -151,6 +152,7 @@ struct node_topology {
     /* Bridge-specific */
     bool is_bridge;
     bool is_bridge_port;
+    bool vlan_filtering;
 
     /* VLANs (resolved intent) */
     struct l2_vlan *vlans;      /* bridge-wide or per-port */

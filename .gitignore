@@ -3,5 +3,6 @@
 *.so
 *.swp
 *.tmp
+.vscode/
 build/
 graph_tests

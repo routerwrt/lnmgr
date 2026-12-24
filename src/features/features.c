@@ -1,4 +1,6 @@
 #include <stdint.h>
+#include <stdlib.h>
+#include "config.h"
 #include <string.h>
 
 #include "node.h"
@@ -55,4 +57,26 @@ node_feature_ops_lookup_name(const char *name)
     }
 
     return NULL;
+}
+void node_features_free(struct node_feature *f)
+{
+    while (f) {
+        struct node_feature *next = f->next;
+
+        switch (f->type) {
+        case FEAT_MASTER:
+            free(((struct feat_master *)f)->master_id);
+            break;
+        case FEAT_BRIDGE:
+            free_l2_vlan_tmp(((struct feat_bridge *)f)->vlans);
+            break;
+        case FEAT_BRIDGE_PORT:
+            free_l2_vlan_tmp(((struct feat_bridge_port *)f)->vlans);
+            break;
+        default:
+            break;
+        }
+        free(f);
+        f = next;
+    }
 }

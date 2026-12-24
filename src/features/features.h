@@ -44,3 +44,5 @@ node_feature_ops_lookup_name(const char *name);
 
 const struct node_feature_ops *
 node_feature_ops_lookup_type(node_feature_type_t type);
+
+void node_features_free(struct node_feature *f);

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "br-lan",
+      "type": "bridge",
+      "enabled": true,
+      "auto": true
+    },
+    {
+      "id": "lan1",
+      "type": "ethernet",
+      "enabled": true,
+      "auto": true,
+      "master": "br-lan"
+    },
+    {
+      "id": "lan2",
+      "type": "ethernet",
+      "enabled": true,
+      "auto": true,
+      "master": "br-lan"
+    }
+  ]
+}

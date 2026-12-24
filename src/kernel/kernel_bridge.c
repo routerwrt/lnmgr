@@ -7,45 +7,29 @@
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/if_bridge.h>   /* struct bridge_vlan_info + flags */
+#include <linux/if.h>
 #include <linux/if_link.h>     /* IFLA_* */
 #include <unistd.h>
 
 #include "kernel_bridge.h"
 #include "kernel_link.h"
 
-static int rtnl_simple_link_op(struct nlmsghdr *nh)
-{
-    struct sockaddr_nl sa = {
-        .nl_family = AF_NETLINK,
-    };
-
-    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-    if (fd < 0)
-        return -1;
-
-    if (sendto(fd, nh, nh->nlmsg_len, 0,
-               (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        close(fd);
-        return -1;
-    }
-
-    char buf[4096];
-    if (recv(fd, buf, sizeof(buf), 0) < 0) {
-        close(fd);
-        return -1;
-    }
-
-    close(fd);
-    return 0;
-}
-
 /* ------------------------------------------------------------ */
 /* bridge lifecycle */
 
 int kernel_bridge_create(const char *br)
 {
-    if (kernel_link_exists(br))
-        return 0;
+    if (!br[0] || strlen(br) >= IFNAMSIZ)
+        return -EINVAL;
+
+    if (kernel_link_exists(br)) {
+        bool filtering;
+        int ret = kernel_bridge_get_vlan_filtering(br, &filtering);
+        if (ret < 0)
+            return ret;
+        /* Do not silently adopt a VLAN-aware bridge in the basic path. */
+        return filtering ? -EOPNOTSUPP : 0;
+    }
 
     struct {
         struct nlmsghdr nh;
@@ -66,10 +50,10 @@ int kernel_bridge_create(const char *br)
     rta->rta_len  = RTA_LENGTH(strlen(br) + 1);
     strcpy(RTA_DATA(rta), br);
 
-    req.nh.nlmsg_len += rta->rta_len;
+    req.nh.nlmsg_len += RTA_ALIGN(rta->rta_len);
 
-    rta = (struct rtattr *)((char *)rta + rta->rta_len);
-    rta->rta_type = IFLA_LINKINFO;
+    rta = (struct rtattr *)((char *)rta + RTA_ALIGN(rta->rta_len));
+    rta->rta_type = IFLA_LINKINFO | NLA_F_NESTED;
     rta->rta_len  = RTA_LENGTH(0);
 
     struct rtattr *kind =
@@ -78,35 +62,29 @@ int kernel_bridge_create(const char *br)
     kind->rta_len  = RTA_LENGTH(strlen("bridge") + 1);
     strcpy(RTA_DATA(kind), "bridge");
 
-    rta->rta_len += kind->rta_len;
-    req.nh.nlmsg_len += rta->rta_len;
+    rta->rta_len += RTA_ALIGN(kind->rta_len);
+    req.nh.nlmsg_len += RTA_ALIGN(rta->rta_len);
 
-    return rtnl_simple_link_op(&req.nh);
+    return kernel_rtnl_ack(&req.nh);
 }
 
 int kernel_bridge_delete(const char *br)
 {
-    if (!kernel_link_exists(br))
+    int ifindex = kernel_link_get_ifindex(br);
+    if (ifindex <= 0)
         return 0;
 
     struct {
         struct nlmsghdr nh;
         struct ifinfomsg ifm;
-        char buf[128];
     } req = {0};
 
-    req.nh.nlmsg_len   = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+    req.nh.nlmsg_len   = NLMSG_LENGTH(sizeof(req.ifm));
     req.nh.nlmsg_type  = RTM_DELLINK;
     req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    req.ifm.ifi_index  = ifindex;
 
-    struct rtattr *rta = (struct rtattr *)req.buf;
-    rta->rta_type = IFLA_IFNAME;
-    rta->rta_len  = RTA_LENGTH(strlen(br) + 1);
-    strcpy(RTA_DATA(rta), br);
-
-    req.nh.nlmsg_len += rta->rta_len;
-
-    return rtnl_simple_link_op(&req.nh);
+    return kernel_rtnl_ack(&req.nh);
 }
 
 /* ------------------------------------------------------------ */
@@ -151,34 +129,62 @@ int kernel_bridge_get_vlan_filtering(const char *br, bool *enabled)
 
     char buf[4096];
     ssize_t len = recv(fd, buf, sizeof(buf), 0);
+    int ret = len < 0 ? -errno : 0;
     close(fd);
 
-    if (len < 0)
-        return -1;
+    if (ret)
+        return ret;
 
     struct nlmsghdr *nh = (struct nlmsghdr *)buf;
-    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    if (!NLMSG_OK(nh, len) || nh->nlmsg_type != RTM_NEWLINK ||
+        nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
+        return -EPROTO;
 
-    int attrlen = nh->nlmsg_len - NLMSG_LENGTH(sizeof(*ifi));
+    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    int attrlen = IFLA_PAYLOAD(nh);
+
     for (struct rtattr *rta = IFLA_RTA(ifi);
          RTA_OK(rta, attrlen);
          rta = RTA_NEXT(rta, attrlen)) {
+        if ((rta->rta_type & NLA_TYPE_MASK) != IFLA_LINKINFO)
+            continue;
 
-        if (rta->rta_type == IFLA_AF_SPEC) {
-            int alen = RTA_PAYLOAD(rta);
-            for (struct rtattr *a = RTA_DATA(rta);
-                 RTA_OK(a, alen);
-                 a = RTA_NEXT(a, alen)) {
-
-                if (a->rta_type == IFLA_BR_VLAN_FILTERING) {
-                    *enabled = !!*(uint8_t *)RTA_DATA(a);
-                    return 0;
-                }
+        int alen = RTA_PAYLOAD(rta);
+        bool is_bridge = false;
+        struct rtattr *data = NULL;
+        for (struct rtattr *a = RTA_DATA(rta);
+             RTA_OK(a, alen);
+             a = RTA_NEXT(a, alen)) {
+            switch (a->rta_type & NLA_TYPE_MASK) {
+            case IFLA_INFO_KIND:
+                is_bridge = RTA_PAYLOAD(a) == sizeof("bridge") &&
+                            !memcmp(RTA_DATA(a), "bridge", sizeof("bridge"));
+                break;
+            case IFLA_INFO_DATA:
+                data = a;
+                break;
             }
         }
+
+        if (!is_bridge || !data)
+            return -EINVAL;
+
+        int dlen = RTA_PAYLOAD(data);
+        for (struct rtattr *a = RTA_DATA(data);
+             RTA_OK(a, dlen);
+             a = RTA_NEXT(a, dlen)) {
+            if ((a->rta_type & NLA_TYPE_MASK) == IFLA_BR_VLAN_FILTERING &&
+                RTA_PAYLOAD(a) >= sizeof(uint8_t)) {
+                *enabled = !!*(uint8_t *)RTA_DATA(a);
+                return 0;
+            }
+        }
+        /* Kernel without bridge VLAN filtering support. */
+        *enabled = false;
+        return 0;
     }
 
-    return -ENOENT;
+    return -EINVAL;
 }
 
 int kernel_bridge_set_vlan_filtering(const char *br, bool enable)
@@ -213,7 +219,7 @@ int kernel_bridge_set_vlan_filtering(const char *br, bool enable)
     af->rta_len += vf->rta_len;
     req.nh.nlmsg_len += af->rta_len;
 
-    return rtnl_simple_link_op(&req.nh);
+    return kernel_rtnl_ack(&req.nh);
 }
 
 /* ------------------------------------------------------------ */
@@ -228,7 +234,7 @@ static int rtnl_set_master(int ifindex, int master)
     } req = {0};
 
     req.nh.nlmsg_len   = NLMSG_LENGTH(sizeof(req.ifm));
-    req.nh.nlmsg_type  = RTM_SETLINK;
+    req.nh.nlmsg_type  = RTM_NEWLINK;
     req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
 
     req.ifm.ifi_index = ifindex;
@@ -240,7 +246,7 @@ static int rtnl_set_master(int ifindex, int master)
 
     req.nh.nlmsg_len += rta->rta_len;
 
-    return rtnl_simple_link_op(&req.nh);
+    return kernel_rtnl_ack(&req.nh);
 }
 
 int kernel_bridge_add_port(const char *bridge, const char *port)
@@ -331,7 +337,7 @@ static int rtnl_bridge_vlan_modify(int ifindex,
     af->rta_len += RTA_ALIGN(v->rta_len);
     req.nh.nlmsg_len += RTA_ALIGN(af->rta_len);
 
-    return rtnl_simple_link_op(&req.nh);
+    return kernel_rtnl_ack(&req.nh);
 }
 
 int kernel_bridge_vlan_add(const char *bridge,

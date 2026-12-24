@@ -13,52 +13,73 @@
 
 #include "kernel_link.h"
 
-/* Internal helper */
+/* One request per socket; wait for its actual kernel ACK. */
+int kernel_rtnl_ack(struct nlmsghdr *nh)
+{
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (fd < 0)
+        return -errno;
+
+    int ret;
+    if (sendto(fd, nh, nh->nlmsg_len, 0,
+               (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        ret = -errno;
+        goto out;
+    }
+
+    /* ACKs may contain the original request; only the header is needed. */
+    union {
+        struct nlmsghdr align;
+        char buf[4096];
+    } reply;
+
+    ssize_t len;
+    do {
+        len = recv(fd, reply.buf, sizeof(reply.buf), 0);
+    } while (len < 0 && errno == EINTR);
+
+    if (len < 0) {
+        ret = -errno;
+        goto out;
+    }
+
+    struct nlmsghdr *ack = (struct nlmsghdr *)reply.buf;
+    if (!NLMSG_OK(ack, len) || ack->nlmsg_type != NLMSG_ERROR ||
+        ack->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr)) ||
+        ack->nlmsg_seq != nh->nlmsg_seq) {
+        ret = -EPROTO;
+        goto out;
+    }
+
+    const struct nlmsgerr *err = NLMSG_DATA(ack);
+    ret = err->error;
+out:
+    close(fd);
+    return ret;
+}
+
 static int rtnl_set_link_updown(const char *ifname, bool up)
 {
+    int ifindex = kernel_link_get_ifindex(ifname);
+    if (ifindex <= 0)
+        return -ENODEV;
+
     struct {
         struct nlmsghdr nh;
         struct ifinfomsg ifm;
-        char attrbuf[256];
     } req = {0};
 
-    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-    if (fd < 0)
-        return -1;
-
-    req.nh.nlmsg_len   = NLMSG_LENGTH(sizeof(struct ifinfomsg));
-    req.nh.nlmsg_type  = RTM_SETLINK;
+    req.nh.nlmsg_len   = NLMSG_LENGTH(sizeof(req.ifm));
+    req.nh.nlmsg_type  = RTM_NEWLINK;
     req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
 
     req.ifm.ifi_family = AF_UNSPEC;
+    req.ifm.ifi_index  = ifindex;
     req.ifm.ifi_change = IFF_UP;
     req.ifm.ifi_flags  = up ? IFF_UP : 0;
 
-    struct rtattr *rta = (struct rtattr *)req.attrbuf;
-    rta->rta_type = IFLA_IFNAME;
-    rta->rta_len  = RTA_LENGTH(strlen(ifname) + 1);
-    strcpy(RTA_DATA(rta), ifname);
-
-    req.nh.nlmsg_len += RTA_LENGTH(strlen(ifname) + 1);
-
-    struct sockaddr_nl sa = {
-        .nl_family = AF_NETLINK
-    };
-
-    if (sendto(fd, &req, req.nh.nlmsg_len, 0,
-               (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        close(fd);
-        return -1;
-    }
-
-    char buf[4096];
-    if (recv(fd, buf, sizeof(buf), 0) < 0) {
-        close(fd);
-        return -1;
-    }
-
-    close(fd);
-    return 0;
+    return kernel_rtnl_ack(&req.nh);
 }
 
 /* Public API */
@@ -95,46 +116,6 @@ bool kernel_link_exists(const char *ifname)
 
 int kernel_link_get_ifindex(const char *ifname)
 {
-    struct {
-        struct nlmsghdr nh;
-        struct ifinfomsg ifm;
-        char buf[256];
-    } req = {0};
-
-    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-    if (fd < 0)
-        return -1;
-
-    req.nh.nlmsg_len   = NLMSG_LENGTH(sizeof(struct ifinfomsg));
-    req.nh.nlmsg_type  = RTM_GETLINK;
-    req.nh.nlmsg_flags = NLM_F_REQUEST;
-    req.ifm.ifi_family = AF_UNSPEC;
-
-    struct rtattr *rta = (struct rtattr *)req.buf;
-    rta->rta_type = IFLA_IFNAME;
-    rta->rta_len  = RTA_LENGTH(strlen(ifname) + 1);
-    strcpy(RTA_DATA(rta), ifname);
-    req.nh.nlmsg_len += rta->rta_len;
-
-    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
-
-    if (sendto(fd, &req, req.nh.nlmsg_len, 0,
-               (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        close(fd);
-        return -1;
-    }
-
-    char buf[4096];
-    ssize_t len = recv(fd, buf, sizeof(buf), 0);
-    close(fd);
-
-    if (len < 0)
-        return -1;
-
-    struct nlmsghdr *nh = (struct nlmsghdr *)buf;
-    if (nh->nlmsg_type != RTM_NEWLINK)
-        return -1;
-
-    struct ifinfomsg *ifi = NLMSG_DATA(nh);
-    return ifi->ifi_index;
+    unsigned int index = if_nametoindex(ifname);
+    return index ? (int)index : -errno;
 }

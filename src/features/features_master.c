@@ -26,6 +26,10 @@ static int feat_master_parse(const char *js,
 
     fm->base.type = FEAT_MASTER;
     fm->master_id = tok_strdup(js, v);
+    if (!fm->master_id) {
+        free(fm);
+        return -ENOMEM;
+    }
 
     node_tmp_add_feature(n, &fm->base);
 
@@ -59,16 +63,12 @@ static int feat_master_resolve(struct graph *g,
                                struct node *n,
                                struct node_feature *f)
 {
+    (void)n;
     struct feat_master *fm = (struct feat_master *)f;
 
     fm->master = graph_find_node(g, fm->master_id);
     if (!fm->master)
         return FAIL_TOPOLOGY;
-
-    /* Wire topology */
-    n->topo.master = fm->master;
-    n->topo.slave_next = fm->master->topo.slaves;
-    fm->master->topo.slaves = n;
 
     return 0;
 }

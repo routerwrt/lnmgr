@@ -5,7 +5,8 @@
 #include <errno.h>
 
 #include "graph.h"
-#include "actions.h"
+#include "actions/actions.h"
+#include "actions/actions_bridge_port.h"
 #include "enum_str.h"
 
 #include "features/features.h"
@@ -68,6 +69,13 @@ static void node_destroy(struct node *n)
         s = s->next;
         free((char *)tmp->name);
         free(tmp);
+    }
+
+    node_features_free(n->features);
+    while (n->topo.vlans) {
+        struct l2_vlan *v = n->topo.vlans;
+        n->topo.vlans = v->next;
+        free(v);
     }
 
     free(n->id);
@@ -325,6 +333,8 @@ static void node_topology_reset(struct node *n)
     n->topo.master     = NULL;
     n->topo.slaves     = NULL;
     n->topo.slave_next = NULL;
+    n->topo.is_bridge = n->kind == KIND_L2_BRIDGE;
+    n->topo.is_bridge_port = false;
 }
 
 static int graph_features_validate(struct graph *g)
@@ -342,7 +352,7 @@ static int graph_features_validate(struct graph *g)
             }
 
             if (ops->validate) {
-                if (ops->validate(g, n, f) < 0)
+                if (ops->validate(g, n, f) != 0)
                     return -1;
             }
         }
@@ -360,7 +370,7 @@ static int graph_features_resolve(struct graph *g)
             if (!ops || !ops->resolve)
                 continue;
 
-            if (ops->resolve(g, n, f) < 0)
+            if (ops->resolve(g, n, f) != 0)
                 return -1;
         }
     }
@@ -377,7 +387,7 @@ static int graph_features_cap_check(struct graph *g)
             if (!ops || !ops->cap_check)
                 continue;
 
-            if (ops->cap_check(g, n, f) < 0)
+            if (ops->cap_check(g, n, f) != 0)
                 return -1;
         }
     }
@@ -410,14 +420,19 @@ static bool graph_activate_node(struct graph *g, struct node *n)
 {
     (void)g;
 
-    if (!n->actions || !n->actions->activate)
+    if (!n->actions)
         return true;
 
-    if (n->actions->activate(n) != ACTION_OK) {
+    if ((n->actions->materialize &&
+         n->actions->materialize(n) != ACTION_OK) ||
+        (n->actions->activate &&
+         n->actions->activate(n) != ACTION_OK)) {
         n->state = NODE_FAILED;
         n->fail_reason = FAIL_ACTION;
         return false;
     }
+
+    DPRINTF("activating %s\n", n->id);
 
     return true;
 }
@@ -441,9 +456,11 @@ bool graph_state_machine(struct graph *g)
                 continue;
             }
 
-            /* 2. Activation (side effects, ONCE per enable-cycle) */
+            /* 2. Activation (side effects, once per lifecycle) */
             if (n->state == NODE_WAITING &&
+                n->present &&
                 requirements_met(n) &&
+                (!n->topo.master || n->topo.master->activated) &&
                 !n->activated) {
 
                 if (!graph_activate_node(g, n)) {
@@ -459,6 +476,7 @@ bool graph_state_machine(struct graph *g)
 
             /* 3. Readiness */
             if (n->state == NODE_WAITING &&
+                n->activated &&
                 requirements_met(n) &&
                 signals_met(n)) {
 
@@ -472,22 +490,38 @@ bool graph_state_machine(struct graph *g)
     return changed;
 }
 
+
+void graph_materialize_topology(struct graph *g)
+{
+    for (struct node *n = g->nodes; n; n = n->next) {
+        if (!n->enabled)
+            continue;
+
+        if (!n->actions || !n->actions->materialize)
+            continue;
+
+        if (n->actions->materialize(n) != ACTION_OK) {
+            n->state = NODE_FAILED;
+            n->fail_reason = FAIL_ACTION;
+        }
+        DPRINTF("materializing %s\n", n->id);
+    }
+}
+
 /*
  * Auto-up semantics:
  * - One-shot per kernel lifecycle
  * - No retries
  * - No admin override
  */
+
 static bool graph_apply_auto_up(struct graph *g)
 {
     bool changed = false;
 
     for (struct node *n = g->nodes; n; n = n->next) {
 
-        if (!n->enabled)
-            continue;
-
-        if (!n->auto_up)
+        if (!n->enabled || !n->auto_up)
             continue;
 
         if (!n->present)
@@ -499,9 +533,6 @@ static bool graph_apply_auto_up(struct graph *g)
         if (n->state != NODE_INACTIVE)
             continue;
 
-        /*
-         * One-shot auto activation attempt for this lifecycle
-         */
         n->state = NODE_WAITING;
         n->auto_latched = true;
         changed = true;
@@ -510,27 +541,14 @@ static bool graph_apply_auto_up(struct graph *g)
     return changed;
 }
 
-static void graph_runtime_reset(struct graph *g)
-{
-    for (struct node *n = g->nodes; n; n = n->next) {
-        n->activated = false;
-
-        if (!n->enabled)
-            n->state = NODE_INACTIVE;
-    }
-}
-
 bool graph_evaluate(struct graph *g)
 {
     bool changed = false;
 
-    /* Phase A: reset transient runtime state */
-    graph_runtime_reset(g);
-
-    /* Phase B: intent → desired states */
+    /* Intent → desired states */
     changed |= graph_apply_auto_up(g);
 
-    /* Phase C: state machine + actions */
+    /* State machine + actions */
     changed |= graph_state_machine(g);
 
     return changed;
@@ -555,6 +573,13 @@ struct explain graph_explain_node(struct graph *g, const char *id)
     }
 
     if (n->state == NODE_WAITING) {
+
+        /* Master activation is structural, not carrier readiness. */
+        if (n->topo.master && !n->topo.master->activated) {
+            e.type = EXPLAIN_BLOCKED;
+            e.detail = n->topo.master->id;
+            return e;
+        }
 
         /* 1. dependencies first */
         for (struct require *r = n->requires; r; r = r->next) {
@@ -619,6 +644,9 @@ int graph_save_json(struct graph *g, int fd)
             n->enabled ? "true" : "false",
             n->auto_up ? "true" : "false");
 
+        if (n->topo.master)
+            dprintf(fd, ", \"master\": \"%s\"", n->topo.master->id);
+
         /* signals */
         dprintf(fd, ", \"signals\": [");
         bool sfirst = true;
@@ -674,8 +702,12 @@ static int graph_build_topology(struct graph *g)
         if (n->topo.master)
             return -EINVAL;
 
-        /* slave → master */
+        /* slave → master; the concrete device kind remains unchanged. */
         n->topo.master = master;
+        if (master->topo.is_bridge) {
+            n->topo.is_bridge_port = true;
+            n->actions = &action_bridge_port_ops;
+        }
 
         /* master → slave (push front) */
         n->topo.slave_next = master->topo.slaves;
@@ -697,7 +729,14 @@ static int graph_validate_topology(struct graph *g)
         }
 
         /* A bridge port must have a master */
-        if (n->topo.is_bridge_port && !n->topo.master) {
+        if (node_feature_find(n, FEAT_BRIDGE_PORT) && !n->topo.is_bridge_port) {
+            n->fail_reason = FAIL_TOPOLOGY;
+            return -EINVAL;
+        }
+
+        /* For now only L2-producing links can join a bridge. */
+        if (n->topo.is_bridge_port &&
+            !(node_kind_lookup(n->kind)->flags & NKF_PRODUCES_L2)) {
             n->fail_reason = FAIL_TOPOLOGY;
             return -EINVAL;
         }
@@ -824,10 +863,17 @@ static int graph_resolve_vlans(struct graph *g)
 {
     for (struct node *n = g->nodes; n; n = n->next) {
 
+        /* VID programming is not implemented for this milestone. */
+        if (n->topo.vlans)
+            return -EOPNOTSUPP;
+
         if (!n->topo.is_bridge_port)
             continue;
 
         struct node *br = n->topo.master;
+        if (!br->topo.vlan_filtering)
+            continue;
+
         struct feat_bridge_port *bp =
             (struct feat_bridge_port *)node_feature_find(n, FEAT_BRIDGE_PORT);
 
@@ -846,6 +892,18 @@ static int graph_resolve_vlans(struct graph *g)
     }
 
     return 0;
+}
+
+void graph_init_presence(struct graph *g)
+{
+    for (struct node *n = g->nodes; n; n = n->next) {
+        const struct node_kind_desc *kd =
+            node_kind_lookup(n->kind);
+
+        if (!(kd->flags & NKF_PHYSICAL)) {
+            n->present = true;
+        }
+    }
 }
 
 int graph_prepare(struct graph *g)
@@ -887,6 +945,19 @@ int graph_prepare(struct graph *g)
     r = graph_build_topology(g);
     if (r)
         return r;   /* internal inconsistency */
+
+    /* --------------------------------------------------
+     * Phase 4.5: initialize presence (virtual vs physical)
+     * -------------------------------------------------- */
+    for (struct node *n = g->nodes; n; n = n->next) {
+        const struct node_kind_desc *kd =
+            node_kind_lookup(n->kind);
+
+        if (!(kd->flags & NKF_PHYSICAL)) {
+            DPRINTF("set present: %s\n", n->id);
+            n->present = true;
+        }
+    }
 
     /* --------------------------------------------------
      * Phase 5: topology validation

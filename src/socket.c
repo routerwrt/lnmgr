@@ -11,7 +11,7 @@
 
 #include "socket.h"
 #include "enum_str.h"
-#include "actions.h"
+#include "actions/actions.h"
 #include "graph.h"
 
 static struct subscriber *subscribers = NULL;

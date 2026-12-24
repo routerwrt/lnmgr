@@ -36,7 +36,10 @@ SRC = \
     src/lnmgrd.c \
     src/node.c \
     src/graph.c \
-    src/actions.c \
+    src/actions/actions.c \
+    src/actions/actions_device.c \
+    src/actions/actions_bridge.c \
+    src/actions/actions_bridge_port.c \
     src/lnmgr_status.c \
     src/config_helper.c \
     src/config.c \
@@ -81,6 +84,14 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge
 
 .PHONY: all clean test-protocol
+
+test-basic-bridge: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-bridge tests/basic_bridge.c $^ \
+	    -Wl,--wrap=if_nametoindex,--wrap=socket,--wrap=sendto,--wrap=recv,--wrap=close
+	./build-test-basic-bridge
+	rm -f build-test-basic-bridge
+
+.PHONY: test-basic-bridge

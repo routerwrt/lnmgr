@@ -131,16 +131,18 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (graph_prepare(g) < 0) {
+    bool config_valid = graph_prepare(g) == 0;
+    if (!config_valid) {
         fprintf(stderr, "invalid configuration\n");
 
-        /* mark all enabled nodes as FAILED(TOPOLOGY) */
         for (struct node *n = g->nodes; n; n = n->next) {
             if (n->enabled) {
                 n->state = NODE_FAILED;
                 n->fail_reason = FAIL_TOPOLOGY;
             }
         }
+        
+        /* stay alive, but do NOT touch kernel */
     }
 
     /* ---------- control + signal init ---------- */
@@ -155,13 +157,17 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* topology, features, validation already done */
+    graph_init_presence(g);
+
     /* establish initial facts */
     signal_netlink_sync(g);
     // signal_nl80211_sync(g); /* optional later */
 
     /* ---------- initial evaluation (AUTO + config) ---------- */
 
-    graph_evaluate(g);
+    if (config_valid)
+        graph_evaluate(g);
     socket_notify_subscribers(g, /* admin_up = */ true);
 
     printf("lnmgrd: configuration loaded, running (Ctrl+C to exit)\n");
@@ -275,7 +281,8 @@ int main(int argc, char **argv)
 
         /* ---------- evaluate + notify ONCE ---------- */
         if (changed || nl_activity) {
-            graph_evaluate(g);
+            if (config_valid)
+                graph_evaluate(g);
             socket_notify_subscribers(g, true);
         }
     }    

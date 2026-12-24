@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 #include "node.h"
-#include "actions.h"
+#include "actions/actions.h"
 
 #ifdef LNMGR_DEBUG
 #define DPRINTF(fmt, ...) fprintf(stderr, fmt, ##__VA_ARGS__)
@@ -140,6 +140,10 @@ bool graph_set_signal(struct graph *g,
 int graph_flush(struct graph *g);
 
 int graph_save_json(struct graph *g, int fd);
+
+void graph_materialize_topology(struct graph *g);
+
+void graph_init_presence(struct graph *g);
 
 #ifdef LNMGR_DEBUG
 void graph_debug_dump(struct graph *g);

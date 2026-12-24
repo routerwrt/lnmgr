@@ -8,9 +8,12 @@ typedef enum {
 } action_result_t;
 
 struct action_ops {
+    node_kind_t kind;   /* authoritative discriminator */
+
+    action_result_t (*materialize)(struct node *n);
     action_result_t (*activate)(struct node *n);
     void (*deactivate)(struct node *n);
 };
 
-/* Action dispatch */
-const struct action_ops *action_ops_for_kind(node_kind_t kind);
+const struct action_ops *
+action_ops_for_kind(node_kind_t kind);

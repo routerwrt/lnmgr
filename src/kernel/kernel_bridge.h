@@ -2,6 +2,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 /* lifecycle */
 int kernel_bridge_create(const char *br);

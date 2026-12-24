@@ -100,20 +100,6 @@ static int feat_bridge_port_resolve(struct graph *g,
     (void)g;
     struct feat_bridge_port *bp = (struct feat_bridge_port *)f;
 
-    struct feat_master *fm =
-        (struct feat_master *)node_feature_find(n, FEAT_MASTER);
-
-    if (!fm || !fm->master)
-        return FAIL_TOPOLOGY;
-
-    struct node *br = fm->master;
-
-    /* Master must actually be a bridge */
-    if (!br->topo.is_bridge)
-        return FAIL_TOPOLOGY;
-
-    n->topo.is_bridge_port = true;
-
     /* Convert VLAN intent → runtime VLANs */
     n->topo.vlans = l2_vlan_from_tmp(bp->vlans);
     if (!n->topo.vlans && bp->vlans)

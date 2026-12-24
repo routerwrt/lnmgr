@@ -3,7 +3,7 @@
 #include <stdio.h>
 
 #include "node.h"
-#include "actions.h"
+#include "actions/actions.h"
 #include "graph.h"
 
 /* authoritative table */
@@ -11,11 +11,11 @@ static const struct node_kind_desc kind_table[] = {
     /* ---------------- LINK ---------------- */
     { KIND_LINK_GENERIC,   "link",       NODE_LINK, 0 },
     { KIND_LINK_LOOPBACK,  "loopback",   NODE_LINK, 0 },
-    { KIND_LINK_ETHERNET,  "ethernet",   NODE_LINK, NKF_PRODUCES_L2 },
-    { KIND_LINK_WIFI,      "wifi",       NODE_LINK, NKF_PRODUCES_L2 },
-    { KIND_LINK_DSA_PORT,  "dsa-port",   NODE_LINK, NKF_PRODUCES_L2 },
-    { KIND_LINK_TUN,       "tun",        NODE_LINK, NKF_PRODUCES_L3 },
+    { KIND_LINK_ETHERNET,  "ethernet",   NODE_LINK, NKF_PHYSICAL | NKF_PRODUCES_L2 },
+    { KIND_LINK_WIFI,      "wifi",       NODE_LINK, NKF_PHYSICAL | NKF_PRODUCES_L2 },
+    { KIND_LINK_DSA_PORT,  "dsa-port",   NODE_LINK, NKF_PHYSICAL | NKF_PRODUCES_L2 },
     { KIND_LINK_TAP,       "tap",        NODE_LINK, NKF_PRODUCES_L2 },
+    { KIND_LINK_TUN,       "tun",        NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_GRE,       "gre",        NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_VTI,       "vti",        NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_XFRM,      "xfrm",       NODE_LINK, NKF_PRODUCES_L3 },
@@ -72,6 +72,12 @@ const struct node_kind_desc *node_kind_lookup_name(const char *name)
 
 void node_on_present(struct node *n)
 {
+    const struct node_kind_desc *kd =
+        node_kind_lookup(n->kind);
+
+    if (!(kd->flags & NKF_PHYSICAL))
+        return;
+
     if (n->present)
         return;   /* no edge */
 
@@ -93,6 +99,12 @@ void node_on_present(struct node *n)
 
 void node_on_absent(struct node *n)
 {
+    const struct node_kind_desc *kd =
+        node_kind_lookup(n->kind);
+
+    if (!(kd->flags & NKF_PHYSICAL))
+        return;
+
     if (!n->present)
         return;   /* no edge */
 

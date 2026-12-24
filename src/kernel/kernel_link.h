@@ -3,6 +3,9 @@
 
 #include <stdbool.h>
 
+struct nlmsghdr;
+int kernel_rtnl_ack(struct nlmsghdr *nh);
+
 int kernel_link_set_updown(const char *ifname, bool up);
 
 static inline int kernel_link_set_up(const char *ifname)

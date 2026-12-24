@@ -109,13 +109,7 @@ void node_tmp_free(struct node_tmp *n)
         free(n->requires[i]);
     free(n->requires);
 
-    /* NEW: free features */
-    struct node_feature *f = n->features;
-    while (f) {
-        struct node_feature *next = f->next;
-        free(f); /* feature-specific data already owned by feature */
-        f = next;
-    }
+    node_features_free(n->features);
 
     memset(n, 0, sizeof(*n));
 }
@@ -469,14 +463,14 @@ int config_load_file(struct graph *g, const char *path)
         struct node *n = nodes[i].gn;
 
         n->auto_up = nodes[i].auto_up;
+        n->enabled = nodes[i].enabled;
 
-        if (nodes[i].enabled) {
-            if (graph_enable_node(g, n->id) < 0)
-                goto fail;
-        }
+        /* Transfer feature ownership before freeing temporary nodes. */
+        n->features = nodes[i].features;
+        nodes[i].features = NULL;
     }
- 
-    graph_evaluate(g);
+
+    /* Preparation, initial kernel sync and evaluation belong to lnmgrd. */
 
     for (int i = 0; i < nodes_n; i++)
         node_tmp_free(&nodes[i]);

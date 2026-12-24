@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 #include "config.h"
 #include "config_helper.h"
@@ -64,7 +65,8 @@ static int feat_bridge_validate(struct graph *g,
                                 struct node_feature *f)
 {
     (void)g;
-    (void)n;
+    if (n->kind != KIND_L2_BRIDGE)
+        return FAIL_TOPOLOGY;
 
     struct feat_bridge *fb = (struct feat_bridge *)f;
 
@@ -90,14 +92,14 @@ static int feat_bridge_validate(struct graph *g,
 
     return 0;
 }
+
 static int feat_bridge_resolve(struct graph *g,
                                struct node *n,
                                struct node_feature *f)
 {
+
     (void)g;
     struct feat_bridge *fb = (struct feat_bridge *)f;
-
-    n->topo.is_bridge = true;
 
     /* Convert config-time VLAN intent into runtime VLAN state */
     n->topo.vlans = l2_vlan_from_tmp(fb->vlans);
