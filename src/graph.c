@@ -11,6 +11,7 @@
 
 #include "features/features.h"
 #include "features/features_master.h"
+#include "features/features_vlan.h"
 #include "features/features_bridge.h"
 #include "features/features_bridge_port.h"
 
@@ -330,6 +331,8 @@ int graph_disable_node(struct graph *g, const char *id)
 
 static void node_topology_reset(struct node *n)
 {
+    n->topo.parent     = NULL;
+    n->topo.vid        = 0;
     n->topo.master     = NULL;
     n->topo.slaves     = NULL;
     n->topo.slave_next = NULL;
@@ -409,6 +412,10 @@ static bool requirements_met(struct node *n)
 
 static bool signals_met(struct node *n)
 {
+    /* A newly-created VLAN must wait for its first RTNL observation. */
+    if (n->kind == KIND_LINK_VLAN && !n->kernel_present)
+        return false;
+
     for (struct signal *s = n->signals; s; s = s->next) {
         if (!s->value)
             return false;
@@ -461,6 +468,7 @@ bool graph_state_machine(struct graph *g)
                 n->present &&
                 requirements_met(n) &&
                 (!n->topo.master || n->topo.master->activated) &&
+                (!n->topo.parent || n->topo.parent->activated) &&
                 !n->activated) {
 
                 if (!graph_activate_node(g, n)) {
@@ -574,6 +582,13 @@ struct explain graph_explain_node(struct graph *g, const char *id)
 
     if (n->state == NODE_WAITING) {
 
+        /* Lower-link activation is structural, not carrier readiness. */
+        if (n->topo.parent && !n->topo.parent->activated) {
+            e.type = EXPLAIN_BLOCKED;
+            e.detail = n->topo.parent->id;
+            return e;
+        }
+
         /* Master activation is structural, not carrier readiness. */
         if (n->topo.master && !n->topo.master->activated) {
             e.type = EXPLAIN_BLOCKED;
@@ -646,6 +661,9 @@ int graph_save_json(struct graph *g, int fd)
 
         if (n->topo.master)
             dprintf(fd, ", \"master\": \"%s\"", n->topo.master->id);
+        if (n->topo.parent)
+            dprintf(fd, ", \"parent\": \"%s\", \"vid\": %u",
+                    n->topo.parent->id, n->topo.vid);
 
         /* signals */
         dprintf(fd, ", \"signals\": [");
@@ -683,8 +701,18 @@ static int graph_build_topology(struct graph *g)
     for (struct node *n = g->nodes; n; n = n->next)
         node_topology_reset(n);
 
-    /* ---------- build master/slave relationships ---------- */
+    /* ---------- build lower-link and master/slave relationships ---------- */
     for (struct node *n = g->nodes; n; n = n->next) {
+
+        struct feat_parent *fp =
+            (struct feat_parent *)node_feature_find(n, FEAT_PARENT);
+        struct feat_vlan *fv =
+            (struct feat_vlan *)node_feature_find(n, FEAT_VLAN);
+
+        if (fp)
+            n->topo.parent = fp->parent;
+        if (fv)
+            n->topo.vid = fv->vid;
 
         struct feat_master *fm =
             (struct feat_master *)node_feature_find(n, FEAT_MASTER);
@@ -722,6 +750,13 @@ static int graph_validate_topology(struct graph *g)
     /* ---------- basic topology sanity ---------- */
     for (struct node *n = g->nodes; n; n = n->next) {
 
+        if (n->kind == KIND_LINK_VLAN &&
+            (!n->topo.parent || !n->topo.vid || n->topo.master)) {
+            /* Standalone VLANs only for this milestone. */
+            n->fail_reason = FAIL_TOPOLOGY;
+            return -EINVAL;
+        }
+
         /* A bridge must not have a master */
         if (n->topo.is_bridge && n->topo.master) {
             n->fail_reason = FAIL_TOPOLOGY;
@@ -751,6 +786,20 @@ static int graph_validate_topology(struct graph *g)
         if (n->topo.master && !n->topo.master->topo.is_bridge) {
             n->fail_reason = FAIL_TOPOLOGY;
             return -EINVAL;
+        }
+    }
+
+    /* ---------- detect lower-link cycles ---------- */
+    for (struct node *n = g->nodes; n; n = n->next) {
+        struct node *slow = n, *fast = n;
+
+        while (fast && fast->topo.parent) {
+            slow = slow->topo.parent;
+            fast = fast->topo.parent->topo.parent;
+            if (slow == fast) {
+                n->fail_reason = FAIL_CYCLE;
+                return -EINVAL;
+            }
         }
     }
 

@@ -19,6 +19,7 @@ static const struct node_kind_desc kind_table[] = {
     { KIND_LINK_GRE,       "gre",        NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_VTI,       "vti",        NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_XFRM,      "xfrm",       NODE_LINK, NKF_PRODUCES_L3 },
+    { KIND_LINK_VLAN,      "vlan",       NODE_LINK, NKF_PRODUCES_L2 },
 
     /* ---------------- L2 ---------------- */
     { KIND_L2_BRIDGE,      "bridge",     NODE_L2_AGGREGATE,
@@ -29,8 +30,6 @@ static const struct node_kind_desc kind_table[] = {
         NKF_HAS_PORTS },
     { KIND_L2_LAG,         "lag",        NODE_L2_AGGREGATE,
         NKF_HAS_PORTS },
-    { KIND_L2_VLAN_DOMAIN, "vlan",       NODE_L2_AGGREGATE,
-        NKF_HAS_PORTS | NKF_HAS_VLANS },
 
     /* ---------------- L3 ---------------- */
     { KIND_L3_IPV4,        "ipv4",       NODE_L3_NETWORK, NKF_HAS_IP },

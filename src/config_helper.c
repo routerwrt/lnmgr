@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
 
 #include "config.h"
 #include "config_helper.h"
@@ -54,8 +55,10 @@ int tok_int(const char *js, const jsmntok_t *t, int *out)
         return -1;
 
     char *end = NULL;
+    errno = 0;
     long v = strtol(tmp, &end, 10);
-    int ok = (end && *end == '\0');
+    int ok = !errno && end != tmp && *end == '\0' &&
+             v >= INT_MIN && v <= INT_MAX;
     free(tmp);
     if (!ok)
         return -1;

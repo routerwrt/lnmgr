@@ -31,6 +31,7 @@ typedef enum {
     KIND_LINK_GRE,
     KIND_LINK_VTI,
     KIND_LINK_XFRM,
+    KIND_LINK_VLAN,
 
     /* L2 */
     KIND_L2_BRIDGE,
@@ -38,7 +39,6 @@ typedef enum {
     KIND_L2_BOND,
     KIND_L2_TEAM,
     KIND_L2_LAG,
-    KIND_L2_VLAN_DOMAIN,
 
     /* L3 */
     KIND_L3_IPV4,
@@ -90,13 +90,13 @@ typedef enum {
 
     /* Topology intent */
     FEAT_MASTER,         /* “this node is enslaved to <master>” */
+    FEAT_PARENT,         /* lower link of a virtual interface */
 
     /* L2 */
     FEAT_BRIDGE,         /* bridge instance settings (and bridge-wide VLAN list) */
     FEAT_BRIDGE_PORT,    /* per-port bridge VLAN membership (tagged/untagged/pvid) */
 
-    /* Optional: explicit VLAN subif / VLAN-domain concept */
-    FEAT_VLAN_DOMAIN,    /* vlan aware domain (bridge-like or standalone) */
+    FEAT_VLAN,           /* 802.1Q VLAN interface VID */
 
     /* DSA / switch specifics (optional, later) */
     FEAT_DSA_PORT,       /* marks link as DSA port, cpu/user, switch id, etc. */
@@ -118,14 +118,6 @@ struct l2_vlan {
     struct l2_vlan *next;
 };
 
-struct feat_vlan_domain {
-    struct node_feature base;
-
-    /* e.g. “lan1.100” semantics if you want a node representing a VLAN device */
-    uint16_t vid;
-    bool     reorder_hdr; /* placeholder / future */
-};
-
 struct feat_dsa_port {
     struct node_feature base;
 
@@ -144,6 +136,10 @@ struct feat_dsa_port {
 #define FEAT_CAST(_p, _type) ((struct _type *)(_p))
 
 struct node_topology {
+    /* Lower link for virtual interfaces (distinct from a master). */
+    struct node *parent;
+    uint16_t vid;
+
     /* Master/slave (generic) */
     struct node *master;        /* bridge for ports */
     struct node *slaves;        /* linked list of ports */

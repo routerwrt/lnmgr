@@ -74,3 +74,17 @@ They must never cause administrative state changes.
 - Policy is explicitly outside the graph
 
 If these boundaries blur, bugs follow.
+
+## VLAN interfaces
+
+A node of type `vlan` specifies a configured lower-link `parent` and
+`vid` (1–4094). It creates an 802.1Q netdevice, then activates it once its
+parent's activation has succeeded. Parent carrier is not a materialization
+prerequisite. Operational readiness still follows the VLAN's own RTNL
+signals. Existing VLAN interfaces are reused only when their parent, VID and
+protocol match the requested configuration.
+
+For this milestone, VLAN interfaces cannot themselves be enslaved to a
+bridge. Bridge VLAN filtering and membership are separate operations.
+Automatic rematerialization on deletion of a virtual interface is not
+implemented.

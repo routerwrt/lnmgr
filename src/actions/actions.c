@@ -3,6 +3,7 @@
 #include "actions.h"
 
 #include "actions/actions_device.h"
+#include "actions/actions_vlan.h"
 #include "actions/actions_bridge.h"
 #include "actions/actions_bridge_port.h"
 
@@ -11,6 +12,7 @@
 
 static const struct action_ops *all_actions[] = {
     &action_device_ops,
+    &action_vlan_ops,
     &action_bridge_ops,
     &action_bridge_port_ops,
     /* future */

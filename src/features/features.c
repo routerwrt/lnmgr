@@ -9,12 +9,15 @@
 
 #include "features/features.h"
 #include "features/features_master.h"
+#include "features/features_vlan.h"
 #include "features/features_bridge.h"
 #include "features/features_bridge_port.h"
 
 
 static const struct node_feature_ops *all_features[] = {
     &feature_master_ops,
+    &feature_parent_ops,
+    &feature_vlan_ops,
     &feature_bridge_ops,
     &feature_bridge_port_ops,
 };
@@ -66,6 +69,9 @@ void node_features_free(struct node_feature *f)
         switch (f->type) {
         case FEAT_MASTER:
             free(((struct feat_master *)f)->master_id);
+            break;
+        case FEAT_PARENT:
+            free(((struct feat_parent *)f)->parent_id);
             break;
         case FEAT_BRIDGE:
             free_l2_vlan_tmp(((struct feat_bridge *)f)->vlans);

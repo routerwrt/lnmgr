@@ -2,26 +2,18 @@
   "version": 1,
   "nodes": [
     {
-      "id": "eth0",
+      "id": "wan",
       "type": "ethernet",
       "enabled": true,
       "auto": true
     },
     {
-      "id": "eth0.100",
+      "id": "wan.7",
       "type": "vlan",
       "enabled": true,
       "auto": true,
-      "parent": "eth0",
-      "vid": 100
-    },
-    {
-      "id": "eth0.200",
-      "type": "vlan",
-      "enabled": true,
-      "auto": true,
-      "parent": "eth0",
-      "vid": 200
+      "parent": "wan",
+      "vid": 7
     }
   ]
 }
