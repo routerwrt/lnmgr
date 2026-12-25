@@ -2,6 +2,7 @@
 
 #include "actions.h"
 #include "graph.h"
+#include "features/features_address.h"
 
 #include "actions/actions_device.h"
 #include "actions/actions_vlan.h"
@@ -19,6 +20,23 @@ action_result_t action_result(struct node *n, int ret,
     n->action_operation = operation;
     n->action_vid = vid;
     return ACTION_FAIL;
+}
+
+action_result_t action_addresses_activate(struct node *n)
+{
+    const struct feat_addresses *f =
+        (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);
+    if (!f)
+        return ACTION_OK;
+
+    for (unsigned int i = 0; i < f->count; i++) {
+        int ret = kernel_address_add(n->id, &f->addresses[i]);
+        if (ret < 0) {
+            n->action_address = &f->addresses[i];
+            return action_result(n, ret, "address_add", 0);
+        }
+    }
+    return ACTION_OK;
 }
 
 /* src/actions/actions.c */

@@ -204,3 +204,54 @@ the configured limit.
 The budget limits retained listeners, not all potential local denial
 of service: the control socket still uses synchronous command reads
 and filesystem permissions. Restrict its access to trusted clients.
+
+---
+
+## 13. Static local addresses (configuration)
+
+An existing node may specify an `addresses` array of IPv4 and/or IPv6
+address strings with explicit CIDR prefix lengths, for example:
+
+```json
+{
+    "id": "br-lan",
+    "type": "bridge",
+    "enabled": true,
+    "auto": true,
+    "addresses": ["192.168.1.1/24", "192.168.2.1/24", "fd00:100::1/64"]
+}
+```
+
+This applies to real netdevices (including loopback, Ethernet, bridges
+and VLAN interfaces). Input order is preserved and SAVE emits normalized
+CIDR strings. Invalid strings/prefixes and exact duplicate entries are
+rejected before activation. Omitting the feature preserves existing
+behavior; an empty array makes no address changes.
+
+Auto activation adds addresses after link-specific creation and setup,
+without waiting for carrier, subject to the node's existing dependencies
+and activation prerequisites. Existing-only devices must first be
+observed. It uses RTM_NEWADDR with CREATE and EXCL, with ordinary kernel
+scope defaults (host for loopback addresses, link for IPv6 link-local).
+An existing local address is accepted only when its prefix matches;
+nothing is replaced or flushed. No explicit routes, gateway, DHCP, DNS,
+peer address, broadcast override or address lifetime is configured.
+
+The node's `activated` flag is set only after every requested address
+has been acknowledged. The first failed operation stops activation and
+reports its kernel errno, operation `address_add` and failed CIDR string
+in the runtime `address` field. Prior successful operations are not
+rolled back. Neither the diagnostics nor actual kernel addresses are
+included in SAVE.
+
+`auto: false` never assigns addresses. An address removed manually is
+not restored on admin/carrier changes. A real device disappearance
+ends the activation lifecycle; a subsequently observed device with
+the same name can be activated again. Deleted virtual links are not
+automatically recreated merely because they were removed.
+
+`WAIT <node> activated` can gate a service needing the configured
+addresses, even without carrier. This confirms successful kernel
+assignment, not IPv6 Duplicate Address Detection completion. This
+milestone does not observe RTM_NEWADDR/RTM_DELADDR or monitor address
+readiness; STATUS/up retains its existing link-readiness meaning.

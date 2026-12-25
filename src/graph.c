@@ -14,6 +14,7 @@
 #include "features/features_vlan.h"
 #include "features/features_bridge.h"
 #include "features/features_bridge_port.h"
+#include "features/features_address.h"
 
 static struct signal *find_signal(struct node *n, const char *name)
 {
@@ -426,6 +427,15 @@ bool graph_observe_link(struct node *n, unsigned int ifindex,
  */
 static bool activation_ready(struct node *n)
 {
+    /* An existing-only interface must have appeared before assigning
+     * an address. Materializers create their device in the same attempt. */
+    if (!n->kernel_present && (!n->actions || !n->actions->materialize)) {
+        const struct feat_addresses *f =
+            (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);
+        if (f && f->count)
+            return false;
+    }
+
     if (n->kind != KIND_LINK_WIFI || !n->topo.is_bridge_port)
         return true;
     struct signal *mode = find_signal(n, "ap_mode");
@@ -452,20 +462,20 @@ static void clear_action_error(struct node *n)
     n->action_errno = 0;
     n->action_operation = NULL;
     n->action_vid = 0;
+    n->action_address = NULL;
 }
 
 static bool graph_activate_node(struct graph *g, struct node *n)
 {
     (void)g;
 
-    if (!n->actions)
-        return true;
-
     clear_action_error(n);
-    if ((n->actions->materialize &&
-         n->actions->materialize(n) != ACTION_OK) ||
-        (n->actions->activate &&
-         n->actions->activate(n) != ACTION_OK)) {
+    if ((n->actions &&
+         ((n->actions->materialize &&
+           n->actions->materialize(n) != ACTION_OK) ||
+          (n->actions->activate &&
+           n->actions->activate(n) != ACTION_OK))) ||
+        action_addresses_activate(n) != ACTION_OK) {
         n->state = NODE_FAILED;
         n->fail_reason = FAIL_ACTION;
         return false;
@@ -691,6 +701,22 @@ int graph_save_json(struct graph *g, int fd)
             dprintf(fd, ", \"bridge-port\": { \"vlans\": ");
             save_vlans(fd, n->topo.vlans);
             dprintf(fd, " }");
+        }
+
+        const struct feat_addresses *addresses =
+            (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);
+        if (addresses) {
+            dprintf(fd, ", \"addresses\": [");
+            for (unsigned int j = 0; j < addresses->count; j++) {
+                char text[IP_ADDRESS_TEXT_SIZE];
+                if (ip_address_format(&addresses->addresses[j], text,
+                                      sizeof(text)) < 0) {
+                    free(arr);
+                    return -1;
+                }
+                dprintf(fd, "%s\"%s\"", j ? "," : "", text);
+            }
+            dprintf(fd, "]");
         }
 
         /* signals */

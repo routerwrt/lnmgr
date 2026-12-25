@@ -13,6 +13,9 @@ typedef enum {
 action_result_t action_result(struct node *n, int ret,
                              const char *operation, uint16_t vid);
 
+/* Apply static local addresses after link-specific activation succeeds. */
+action_result_t action_addresses_activate(struct node *n);
+
 struct action_ops {
     node_kind_t kind;   /* authoritative discriminator */
 

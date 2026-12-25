@@ -122,7 +122,7 @@ static bool apply_link_state(struct graph *g,
     if (!n)
         return false;
 
-    /* Same name, new ifindex: end the old physical lifecycle. */
+    /* Same name, new ifindex: end the old netdevice lifecycle. */
     if (n->kernel_ifindex && n->kernel_ifindex != ifindex)
         changed |= clear_link_state(g, ifname);
 

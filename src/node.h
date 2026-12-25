@@ -101,6 +101,8 @@ typedef enum {
     /* DSA / switch specifics (optional, later) */
     FEAT_DSA_PORT,       /* marks link as DSA port, cpu/user, switch id, etc. */
 
+    FEAT_ADDRESSES,       /* static local IPv4/IPv6 addresses */
+
     FEAT_MAX
 } node_feature_type_t;
 

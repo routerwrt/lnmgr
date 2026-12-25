@@ -49,6 +49,7 @@ struct signal {
 };
 
 struct node;
+struct ip_address;
 
 /*
  * Dependency edge
@@ -88,6 +89,7 @@ struct node {
     int                 action_errno;
     const char         *action_operation;
     uint16_t            action_vid;
+    const struct ip_address *action_address; /* points into address intent */
 
     /* ---- derived topology (single source of truth) ---- */
     struct node_topology topo;

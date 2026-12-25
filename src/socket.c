@@ -14,6 +14,7 @@
 #include "enum_str.h"
 #include "actions/actions.h"
 #include "graph.h"
+#include "kernel/kernel_address.h"
 
 /* Both long-lived client types share a limit, with no preallocated slots.
  * The intrusive links allow O(1) removal on an epoll disconnect.
@@ -274,6 +275,13 @@ static bool json_emit_action_error(int fd, const struct node *n)
         return false;
     if (n->action_vid && !fd_printf_nb(fd, ", \"vid\": %u", n->action_vid))
         return false;
+
+    if (n->action_address) {
+        char addr[IP_ADDRESS_TEXT_SIZE];
+        if (ip_address_format(n->action_address, addr, sizeof(addr)) < 0 ||
+            !fd_printf_nb(fd, ", \"address\": \"%s\"", addr))
+            return false;
+    }
 
     /* strerror() gives the libc message, not a netlink extended ACK. */
     const char *msg = strerror(n->action_errno);

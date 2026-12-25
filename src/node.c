@@ -71,10 +71,7 @@ const struct node_kind_desc *node_kind_lookup_name(const char *name)
 
 void node_on_present(struct node *n)
 {
-    const struct node_kind_desc *kd =
-        node_kind_lookup(n->kind);
-
-    if (!(kd->flags & NKF_PHYSICAL))
+    if (n->type != NODE_LINK && n->type != NODE_L2_AGGREGATE)
         return;
 
     if (n->present)
@@ -96,10 +93,7 @@ void node_on_present(struct node *n)
 
 void node_on_absent(struct node *n)
 {
-    const struct node_kind_desc *kd =
-        node_kind_lookup(n->kind);
-
-    if (!(kd->flags & NKF_PHYSICAL))
+    if (n->type != NODE_LINK && n->type != NODE_L2_AGGREGATE)
         return;
 
     if (!n->present)
@@ -108,8 +102,9 @@ void node_on_absent(struct node *n)
     n->present = false;
 
     /*
-     * Lifecycle ends.
-     * Node is no longer eligible for evaluation.
+     * A real netdevice lifecycle ends. In particular, do not immediately
+     * recreate a deleted virtual device: only its next observed presence
+     * re-arms auto activation.
      */
     n->auto_latched = false;
     n->activated    = false;

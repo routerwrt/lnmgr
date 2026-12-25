@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "lo",
+      "type": "loopback",
+      "enabled": true,
+      "auto": true,
+      "addresses": ["127.0.0.1/8", "::1/128"]
+    },
+    {
+      "id": "wan",
+      "type": "ethernet",
+      "enabled": true,
+      "auto": true
+    },
+    {
+      "id": "br-lan",
+      "type": "bridge",
+      "enabled": true,
+      "auto": true,
+      "addresses": [
+        "192.168.1.1/24",
+        "192.168.2.1/24",
+        "fd00:100::1/64"
+      ]
+    },
+    {
+      "id": "lan1",
+      "type": "ethernet",
+      "enabled": true,
+      "auto": true,
+      "master": "br-lan"
+    }
+  ]
+}
