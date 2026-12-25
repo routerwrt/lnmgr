@@ -26,6 +26,7 @@ struct l2_vlan_tmp {
 
 struct node_tmp {
     char *id;
+    size_t source_offset; /* file diagnostics, temporary only */
     node_kind_t     kind;
     node_type_t     type;
     int             have_kind;

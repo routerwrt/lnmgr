@@ -145,7 +145,7 @@ static int parse_string_array(const char *js, const jsmntok_t *toks, int *i,
 
     int n = a->size;
     char **arr = calloc((size_t)n, sizeof(char *));
-    if (!arr)
+    if (!arr && n)
         return -1;
 
     int idx = *i + 1;
@@ -194,26 +194,56 @@ static int parse_feature(const char *js,
     return ops->parse(js, toks, idx, n);
 }
 
+/* Byte offsets are retained by jsmn. Count lines only on an error. */
+static void config_position(const char *js, size_t offset,
+                            size_t *line, size_t *col)
+{
+    *line = *col = 1;
+    for (size_t i = 0; i < offset && js[i]; i++) {
+        if (js[i] == '\n') {
+            (*line)++;
+            *col = 1;
+        } else {
+            (*col)++;
+        }
+    }
+}
+
+static void config_location(const char *path, const char *js, size_t offset)
+{
+    size_t line, col;
+    config_position(js, offset, &line, &col);
+    fprintf(stderr, "%s:%zu:%zu: ", path, line, col);
+}
+
 static int parse_node_object(const char *js,
                   const jsmntok_t *toks,
                   int *i,
-                  struct node_tmp *out)
+                  struct node_tmp *out, const char *path)
 {
     const jsmntok_t *o = &toks[*i];
-    if (o->type != JSMN_OBJECT)
+    if (o->type != JSMN_OBJECT) {
+        if (path) {
+            config_location(path, js, o->start);
+            fprintf(stderr, "expected node object\n");
+        }
         return -EINVAL;
+    }
 
     struct node_tmp n = {0};
+    n.source_offset = o->start;
     n.enabled  = 0;
     n.auto_up  = 0;
     n.have_kind = 0;
 
     int pairs = o->size;
     int idx = *i + 1;
+    const jsmntok_t *field = NULL;
 
     for (int p = 0; p < pairs; p++) {
 
         const jsmntok_t *k = &toks[idx++];
+        field = k;
         const jsmntok_t *v = &toks[idx];
 
         if (k->type != JSMN_STRING) {
@@ -297,6 +327,7 @@ static int parse_node_object(const char *js,
 
     /* ---------- required fields ---------- */
 
+    field = NULL;
     if (!n.id || !n.have_kind)
         goto fail;
 
@@ -305,6 +336,15 @@ static int parse_node_object(const char *js,
     return 0;
 
 fail:
+    if (path) {
+        config_location(path, js, field ? field->start - 1 : o->start);
+        fprintf(stderr, "node '%s': ", n.id ? n.id : "(unknown)");
+        if (field)
+            fprintf(stderr, "invalid field '%.*s'\n",
+                    field->end - field->start, js + field->start);
+        else
+            fprintf(stderr, "missing id or type\n");
+    }
     node_tmp_free(&n);
     return -EINVAL;
 }
@@ -350,19 +390,90 @@ static int read_whole_file(const char *path, char **out, size_t *out_len)
     return 0;
 }
 
+static void skip_space(const char **p);
+static bool config_token(const char *js, const jsmntok_t *toks, int count,
+                         int *i, const char **p, unsigned int depth, bool strict);
+static bool runtime_name(const char *s);
+
+/* Unlike tok_skip(), this also works on partial parser output: use
+ * completed token extents to skip nested values, never child counts. */
+static int span_next(const jsmntok_t *toks, int count, int i)
+{
+    int end = toks[i].end;
+    if (end < 0)
+        return count;
+    while (++i < count && toks[i].start >= 0 && toks[i].start < end)
+        ;
+    return i;
+}
+
+static bool spans_offset(const jsmntok_t *t, size_t offset)
+{
+    return t->start >= 0 && (size_t)t->start <= offset &&
+           (t->end < 0 || offset < (size_t)t->end);
+}
+
+/* Find a containing node and its already-tokenized id, if available.
+ * A broken document may have no identifiable node at the error position. */
+static void syntax_node(const char *js, const jsmntok_t *toks, int count,
+                        size_t offset)
+{
+    if (!count || toks[0].type != JSMN_OBJECT)
+        return;
+    for (int i = 1; i + 1 < count; ) {
+        if (toks[i].type != JSMN_STRING || toks[i].start < 0)
+            return;
+        int value = i + 1;
+        if (jsoneq(js, &toks[i], "nodes") == 0 &&
+            toks[value].type == JSMN_ARRAY &&
+            spans_offset(&toks[value], offset)) {
+            int index = 0;
+            for (int j = value + 1; j < count &&
+                 (toks[value].end < 0 || toks[j].start < toks[value].end);
+                 j = span_next(toks, count, j), index++) {
+                if (toks[j].type != JSMN_OBJECT ||
+                    !spans_offset(&toks[j], offset))
+                    continue;
+                fprintf(stderr, "nodes[%d]", index);
+                for (int k = j + 1; k + 1 < count &&
+                     (toks[j].end < 0 || toks[k].start < toks[j].end); ) {
+                    if (toks[k].type != JSMN_STRING || toks[k].start < 0)
+                        break;
+                    if (jsoneq(js, &toks[k], "id") == 0 &&
+                        toks[k + 1].type == JSMN_STRING &&
+                        toks[k + 1].start >= 0 && toks[k + 1].end >= 0) {
+                        fprintf(stderr, " (node '%.*s')",
+                                toks[k + 1].end - toks[k + 1].start,
+                                js + toks[k + 1].start);
+                        break;
+                    }
+                    k = span_next(toks, count, k + 1);
+                }
+                fputs(": ", stderr);
+                return;
+            }
+            return;
+        }
+        i = span_next(toks, count, value);
+    }
+}
+
 int config_load_file(struct graph *g, const char *path)
 {
     char *js = NULL;
     size_t len = 0;
 
-    if (read_whole_file(path, &js, &len) < 0)
+    if (read_whole_file(path, &js, &len) < 0) {
+        fprintf(stderr, "%s: %s\n", path, strerror(errno));
         return -1;
+    }
 
     /* Token buffer: v1 keeps this fixed. Increase later if needed. */
     enum { TOKMAX = 2048 };
     jsmntok_t *toks = calloc(TOKMAX, sizeof(jsmntok_t));
     if (!toks) {
         free(js);
+        fprintf(stderr, "%s: out of memory\n", path);
         errno = ENOMEM;
         return -1;
     }
@@ -370,14 +481,44 @@ int config_load_file(struct graph *g, const char *path)
     jsmn_parser p;
     jsmn_init(&p);
     int ntok = jsmn_parse(&p, js, len, toks, TOKMAX);
-    if (ntok < 0) {
-        free(toks); free(js);
-        errno = EINVAL;
-        return -1;
+    int pos = 0;
+    const char *end = js;
+    const char *nul = memchr(js, 0, len);
+    skip_space(&end);
+    bool valid = ntok > 0 && toks[0].type == JSMN_OBJECT && !nul &&
+                 config_token(js, toks, ntok, &pos, &end, 0, false) &&
+                 pos == ntok;
+    if (valid) {
+        skip_space(&end);
+        valid = !*end;
     }
-
-    if (toks[0].type != JSMN_OBJECT) {
-        free(toks); free(js);
+    if (!valid) {
+        size_t offset = nul ? (size_t)(nul - js) :
+                        ntok < 0 ? p.pos : (size_t)(end - js);
+        if (offset > len)
+            offset = len;
+        config_location(path, js, offset);
+        syntax_node(js, toks, p.toknext, offset);
+        fprintf(stderr, "%s", ntok == JSMN_ERROR_NOMEM ?
+                "configuration exceeds JSON token limit" : "invalid JSON structure");
+        if (ntok == JSMN_ERROR_PART) {
+            fputs(" (incomplete JSON", stderr);
+            if (offset == len) {
+                for (int i = (int)p.toknext - 1; i >= 0; i--) {
+                    if (toks[i].start < 0 || toks[i].end >= 0)
+                        continue;
+                    size_t line, col;
+                    config_position(js, toks[i].start, &line, &col);
+                    fprintf(stderr, "; unclosed '%c' at %zu:%zu",
+                            js[toks[i].start], line, col);
+                    break;
+                }
+            }
+            fputc(')', stderr);
+        }
+        fputc('\n', stderr);
+        free(toks);
+        free(js);
         errno = EINVAL;
         return -1;
     }
@@ -388,6 +529,7 @@ int config_load_file(struct graph *g, const char *path)
     /* First pass: parse top-level keys and collect node objects into tmps */
     struct node_tmp *nodes = NULL;
     int nodes_n = 0;
+    bool have_nodes = false;
 
     int pairs = toks[0].size;
     int idx = 1;
@@ -400,44 +542,61 @@ int config_load_file(struct graph *g, const char *path)
                 goto fail;
 
         if (jsoneq(js, k, "version") == 0) {
-            if (tok_int(js, v, &version) < 0)
+            if (tok_int(js, v, &version) < 0) {
+                config_location(path, js, k->start - 1);
+                fprintf(stderr, "invalid version\n");
                 goto fail;
+            }
             idx = tok_skip(toks, idx);
             continue;
         }
 
         if (jsoneq(js, k, "flush") == 0) {
-            if (tok_bool(js, v, &flush) < 0)
+            if (tok_bool(js, v, &flush) < 0) {
+                config_location(path, js, k->start - 1);
+                fprintf(stderr, "invalid flush flag\n");
                 goto fail;
+            }
             idx = tok_skip(toks, idx);
             continue;
         }
 
         if (jsoneq(js, k, "nodes") == 0) {
-            if (v->type != JSMN_ARRAY)
+            if (v->type != JSMN_ARRAY) {
+                config_location(path, js, k->start - 1);
+                fprintf(stderr, "nodes must be an array\n");
                 goto fail;
+            }
+            have_nodes = true;
             int n = v->size;
 
             nodes = calloc((size_t)n, sizeof(struct node_tmp));
-            if (!nodes)
+            if (!nodes && n) {
+                fprintf(stderr, "%s: out of memory\n", path);
                 goto fail;
+            }
 
             nodes_n = n;
             idx++; /* enter array */
 
             for (int i = 0; i < n; i++) {
-                if (parse_node_object(js, toks, &idx, &nodes[i]) < 0)
+                if (parse_node_object(js, toks, &idx, &nodes[i], path) < 0)
                     goto fail;
             }
             continue;
         }
 
         /* Unknown top-level key: strict */
+        config_location(path, js, k->start - 1);
+        fprintf(stderr, "unknown top-level field '%.*s'\n",
+                k->end - k->start, js + k->start);
         goto fail;
     }
 
-    if (version != 1)
+    if (version != 1 || !have_nodes) {
+        fprintf(stderr, "%s: expected version 1 and a nodes array\n", path);
         goto fail;
+    }
 
     if (flush) {
         /* You need to implement graph_flush(g) (Step 2 below) */
@@ -446,9 +605,16 @@ int config_load_file(struct graph *g, const char *path)
 
     /* Apply in 3 phases so requires can refer to nodes defined later in file */
     for (int i = 0; i < nodes_n; i++) {
-        struct node *gn = graph_add_node(g, nodes[i].id, nodes[i].kind);
-        if (!gn)
+        if (!runtime_name(nodes[i].id) || graph_find_node(g, nodes[i].id)) {
+            config_location(path, js, nodes[i].source_offset);
+            fprintf(stderr, "node '%s': invalid or duplicate id\n", nodes[i].id);
             goto fail;
+        }
+        struct node *gn = graph_add_node(g, nodes[i].id, nodes[i].kind);
+        if (!gn) {
+            fprintf(stderr, "%s: out of memory\n", path);
+            goto fail;
+        }
 
         /* stash pointer for later phases */
         nodes[i].gn = gn;
@@ -456,15 +622,24 @@ int config_load_file(struct graph *g, const char *path)
  
     for (int i = 0; i < nodes_n; i++) {
         for (int s = 0; s < nodes[i].signals_n; s++) {
-            if (graph_add_signal(g, nodes[i].id, nodes[i].signals[s]) < 0)
+            if (!runtime_name(nodes[i].signals[s]) ||
+                graph_add_signal(g, nodes[i].id, nodes[i].signals[s]) < 0) {
+                config_location(path, js, nodes[i].source_offset);
+                fprintf(stderr, "node '%s': invalid signal '%s'\n",
+                        nodes[i].id, nodes[i].signals[s]);
                 goto fail;
+            }
         }
     }
 
     for (int i = 0; i < nodes_n; i++) {
         for (int r = 0; r < nodes[i].requires_n; r++) {
-            if (graph_add_require(g, nodes[i].id, nodes[i].requires[r]) < 0)
+            if (graph_add_require(g, nodes[i].id, nodes[i].requires[r]) < 0) {
+                config_location(path, js, nodes[i].source_offset);
+                fprintf(stderr, "node '%s': cannot resolve requires '%s'\n",
+                        nodes[i].id, nodes[i].requires[r]);
                 goto fail;
+            }
         }
     }
 
@@ -499,10 +674,10 @@ fail:
     errno = EINVAL;
     return -1;
 }
-/* Runtime input has to be a complete, well-shaped object before using the
- * existing config parser. jsmn deliberately accepts some malformed JSON;
- * check token boundaries and key/value relationships here. Keep the
- * startup file parser's existing permissive behavior unchanged.
+/* Shared shape check before walking jsmn tokens. File input retains its
+ * permissive omitted commas between array entries and accepts trailing
+ * commas. Runtime commands require explicit separators. Reject duplicate
+ * keys and unsupported escaped strings in both, before allocating intent.
  */
 static void skip_space(const char **p)
 {
@@ -510,8 +685,8 @@ static void skip_space(const char **p)
         (*p)++;
 }
 
-static bool runtime_token(const char *js, const jsmntok_t *toks, int count,
-                          int *i, const char **p, unsigned int depth)
+static bool config_token(const char *js, const jsmntok_t *toks, int count,
+                         int *i, const char **p, unsigned int depth, bool strict)
 {
     if (*i >= count || depth > 16)
         return false;
@@ -522,8 +697,10 @@ static bool runtime_token(const char *js, const jsmntok_t *toks, int count,
             return false;
         /* The shared parser copies strings verbatim, not JSON-unescaped. */
         for (const char *q = js + t->start; q < js + t->end; q++)
-            if ((unsigned char)*q < 32 || *q == '\\')
+            if ((unsigned char)*q < 32 || *q == '\\') {
+                *p = q;
                 return false;
+            }
         *p = js + t->end + 1;
         return true;
     }
@@ -539,12 +716,18 @@ static bool runtime_token(const char *js, const jsmntok_t *toks, int count,
     int first_key = *i;
     for (int j = 0; j < t->size; j++) {
         skip_space(p);
-        if (j && *(*p)++ != ',')
-            return false;
-        if (t->type == JSMN_OBJECT) {
-            if (*i >= count || toks[*i].type != JSMN_STRING ||
-                toks[*i].size != 1)
+        if (j) {
+            if (**p == ',')
+                (*p)++;
+            else if (strict || t->type != JSMN_ARRAY)
                 return false;
+            skip_space(p);
+        }
+        const jsmntok_t *key_token = NULL;
+        if (t->type == JSMN_OBJECT) {
+            if (*i >= count || toks[*i].type != JSMN_STRING)
+                return false;
+            key_token = &toks[*i];
             /* Reject duplicate keys before parsing can overwrite ownership. */
             for (int k = first_key; k < *i; ) {
                 const jsmntok_t *key = &toks[k];
@@ -554,16 +737,27 @@ static bool runtime_token(const char *js, const jsmntok_t *toks, int count,
                     return false;
                 k = tok_skip(toks, k + 1);
             }
-            if (!runtime_token(js, toks, count, i, p, depth + 1))
+            if (!config_token(js, toks, count, i, p, depth + 1, strict))
                 return false;
             skip_space(p);
-            if (*(*p)++ != ':')
+            if (**p != ':')
                 return false;
+            (*p)++;
         }
-        if (!runtime_token(js, toks, count, i, p, depth + 1))
+        if (!config_token(js, toks, count, i, p, depth + 1, strict))
             return false;
+        /* jsmn attaches extra tokens to the previous key after a missing
+         * comma. Diagnose at the extra token, not at the previous key. */
+        if (key_token && key_token->size != 1) {
+            skip_space(p);
+            return false;
+        }
     }
     skip_space(p);
+    if (!strict && t->size && **p == ',') {
+        (*p)++;
+        skip_space(p);
+    }
     if (*p != js + t->end - 1)
         return false;
     (*p)++;
@@ -600,14 +794,14 @@ static int config_update_node_json(struct graph *g, const char *js, bool replace
     const char *p = js;
     int ret = -EINVAL;
     if (count < 1 || toks[0].type != JSMN_OBJECT ||
-        !runtime_token(js, toks, count, &i, &p, 0) || i != count)
+        !config_token(js, toks, count, &i, &p, 0, true) || i != count)
         goto out;
     skip_space(&p);
     if (*p)
         goto out;
 
     i = 0;
-    if (parse_node_object(js, toks, &i, &tmp) < 0 ||
+    if (parse_node_object(js, toks, &i, &tmp, NULL) < 0 ||
         i != count || !runtime_name(tmp.id))
         goto out;
     struct node *old = graph_find_node(g, tmp.id);

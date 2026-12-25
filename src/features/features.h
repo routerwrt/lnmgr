@@ -21,7 +21,8 @@ struct node_feature_ops {
                  int *idx,
                  struct node_tmp *n);
 
-    /* graph phases */
+    /* Graph preparation phases must be pure intent checks: no kernel I/O.
+     * lnmgrd --check uses the same path without starting the event loop. */
     int (*validate)(struct graph *,
                     struct node *,
                     struct node_feature *);

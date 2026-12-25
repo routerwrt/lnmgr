@@ -409,8 +409,10 @@ static int graph_features_validate(struct graph *g, struct node *n)
         }
 
         if (ops->validate) {
-            if (ops->validate(g, n, f) != 0)
+            if (ops->validate(g, n, f) != 0) {
+                graph_error(g, n, "invalid feature '%s'", ops->name);
                 return -1;
+            }
         }
     }
     return 0;
@@ -425,8 +427,17 @@ static int graph_features_resolve(struct graph *g, struct node *n)
         if (!ops || !ops->resolve)
             continue;
 
-        if (ops->resolve(g, n, f) != 0)
+        if (ops->resolve(g, n, f) != 0) {
+            if (f->type == FEAT_PARENT)
+                graph_error(g, n, "cannot resolve parent '%s'",
+                            ((struct feat_parent *)f)->parent_id);
+            else if (f->type == FEAT_MASTER)
+                graph_error(g, n, "cannot resolve master '%s'",
+                            ((struct feat_master *)f)->master_id);
+            else
+                graph_error(g, n, "cannot resolve feature '%s'", ops->name);
             return -1;
+        }
     }
     return 0;
 }
@@ -440,8 +451,10 @@ static int graph_features_cap_check(struct graph *g, struct node *n)
         if (!ops || !ops->cap_check)
             continue;
 
-        if (ops->cap_check(g, n, f) != 0)
+        if (ops->cap_check(g, n, f) != 0) {
+            graph_error(g, n, "unsupported feature '%s'", ops->name);
             return -1;
+        }
     }
     return 0;
 }
@@ -892,45 +905,45 @@ static int graph_validate_node_topology(struct node *n)
     return 0;
 }
 
+/* All three dependency edge types form one graph. Checking them in
+ * isolation misses mixed cycles (e.g. a bridge requiring its own port). */
+static bool dependency_cycle(struct graph *g, struct node *n)
+{
+    if (!n)
+        return false;
+    if (n->validation_visiting) {
+        graph_error(g, n, "dependency cycle");
+        n->fail_reason = FAIL_CYCLE;
+        return true;
+    }
+    if (n->validation_seen)
+        return false;
+
+    n->validation_visiting = true;
+    bool cycle = dependency_cycle(g, n->topo.parent) ||
+                 dependency_cycle(g, n->topo.master);
+    for (struct require *r = n->requires; r && !cycle; r = r->next)
+        cycle = dependency_cycle(g, r->node);
+    n->validation_visiting = false;
+    n->validation_seen = !cycle;
+    return cycle;
+}
+
 static int graph_validate_topology(struct graph *g)
 {
-    for (struct node *n = g->nodes; n; n = n->next)
-        if (graph_validate_node_topology(n))
+    for (struct node *n = g->nodes; n; n = n->next) {
+        if (graph_validate_node_topology(n)) {
+            graph_error(g, n, "invalid topology");
             return -EINVAL;
-
-    /* ---------- detect lower-link cycles ---------- */
-    for (struct node *n = g->nodes; n; n = n->next) {
-        struct node *slow = n, *fast = n;
-
-        while (fast && fast->topo.parent) {
-            slow = slow->topo.parent;
-            fast = fast->topo.parent->topo.parent;
-            if (slow == fast) {
-                n->fail_reason = FAIL_CYCLE;
-                return -EINVAL;
-            }
         }
     }
 
-    /* ---------- detect master/slave cycles ---------- */
-    for (struct node *n = g->nodes; n; n = n->next) {
-        struct node *slow = n;
-        struct node *fast = n;
-
-        while (fast && fast->topo.master) {
-            slow = slow->topo.master;
-            fast = fast->topo.master;
-            if (fast)
-                fast = fast->topo.master;
-
-            if (slow == fast) {
-                n->fail_reason = FAIL_TOPOLOGY;
-                return -EINVAL;
-            }
-        }
-    }
-
-    return 0;
+    bool cycle = false;
+    for (struct node *n = g->nodes; n && !cycle; n = n->next)
+        cycle = dependency_cycle(g, n);
+    for (struct node *n = g->nodes; n; n = n->next)
+        n->validation_seen = n->validation_visiting = false;
+    return cycle ? -ELOOP : 0;
 }
 
 /* Membership is explicit: no inheritance and no implicit PVID. */
@@ -946,8 +959,10 @@ static int graph_validate_node_vlans(struct node *n)
 static int graph_resolve_vlans(struct graph *g)
 {
     for (struct node *n = g->nodes; n; n = n->next)
-        if (graph_validate_node_vlans(n))
+        if (graph_validate_node_vlans(n)) {
+            graph_error(g, n, "VLAN membership requires a vlan_filtering bridge");
             return -EINVAL;
+        }
     return 0;
 }
 
@@ -1162,7 +1177,7 @@ int graph_prepare(struct graph *g)
     }   /* missing references, fatal */
 
     /* --------------------------------------------------
-     * Phase 3: capability checks (kernel / platform)
+     * Phase 3: structural feature capability checks (no kernel I/O)
      * -------------------------------------------------- */
     for (struct node *n = g->nodes; n; n = n->next) {
         r = graph_features_cap_check(g, n);

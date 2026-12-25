@@ -509,3 +509,41 @@ timer or separate kernel subscription is introduced.
 The first line remains a snapshot and subsequent lines are events,
 so scripts can consume either stream one line at a time. This does
 not change WAIT conditions or provide event replay.
+
+## Offline configuration check
+
+```sh
+lnmgr check /etc/lnmgr.json
+# Equivalent, with no CLI binary required:
+lnmgrd --check /etc/lnmgr.json
+```
+
+This command uses the same file parser and graph preparation as daemon
+startup. It exits before signal setup, control socket creation, netlink
+initialization or activation. It does not need a running daemon, root
+privileges, carrier or even the configured network devices to exist.
+An existing daemon and its configuration are untouched.
+
+Exit status 0 means the file passed intent validation; nonzero means it
+could not be read, parsed or prepared. Diagnostics go to stderr. JSON structure and field errors use
+`file:line:column` (1-based byte column) and identify the affected node
+when its ID is available. If an incomplete document ends inside an
+object or array, the diagnostic also identifies the unclosed delimiter.
+A syntax error may be detected after the actual mistake, for example
+when a closing bracket is seen instead of a missing brace. Nested
+feature validation reports the containing field; graph preparation
+reports the offending node or reference.
+
+The checks cover the version and node array, known node/feature names,
+parameter types/ranges, duplicate IDs and JSON keys, address prefixes,
+VLAN memberships, resolvable graph references and cycles through parent,
+master or requires edges (including mixed cycles). File parsing remains
+permissive about omitted commas between array entries and trailing
+commas; other malformed structure and unsupported escaped strings are
+rejected. Runtime ADD/REPLACE remain strict.
+
+The check cannot prove that the target kernel, drivers or hardware will
+accept the requested operations. Resource exhaustion, device existence,
+driver capabilities and conflicting live kernel configuration are runtime
+concerns, not reasons to activate or probe during check. This validates
+intent, not a transactional dry run of kernel changes.

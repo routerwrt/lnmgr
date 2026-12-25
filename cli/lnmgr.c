@@ -7,6 +7,7 @@
 #include <sys/un.h>
 #include <errno.h>
 #include <ctype.h>
+#include <limits.h>
 
 #include "protocol.h"
 
@@ -118,6 +119,32 @@ static bool valid_arg(const char *arg)
     return true;
 }
 
+/* Reuse the daemon's exact parser and graph preparation without starting
+ * a daemon or loading a second copy of the validation code into the CLI.
+ * A sibling executable supports in-tree builds; the installed daemon
+ * lives in /usr/sbin, which is not necessarily on a user's PATH. */
+static int check_config(const char *config)
+{
+    char path[PATH_MAX];
+    ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (len >= 0 && (size_t)len < sizeof(path) - 1) {
+        path[len] = '\0';
+        char *base = strrchr(path, '/');
+        if (base && (size_t)(base - path) + sizeof("/lnmgrd") <= sizeof(path)) {
+            strcpy(base, "/lnmgrd");
+            execl(path, "lnmgrd", "--check", config, (char *)NULL);
+            if (errno != ENOENT)
+                goto fail;
+        }
+    }
+    execl("/usr/sbin/lnmgrd", "lnmgrd", "--check", config, (char *)NULL);
+    if (errno == ENOENT)
+        execlp("lnmgrd", "lnmgrd", "--check", config, (char *)NULL);
+fail:
+    perror("lnmgr: execute lnmgrd --check");
+    return 1;
+}
+
 static void usage(const char *argv0)
 {
     fprintf(stderr,
@@ -129,8 +156,9 @@ static void usage(const char *argv0)
         "  %s wait <node> [condition]\n"
         "  %s add '{JSON node}'\n"
         "  %s delete <node>\n"
-        "  %s replace '{JSON node}'\n",
-        argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+        "  %s replace '{JSON node}'\n"
+        "  %s check <config.json>\n",
+        argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv)
@@ -143,6 +171,14 @@ int main(int argc, char **argv)
     const char *expected = NULL;
 
     if (argc < 2) {
+        usage(argv[0]);
+        return 1;
+    }
+
+    /* Offline command: never connect to the running daemon. */
+    if (!strcmp(argv[1], "check")) {
+        if (argc == 3)
+            return check_config(argv[2]);
         usage(argv[0]);
         return 1;
     }

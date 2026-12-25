@@ -75,6 +75,7 @@ struct node {
     bool                auto_up;
     bool present;        /* eligible for activation/materialization */
     bool validation_seen; /* temporary dependency traversal marker */
+    bool validation_visiting; /* active startup DFS path */
     bool link_seen;      /* temporary marker during RTM_GETLINK dump */
     bool link_known;     /* complete presence observation */
     bool address_known;  /* complete address set */

@@ -21,6 +21,15 @@ or user intent.
 - Manage routing or firewall rules
 - Implement network policy
 
+## Check a configuration
+
+```sh
+lnmgr check /etc/lnmgr.json
+```
+
+Validates the configuration offline using the same parser and graph
+preparation as daemon startup; no interfaces or running daemon are modified.
+
 ## Documentation
 
 See [`docs/`](docs/) for design and protocol documentation.

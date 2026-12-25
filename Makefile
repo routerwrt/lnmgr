@@ -90,7 +90,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check
 
 .PHONY: all clean test-protocol
 
@@ -146,3 +146,14 @@ test-address-sync: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-address-sync
 
 .PHONY: test-address-sync
+
+# Host regression: the wrapped daemon aborts if validation enters any
+# kernel-facing initialization or action.
+test-check: all
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-check tests/check_no_io.c $(DAEMON_OBJ) \
+	    -Wl,--wrap=socket,--wrap=pipe,--wrap=epoll_create1,--wrap=unlink \
+	    -Wl,--wrap=if_nametoindex,--wrap=getifaddrs
+	python3 tests/check.py
+	rm -f build-test-check
+
+.PHONY: test-check

@@ -144,32 +144,44 @@ static int register_source(int epfd, int *fd)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s <config.json>\n", argv[0]);
+    bool check = argc == 3 && !strcmp(argv[1], "--check");
+    if (!check && (argc != 2 || !strcmp(argv[1], "--check"))) {
+        fprintf(stderr, "usage: %s [--check] <config.json>\n", argv[0]);
         return 1;
     }
 
-    unsigned int max_listeners;
-    if (!listener_limit(&max_listeners)) {
-        fprintf(stderr, "invalid LNMGR_MAX_LISTENERS\n");
-        return 1;
-    }
-
-    setup_signals();
-
+    const char *path = argv[check ? 2 : 1];
     struct graph *g = graph_create();
     if (!g) {
         perror("graph_create");
         return 1;
     }
 
-    if (config_load_file(g, argv[1]) < 0) {
-        perror("config_load_file");
+    if (config_load_file(g, path) < 0) {
+        /* The shared loader has already emitted a diagnostic. */
         graph_destroy(g);
         return 1;
     }
 
     bool config_valid = graph_prepare(g) == 0;
+    if (check) {
+        graph_destroy(g);
+        if (!config_valid) {
+            fprintf(stderr, "%s: invalid configuration\n", path);
+            return 1;
+        }
+        printf("%s: configuration OK\n", path);
+        return 0;
+    }
+
+    unsigned int max_listeners;
+    if (!listener_limit(&max_listeners)) {
+        fprintf(stderr, "invalid LNMGR_MAX_LISTENERS\n");
+        graph_destroy(g);
+        return 1;
+    }
+    setup_signals();
+
     if (!config_valid) {
         fprintf(stderr, "invalid configuration\n");
 
