@@ -7,9 +7,9 @@ It is intentionally short. If this grows, something went wrong.
 
 lnmgr separates **intent**, **activation**, and **readiness**.
 
-- **Intent**: whether a node is enabled (admin decision)
-- **Activation**: one-time administrative action (e.g. `ip link set up`)
-- **Readiness**: operational usability, determined by signals
+- **Intent**: whether to monitor a node (enabled) and permit initial actions (auto)
+- **Activation**: optional one-time administrative action (e.g. `ip link set up`)
+- **Readiness**: operational usability from observed presence, signals and explicit dependencies
 
 These concepts are strictly independent.
 
@@ -17,34 +17,34 @@ These concepts are strictly independent.
 
 A node progresses through the following logical states:
 
-- `INACTIVE`  – disabled by intent
-- `WAITING`   – enabled, activated, but not ready
+- `INACTIVE`  – disabled or not yet evaluated
+- `WAITING`   – enabled, but not ready
 - `ACTIVE`    – ready for use
 - `FAILED`    – activation failed (explicit error)
 
 ### State transitions
 
 - `INACTIVE → WAITING`
-  - caused by enable intent
-  - triggers activation exactly once
+  - caused by enable intent when the node is not ready
+  - no activation implied
 
 - `WAITING → ACTIVE`
-  - all required signals are satisfied
+  - observed presence (for netdevices), required signals and explicit dependencies are satisfied
 
 - `ACTIVE → WAITING`
-  - any required signal becomes unsatisfied
+  - presence, a required signal or an explicit dependency is lost
 
 Signals **never** cause deactivation.
 
 ## Activation rules
 
 - Activation is **idempotent**
-- Activation happens **once per enable**
-- Activation does **not** depend on readiness signals
+- Automatic activation happens **once per device lifecycle**, only if `auto: true`
+- Activation does not require carrier; device-specific prerequisites (such as AP mode) still apply
 - Loss of signals does **not** trigger deactivation
 
-Deactivation only occurs on explicit intent change
-(e.g. disable, config removal, daemon shutdown).
+Deactivation of a previously activated device may occur on explicit intent
+change. Pure observation must not administratively change an interface.
 
 ## Signals
 
@@ -64,7 +64,7 @@ They must never cause administrative state changes.
 - Netlink dumps are treated as streams, not snapshots
 - After an initial dump, the graph is re-evaluated once to converge
 - Runtime events trigger re-evaluation
-- Status is emitted only on effective state changes
+- Events report effective state, signal, activation, presence and observed topology changes
 
 ## Layering
 
@@ -79,7 +79,8 @@ If these boundaries blur, bugs follow.
 
 A node of type `vlan` specifies a configured lower-link `parent` and
 `vid` (1–4094). It creates an 802.1Q netdevice, then activates it once its
-parent's activation has succeeded. Parent carrier is not a materialization
+parent's activation has succeeded, or an externally managed parent has
+been observed present. Parent carrier is not a materialization
 prerequisite. Operational readiness still follows the VLAN's own RTNL
 signals. Existing VLAN interfaces are reused only when their parent, VID and
 protocol match the requested configuration.
@@ -87,7 +88,7 @@ protocol match the requested configuration.
 For this milestone, VLAN interfaces cannot themselves be enslaved to a
 bridge. Bridge VLAN filtering and membership are separate operations.
 Automatic rematerialization on deletion of a virtual interface is not
-implemented.
+implemented. Passive virtual interfaces are observed without creation.
 
 ## VLAN-aware bridges
 

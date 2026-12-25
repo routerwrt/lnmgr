@@ -28,6 +28,8 @@ struct node_state {
     unsigned int ifindex;
     unsigned int master_ifindex;
     unsigned int configured_master_ifindex;
+    bool present;
+    bool activated;
 
     struct signal_state *signals;  /* NEW: per-subscriber signal snapshot */
 

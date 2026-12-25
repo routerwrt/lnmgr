@@ -272,6 +272,15 @@ static bool master_changed(struct node_state *ns, const struct node *n)
     return changed;
 }
 
+static bool readiness_changed(struct node_state *ns, const struct node *n)
+{
+    bool changed = ns->present != n->kernel_present ||
+                   ns->activated != n->activated;
+    ns->present = n->kernel_present;
+    ns->activated = n->activated;
+    return changed;
+}
+
 static bool json_emit_signals_nb(int fd, struct node *n)
 {
     if (!n->signals)
@@ -381,39 +390,40 @@ signals_changed(struct node_state *ns, struct node *n)
     return changed;
 }
 
-static bool socket_send_event(int fd,
-                              struct graph *g,
-                              const char *id,
+/* Common node fields for STATUS and SUBSCRIBE. The enclosing "type"
+ * describes the message, except for the historical kind in snapshots.
+ */
+static bool json_emit_node_status(int fd, struct node *n,
+                                  const struct lnmgr_explain *ex,
+                                  bool snapshot)
+{
+    if (!fd_printf_nb(fd, "\"id\": \"%s\", \"state\": \"%s\"",
+                      n->id, lnmgr_status_to_str(ex->status)))
+        return false;
+
+    if (snapshot && !fd_printf_nb(fd, ", \"type\": \"%s\"",
+                                  node_kind_to_str(n->kind)))
+        return false;
+
+    const char *code = lnmgr_code_to_str(ex->code);
+    if (code && !fd_printf_nb(fd, ", \"code\": \"%s\"", code))
+        return false;
+
+    if (!fd_printf_nb(fd, ", \"present\": %s, \"activated\": %s",
+                      n->kernel_present ? "true" : "false",
+                      n->activated ? "true" : "false"))
+        return false;
+
+    return json_emit_action_error(fd, n) && json_emit_master(fd, n) &&
+           json_emit_signals_nb(fd, n);
+}
+
+static bool socket_send_event(int fd, struct node *n,
                               const struct lnmgr_explain *ex)
 {
-    const char *state = lnmgr_status_to_str(ex->status);
-    const char *code  = lnmgr_code_to_str(ex->code);
-
-     if (!fd_printf_nb(fd,
-        "{ \"type\": \"event\", \"id\": \"%s\", \"state\": \"%s\"",
-        id, state))
-        return false;
-
-    if (code) {
-        if (!fd_printf_nb(fd, ", \"code\": \"%s\"", code))
-            return false;
-    }
-    
-    struct node *n = graph_find_node(g, id);
-    if (n) {
-        if (!json_emit_action_error(fd, n) || !json_emit_master(fd, n))
-            return false;
-        if (!json_emit_signals_nb(fd, n))
-            return false;
-    } else {
-        if (!fd_printf_nb(fd, ", \"signals\": {}"))
-            return false;
-    }
-
-    if (!fd_printf_nb(fd, " }\n"))
-        return false;
-
-    return true;
+    return fd_printf_nb(fd, "{ \"type\": \"event\", ") &&
+           json_emit_node_status(fd, n, ex, false) &&
+           fd_printf_nb(fd, " }\n");
 }
 
 static void drop_subscriber(struct subscriber *prev, struct subscriber *s)
@@ -453,11 +463,12 @@ static void notify_subscribers(struct graph *g, bool admin_up)
 
             changed |= signals_changed(ns, n);
             changed |= master_changed(ns, n);
+            changed |= readiness_changed(ns, n);
 
             if (!changed)
                 continue;
 
-            if (!socket_send_event(s->fd, g, n->id, &now)) {
+            if (!socket_send_event(s->fd, n, &now)) {
                 alive = false;
                 break;   /* stop sending to this subscriber */
             }
@@ -483,81 +494,24 @@ void socket_notify_subscribers(struct graph *g, bool admin_up)
 
 static bool send_snapshot(int fd, struct subscriber *s, struct graph *g)
 {
-    char buf[1024];
-    int len;
-
-    /* opening */
-    len = snprintf(buf, sizeof(buf),
-                   "{ \"type\": \"snapshot\", \"nodes\": [");
-    if (len < 0 || len >= (int)sizeof(buf))
-        return false;
-    if (!write_all(fd, buf, len))
+    if (!fd_printf_nb(fd, "{ \"type\": \"snapshot\", \"nodes\": ["))
         return false;
 
     bool first = true;
-
     for (struct node_state *ns = s->states; ns; ns = ns->next) {
-        if (!first) {
-            if (!write_all(fd, ",", 1))
-                return false;
-        }
-        first = false;
-
         struct node *n = graph_find_node(g, ns->id);
-
-        len = snprintf(buf, sizeof(buf),
-            "{ \"id\": \"%s\", \"state\": \"%s\"",
-            ns->id,
-            lnmgr_status_to_str(ns->last.status));
-
-        if (len < 0 || len >= (int)sizeof(buf))
+        if (!n)
+            continue;
+        if (!first && !write_all(fd, ",", 1))
             return false;
-        if (!write_all(fd, buf, len))
-            return false;
-
-        /* node type (human-visible kind) */
-        if (n) {
-            const struct node_kind_desc *kd = node_kind_lookup(n->kind);
-            if (kd) {
-                len = snprintf(buf, sizeof(buf),
-                               ", \"type\": \"%s\"",
-                               kd->name);
-                if (len < 0 || len >= (int)sizeof(buf))
-                    return false;
-                if (!write_all(fd, buf, len))
-                    return false;
-            }
-        }
-
-        /* optional code */
-        const char *code = lnmgr_code_to_str(ns->last.code);
-        if (code) {
-            len = snprintf(buf, sizeof(buf),
-                           ", \"code\": \"%s\"",
-                           code);
-            if (len < 0 || len >= (int)sizeof(buf))
-                return false;
-            if (!write_all(fd, buf, len))
-                return false;
-        }
-
-        /* signals and failure details */
-        if (n) {
-            if (!json_emit_action_error(fd, n) || !json_emit_master(fd, n))
-                return false;
-            if (!json_emit_signals_nb(fd, n))
-                return false;
-        }
-
-        if (!write_all(fd, " }", 2))
+        first = false;
+        if (!write_all(fd, "{ ", 2) ||
+            !json_emit_node_status(fd, n, &ns->last, true) ||
+            !write_all(fd, " }", 2))
             return false;
     }
 
-    /* closing */
-    if (!write_all(fd, "] }\n", 4))
-        return false;
-
-    return true;
+    return write_all(fd, "] }\n", 4);
 }
 
 static void subscriber_init_states(struct subscriber *s, struct graph *g)
@@ -572,6 +526,7 @@ static void subscriber_init_states(struct subscriber *s, struct graph *g)
         ns->id = strdup(n->id);
         ns->last = lnmgr_status_for_node(g, n, true /* admin_up placeholder */);
         master_changed(ns, n);
+        readiness_changed(ns, n);
         signals_changed(ns, n);
 
         if (!tail)
@@ -671,18 +626,13 @@ static ssize_t read_line(int fd, char *buf, size_t max)
 
 static bool reply_status_one(int fd, struct graph *g, const char *id)
 {
-    struct explain e = graph_explain_node(g, id);
-
-    if (!fd_printf_nb(fd, "{ \"type\": \"status\", \"id\": \"%s\", "
-        "\"state\": %d, \"explain\": %d",
-        id,
-        e.type == EXPLAIN_NONE ? NODE_ACTIVE :
-        e.type == EXPLAIN_FAILED ? NODE_FAILED : NODE_WAITING,
-        e.type))
-        return false;
-
     struct node *n = graph_find_node(g, id);
-    return json_emit_action_error(fd, n) && json_emit_master(fd, n) &&
+    if (!n)
+        return fd_printf_nb(fd, "{ \"error\": \"unknown node\" }\n");
+
+    struct lnmgr_explain ex = lnmgr_status_for_node(g, n, true);
+    return fd_printf_nb(fd, "{ \"type\": \"status\", ") &&
+           json_emit_node_status(fd, n, &ex, false) &&
            fd_printf_nb(fd, " }\n");
 }
 
@@ -690,41 +640,21 @@ static bool reply_status_all(int fd, struct graph *g)
 {
     if (!fd_printf_nb(fd, "{ \"type\": \"status\", \"nodes\": ["))
         return false;
- 
-    struct node *n = g->nodes;
-    bool first = true;
 
-    while (n) {
-        if (!first) {
-           if (!fd_printf_nb(fd, ","))
-                return false;
-        } 
+    bool first = true;
+    for (struct node *n = g->nodes; n; n = n->next) {
+        if (!first && !write_all(fd, ",", 1))
+            return false;
         first = false;
 
-        struct lnmgr_explain lex =
-            lnmgr_status_for_node(g, n, true /* admin_up placeholder */);
-
-        const char *code = lnmgr_code_to_str(lex.code);
-
-        if (!fd_printf_nb(fd,
-            "{ \"id\": \"%s\", \"state\": \"%s\"%s%s%s",
-            n->id,
-            lnmgr_status_to_str(lex.status),
-            code ? ", \"code\": \"" : "",
-            code ? code : "",
-            code ? "\"" : ""))
+        struct lnmgr_explain ex = lnmgr_status_for_node(g, n, true);
+        if (!write_all(fd, "{ ", 2) ||
+            !json_emit_node_status(fd, n, &ex, false) ||
+            !write_all(fd, " }", 2))
             return false;
-        if (!json_emit_action_error(fd, n) || !json_emit_master(fd, n) ||
-            !fd_printf_nb(fd, " }"))
-            return false;
-
-        n = n->next;
     }
 
-    if (!fd_printf_nb(fd, "] }\n"))
-        return false;
-
-    return true;
+    return write_all(fd, "] }\n", 4);
 }
 
 static bool reply_dump(int fd, struct graph *g)

@@ -101,8 +101,8 @@ It does not activate or alter the node.
 
 | Condition | Meaning |
 | --- | --- |
-| `up` | Enabled node is graph-active (operationally ready) |
-| `activated` | Enabled node has successfully completed its activation actions |
+| `up` | Enabled node is graph-active (observed operational readiness, independent of activation) |
+| `activated` | Enabled node has successfully completed its optional activation step; stays false for purely passive nodes |
 | `present` | RTNL has observed the interface in the kernel |
 | any other name | Corresponding node signal is true (e.g. admin_up, carrier, running, associated) |
 
@@ -147,8 +147,33 @@ For example, after a manual detach with carrier still present:
 { "type": "event", "id": "lan2", "state": "up", "master_ifindex": 0, "master_matches": false }
 ```
 
-The existing graph state and WAIT conditions retain their meanings;
-master observations are not activation triggers or implicit readiness
+Master observations are not activation triggers or implicit readiness
 signals. Subscribers receive changed snapshots at graph evaluation
 boundaries (multiple kernel notifications in one batch can coalesce).
 The fields are never written to SAVE.
+
+---
+
+## 11. Consistent node status
+
+STATUS <node>, STATUS, SUBSCRIBE snapshots and events share the same
+node status fields: `id`, string `state`, optional string `code`,
+`present`, `activated`, observed master fields, signals and any failure
+diagnostic. Snapshot entries retain their existing node-kind `type`
+field; the top-level `type` identifies the message.
+
+For example, a manually configured interface with auto omitted:
+
+```json
+{ "type": "status", "id": "eth0", "state": "up", "present": true, "activated": false, "master_ifindex": 0, "signals": {"running": true, "admin_up": true, "carrier": true} }
+```
+
+All-node STATUS uses the same fields inside its `nodes` array. The
+single-node response now uses the same string state/code instead of
+the former numeric state/explain fields. An unknown node returns an
+error, not a synthetic UP state.
+
+`present` is observed kernel existence (not virtual materialization
+eligibility); `activated` describes completion of the daemon's own
+activation step. Neither is written to SAVE. A passive node can satisfy
+WAIT up without satisfying WAIT activated.

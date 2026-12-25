@@ -316,7 +316,7 @@ int graph_disable_node(struct graph *g, const char *id)
     if (!n)
         return -1;
 
-    if (n->state == NODE_ACTIVE &&
+    if (n->state == NODE_ACTIVE && n->activated &&
         n->actions &&
         n->actions->deactivate) {
         n->actions->deactivate(n);
@@ -435,8 +435,9 @@ static bool activation_ready(struct node *n)
 
 static bool signals_met(struct node *n)
 {
-    /* A newly-created VLAN must wait for its first RTNL observation. */
-    if (n->kind == KIND_LINK_VLAN && !n->kernel_present)
+    /* Logical presence permits materialization, not operational readiness. */
+    if ((n->type == NODE_LINK || n->type == NODE_L2_AGGREGATE) ?
+        !n->kernel_present : !n->present)
         return false;
 
     for (struct signal *s = n->signals; s; s = s->next) {
@@ -475,6 +476,15 @@ static bool graph_activate_node(struct graph *g, struct node *n)
     return true;
 }
 
+/* A topology prerequisite managed by someone else needs only to exist.
+ * For auto-managed masters/lower links, preserve action ordering.
+ */
+static bool topology_ready(const struct node *n)
+{
+    return !n || (n->enabled && n->state != NODE_FAILED &&
+                  (n->activated || (!n->auto_up && n->kernel_present)));
+}
+
 bool graph_state_machine(struct graph *g)
 {
     bool changed = false;
@@ -484,43 +494,38 @@ bool graph_state_machine(struct graph *g)
         progress = false;
 
         for (struct node *n = g->nodes; n; n = n->next) {
-            if (!n->enabled)
+            if (!n->enabled || n->state == NODE_FAILED)
                 continue;
 
-            /* 1. Demotion on signal loss */
-            if (n->state == NODE_ACTIVE && !signals_met(n)) {
-                n->state = NODE_WAITING;
-                changed = progress = true;
-                continue;
-            }
+            /* Auto permits one activation attempt per lifecycle, not
+             * enforcement. Readiness is evaluated independently below.
+             */
+            if (n->auto_up && !n->auto_latched && !n->activated &&
+                n->present && requirements_met(n) &&
+                topology_ready(n->topo.master) &&
+                topology_ready(n->topo.parent) &&
+                activation_ready(n)) {
 
-            /* 2. Activation (side effects, once per lifecycle) */
-            if (n->state == NODE_WAITING &&
-                n->present &&
-                requirements_met(n) &&
-                (!n->topo.master || n->topo.master->activated) &&
-                (!n->topo.parent || n->topo.parent->activated) &&
-                activation_ready(n) &&
-                !n->activated) {
-
+                n->auto_latched = true;
                 if (!graph_activate_node(g, n)) {
                     n->state = NODE_FAILED;
                     n->fail_reason = FAIL_ACTION;
-                    changed = true;
+                    changed = progress = true;
                     continue;
                 }
 
                 n->activated = true;
-                progress = true;
+                changed = progress = true;
             }
 
-            /* 3. Readiness */
-            if (n->state == NODE_WAITING &&
-                n->activated &&
-                requirements_met(n) &&
-                signals_met(n)) {
-
-                n->state = NODE_ACTIVE;
+            /* Observed readiness applies equally to manual and auto nodes.
+             * Configured topology is not an implicit readiness requirement:
+             * a manual nomaster still reports the actual link state.
+             */
+            node_state_t next = requirements_met(n) && signals_met(n) ?
+                                NODE_ACTIVE : NODE_WAITING;
+            if (n->state != next) {
+                n->state = next;
                 changed = progress = true;
             }
         }
@@ -534,7 +539,7 @@ bool graph_state_machine(struct graph *g)
 void graph_materialize_topology(struct graph *g)
 {
     for (struct node *n = g->nodes; n; n = n->next) {
-        if (!n->enabled)
+        if (!n->enabled || !n->auto_up)
             continue;
 
         if (!n->actions || !n->actions->materialize)
@@ -549,50 +554,9 @@ void graph_materialize_topology(struct graph *g)
     }
 }
 
-/*
- * Auto-up semantics:
- * - One-shot per kernel lifecycle
- * - No retries
- * - No admin override
- */
-
-static bool graph_apply_auto_up(struct graph *g)
-{
-    bool changed = false;
-
-    for (struct node *n = g->nodes; n; n = n->next) {
-
-        if (!n->enabled || !n->auto_up)
-            continue;
-
-        if (!n->present)
-            continue;
-
-        if (n->auto_latched)
-            continue;
-
-        if (n->state != NODE_INACTIVE)
-            continue;
-
-        n->state = NODE_WAITING;
-        n->auto_latched = true;
-        changed = true;
-    }
-
-    return changed;
-}
-
 bool graph_evaluate(struct graph *g)
 {
-    bool changed = false;
-
-    /* Intent → desired states */
-    changed |= graph_apply_auto_up(g);
-
-    /* State machine + actions */
-    changed |= graph_state_machine(g);
-
-    return changed;
+    return graph_state_machine(g);
 }
 
 struct explain graph_explain_node(struct graph *g, const char *id)
@@ -616,14 +580,14 @@ struct explain graph_explain_node(struct graph *g, const char *id)
     if (n->state == NODE_WAITING) {
 
         /* Lower-link activation is structural, not carrier readiness. */
-        if (n->topo.parent && !n->topo.parent->activated) {
+        if (n->auto_up && !n->auto_latched && !topology_ready(n->topo.parent)) {
             e.type = EXPLAIN_BLOCKED;
             e.detail = n->topo.parent->id;
             return e;
         }
 
         /* Master activation is structural, not carrier readiness. */
-        if (n->topo.master && !n->topo.master->activated) {
+        if (n->auto_up && !n->auto_latched && !topology_ready(n->topo.master)) {
             e.type = EXPLAIN_BLOCKED;
             e.detail = n->topo.master->id;
             return e;
@@ -638,7 +602,14 @@ struct explain graph_explain_node(struct graph *g, const char *id)
             }
         }
 
-        /* 2. then signals */
+        /* 2. then presence/signals */
+        if ((n->type == NODE_LINK || n->type == NODE_L2_AGGREGATE) &&
+            !n->kernel_present) {
+            e.type = EXPLAIN_SIGNAL;
+            e.detail = "present";
+            return e;
+        }
+
         for (struct signal *s = n->signals; s; s = s->next) {
             if (!s->value) {
                 e.type = EXPLAIN_SIGNAL;

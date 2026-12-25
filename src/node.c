@@ -90,9 +90,7 @@ void node_on_present(struct node *n)
     n->activated    = false;
 
     /*
-     * DO NOT touch n->state here.
-     * Promotion out of NODE_INACTIVE is handled
-     * exclusively by graph_apply_auto_up().
+     * Readiness and optional activation are evaluated by the graph.
      */
 }
 

@@ -252,8 +252,8 @@ static struct graph *load_bridge(void)
     assert(lan1->topo.master == br && lan1->topo.is_bridge_port);
     assert(lan2->topo.master == br && lan2->topo.is_bridge_port);
     assert(lan1->kind == KIND_LINK_ETHERNET);
-    node_on_present(lan1);
-    node_on_present(lan2);
+    observe_link(g, "lan1", 2, 0, 0, AF_UNSPEC, RTM_NEWLINK);
+    observe_link(g, "lan2", 3, 0, 0, AF_UNSPEC, RTM_NEWLINK);
     /* Bridge carrier stays down until ports have been activated. */
     graph_set_signal(g, br->id, "carrier", false);
     return g;
@@ -270,8 +270,8 @@ static struct graph *load_bridge_vlan(void)
     struct node *br = graph_find_node(g, "br-lan");
     assert(br->topo.vlan_filtering);
     assert(br->topo.vlans->vid == 100 && !br->topo.vlans->next);
-    node_on_present(graph_find_node(g, "lan1"));
-    node_on_present(graph_find_node(g, "lan2"));
+    observe_link(g, "lan1", 2, 0, 0, AF_UNSPEC, RTM_NEWLINK);
+    observe_link(g, "lan2", 3, 0, 0, AF_UNSPEC, RTM_NEWLINK);
     return g;
 }
 
@@ -303,10 +303,14 @@ int main(void)
     assert(ops[4] == LAN1_MASTER && ops[5] == LAN1_UP);
     struct node *br = graph_find_node(g, "br-lan");
     assert(br->activated && br->state == NODE_WAITING);
-    assert(graph_find_node(g, "lan1")->state == NODE_ACTIVE);
+    assert(graph_find_node(g, "lan1")->state == NODE_WAITING);
+    observe_link(g, "lan1", 2, 10, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
     graph_evaluate(g);
+    assert(graph_find_node(g, "lan1")->state == NODE_ACTIVE);
     assert(count == 6);
-    graph_set_signal(g, br->id, "carrier", true);
+    observe_link(g, "br-lan", 10, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
     graph_evaluate(g);
     assert(br->state == NODE_ACTIVE && count == 6);
     graph_set_signal(g, br->id, "carrier", false);
@@ -479,6 +483,19 @@ int main(void)
            ops[6] == LAN1_MASTER && ops[7] == LAN1_UP);
     graph_evaluate(g);
     assert(count == 8);
+    graph_destroy(g);
+
+    /* An auto port can attach to an externally managed bridge. */
+    g = load_bridge();
+    br = graph_find_node(g, "br-lan");
+    br->auto_up = false;
+    graph_evaluate(g);
+    assert(count == 0 && !br->activated);
+    bridge_index = 10;
+    observe_link(g, "br-lan", 10, 0, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(count == 4 && ops[0] == LAN2_MASTER && ops[2] == LAN1_MASTER);
+    assert(!br->activated && br->state == NODE_WAITING);
     graph_destroy(g);
 
     reject_config("{\"id\":\"br-lan\",\"type\":\"bridge\","

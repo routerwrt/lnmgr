@@ -11,12 +11,15 @@ correctly for routers, hot-plug devices, and long-running systems.
 
 - **present**  
   The kernel reports that the device exists (RTM_NEWLINK received).
+  This is `kernel_present` internally, distinct from eligibility to
+  materialize a configured virtual device.
 
 - **absent**  
   The kernel reports that the device no longer exists (RTM_DELLINK received).
 
 - **auto**  
   Configuration intent: lnmgr may attempt to bring the node up automatically.
+  Omitted or false means passive observation.
 
 - **auto_latched**  
   Internal flag preventing repeated auto-activation attempts for the same
@@ -40,7 +43,9 @@ correctly for routers, hot-plug devices, and long-running systems.
 
 Auto-up only applies to nodes that are currently **present**.
 
-If a device does not exist in the kernel, lnmgr will not attempt activation.
+Externally provided physical devices must exist in the kernel first.
+Configured bridges and VLANs are eligible for materialization before
+their netdevices exist.
 
 ---
 
@@ -95,6 +100,14 @@ It does **not** mean:
 
 ---
 
+### Rule 6: Readiness is independent of activation
+
+An enabled node is monitored whether or not `auto` is set. Its configured
+signals and explicit dependencies determine readiness; netdevices must
+also be observed present in the kernel. A manually configured interface
+can be `up` while `activated` is false. An activation error remains sticky.
+Neither manual admin changes nor master changes trigger activation.
+
 ## State Transitions
 
 ### On device appearance
@@ -103,7 +116,8 @@ auto_latched = false
 activated    = false
 state        = NODE_INACTIVE
 
-Auto-up may move the node to `NODE_WAITING`.
+Graph evaluation determines readiness, independently of whether auto-up
+is permitted.
 
 ---
 
@@ -114,11 +128,12 @@ Conditions:
 - auto == true
 - present == true
 - auto_latched == false
-- state == NODE_INACTIVE
+- activation prerequisites satisfied
+- activated == false
+- no sticky failure
 
-Action:
-state        = NODE_WAITING
-auto_latched = true
+Action: latch the attempt, run activation, set `activated` on success
+or record the failure. Readiness is evaluated independently.
 ---
 
 ### On device disappearance
@@ -126,6 +141,9 @@ present → absent
 auto_latched = false
 activated    = false
 state        = NODE_INACTIVE
+
+Enabled absent netdevices report waiting during graph evaluation.
+Managed virtual device rematerialization on deletion remains future work.
 ---
 
 ## Non-Goals
