@@ -15,6 +15,7 @@
 #include "actions/actions.h"
 #include "graph.h"
 #include "kernel/kernel_address.h"
+#include "signal/signal_address.h"
 
 /* Both long-lived client types share a limit, with no preallocated slots.
  * The intrusive links allow O(1) removal on an epoll disconnect.
@@ -40,6 +41,7 @@ struct node_state {
     unsigned int configured_master_ifindex;
     bool present;
     bool activated;
+    uint32_t address_revision;
     struct signal_state *signals;
     struct node_state *next;
 };
@@ -157,6 +159,10 @@ static int wait_condition(struct graph *g, const char *id,
             return n->activated;
         return n->state == NODE_ACTIVE;
     }
+
+    int family = signal_address_family(condition);
+    if (family != AF_UNSPEC)
+        return signal_address_ready(n, family);
 
     if (!strcmp(condition, "present")) {
         /* Virtual nodes are logically present before materialization. */
@@ -343,7 +349,9 @@ static bool master_changed(struct node_state *ns, const struct node *n)
 static bool readiness_changed(struct node_state *ns, const struct node *n)
 {
     bool changed = ns->present != n->kernel_present ||
-                   ns->activated != n->activated;
+                   ns->activated != n->activated ||
+                   ns->address_revision != n->address_revision;
+    ns->address_revision = n->address_revision;
     ns->present = n->kernel_present;
     ns->activated = n->activated;
     return changed;
@@ -351,9 +359,6 @@ static bool readiness_changed(struct node_state *ns, const struct node *n)
 
 static bool json_emit_signals_nb(int fd, struct node *n)
 {
-    if (!n->signals)
-        return true;
-
     if (!write_all(fd, ", \"signals\": {", 14))
         return false;
 
@@ -379,10 +384,23 @@ static bool json_emit_signals_nb(int fd, struct node *n)
             return false;
     }
 
-    if (!write_all(fd, "}", 1))
-        return false;
+    return fd_printf_nb(fd, "%s\"ipv4\": %s, \"ipv6\": %s}",
+                      first ? "" : ", ",
+                      signal_address_ready(n, AF_INET) ? "true" : "false",
+                      signal_address_ready(n, AF_INET6) ? "true" : "false");
+}
 
-    return true;
+static bool json_emit_addresses(int fd, const struct node *n)
+{
+    if (!fd_printf_nb(fd, ", \"addresses\": ["))
+        return false;
+    for (const struct observed_address *a = n->observed_addresses; a; a = a->next) {
+        char text[IP_ADDRESS_TEXT_SIZE];
+        if (ip_address_format(&a->local, text, sizeof(text)) < 0 ||
+            !fd_printf_nb(fd, "%s\"%s\"", a == n->observed_addresses ? "" : ",", text))
+            return false;
+    }
+    return write_all(fd, "]", 1);
 }
 
 static struct node_state *
@@ -483,7 +501,7 @@ static bool json_emit_node_status(int fd, struct node *n,
         return false;
 
     return json_emit_action_error(fd, n) && json_emit_master(fd, n) &&
-           json_emit_signals_nb(fd, n);
+           json_emit_signals_nb(fd, n) && json_emit_addresses(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,
@@ -803,6 +821,9 @@ static bool handle_signal_cmd(int fd, struct graph *g, char *args)
 
         return true;
     }
+
+    if (signal_address_family(sig) != AF_UNSPEC)
+        return fd_printf_nb(fd, "{ \"error\": \"read-only signal\" }\n");
 
     bool changed = graph_set_signal(g, node, sig, val);
 

@@ -50,6 +50,7 @@ struct signal {
 
 struct node;
 struct ip_address;
+struct observed_address;
 
 /*
  * Dependency edge
@@ -71,9 +72,12 @@ struct node {
  
     bool                auto_up;
     bool present;        /* eligible for activation/materialization */
+    bool link_seen;      /* temporary marker during RTM_GETLINK dump */
     bool kernel_present; /* observed RTNL interface presence */
     unsigned int kernel_ifindex;
     unsigned int kernel_master_ifindex; /* 0 = no master */
+    struct observed_address *observed_addresses;
+    uint32_t address_revision; /* WATCH change detection */
     bool auto_latched;   /* auto-up already attempted this lifecycle */
     bool                activated;
 

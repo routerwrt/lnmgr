@@ -15,6 +15,7 @@
 #include "features/features_bridge.h"
 #include "features/features_bridge_port.h"
 #include "features/features_address.h"
+#include "signal/signal_address.h"
 
 static struct signal *find_signal(struct node *n, const char *name)
 {
@@ -73,6 +74,7 @@ static void node_destroy(struct node *n)
         free(tmp);
     }
 
+    signal_address_clear(n);
     node_features_free(n->features);
     while (n->topo.vlans) {
         struct l2_vlan *v = n->topo.vlans;
@@ -175,7 +177,8 @@ int graph_add_signal(struct graph *g,
     if (!n || !signal)
         return -1;
 
-    if (find_signal(n, signal))
+    if (signal_address_family(signal) != AF_UNSPEC ||
+        find_signal(n, signal))
         return -1;  /* duplicate */
 
     struct signal *s = calloc(1, sizeof(*s));
@@ -204,6 +207,9 @@ bool graph_set_signal(struct graph *g,
 {
     struct node *n = graph_find_node(g, node_id);
     if (!n || !signal)
+        return false;
+
+    if (signal_address_family(signal) != AF_UNSPEC)
         return false;
 
     struct signal *s = find_signal(n, signal);

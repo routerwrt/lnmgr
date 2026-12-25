@@ -267,6 +267,7 @@ int main(int argc, char **argv)
 
         bool changed = false;
         bool nl_activity = false;
+        bool link_activity = false;
 
         /* ---------- signal pipe ---------- */
         if (sig_events || !running) {
@@ -280,7 +281,7 @@ int main(int argc, char **argv)
         /* ---------- rtnetlink ---------- */
         if (nl_events & EPOLLIN) {
             DPRINTF("epoll nl_fd=%d\n", nl_fd);
-            nl_activity = signal_netlink_handle(g);
+            nl_activity = signal_netlink_handle(g, &link_activity);
             changed |= nl_activity;
         }
 
@@ -288,12 +289,13 @@ int main(int argc, char **argv)
             DPRINTF("netlink error → resync\n");
             signal_netlink_sync(g);
             changed = true;
+            link_activity = true;
         }
         /* Re-query present AP candidates on RTNL changes (including a
          * newly discovered wlan interface and driver/admin state changes).
          * Config notifications cover type-only changes.
          */
-        if (wifi_fd >= 0 && nl_events)
+        if (wifi_fd >= 0 && link_activity)
             signal_nl80211_sync(g);
 
         /* ---------- nl80211 ---------- */

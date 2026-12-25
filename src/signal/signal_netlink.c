@@ -15,9 +15,13 @@
 #include "signal_netlink.h"
 #include "graph.h"
 #include "node.h"
+#include "signal_address.h"
 
 /* private netlink socket */
 static int nl_fd = -1;
+static uint32_t dump_seq;
+static bool address_sync_needed;
+static bool full_sync_needed;
 
 /* ------------------------------------------------------------ */
 
@@ -45,7 +49,7 @@ static int open_rtnetlink(void)
 
     struct sockaddr_nl sa = {
         .nl_family = AF_NETLINK,
-        .nl_groups = RTMGRP_LINK,
+        .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR,
     };
 
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
@@ -56,24 +60,25 @@ static int open_rtnetlink(void)
     return fd;
 }
 
-static int request_getlink(int fd)
+static int request_dump(unsigned int type, uint32_t seq)
 {
     struct {
-        struct nlmsghdr  nh;
-        struct ifinfomsg ifm;
+        struct nlmsghdr nh;
+        union {
+            struct ifinfomsg link;
+            struct ifaddrmsg addr;
+        } msg;
     } req = {
         .nh = {
-            .nlmsg_len   = NLMSG_LENGTH(sizeof(struct ifinfomsg)),
-            .nlmsg_type  = RTM_GETLINK,
+            .nlmsg_len = NLMSG_LENGTH(type == RTM_GETLINK ?
+                         sizeof(struct ifinfomsg) : sizeof(struct ifaddrmsg)),
+            .nlmsg_type = type,
             .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
-            .nlmsg_seq   = 1,
-        },
-        .ifm = {
-            .ifi_family = AF_UNSPEC,
+            .nlmsg_seq = seq,
         },
     };
-
-    return send(fd, &req, req.nh.nlmsg_len, 0);
+    /* Both family fields are zero (AF_UNSPEC). */
+    return send(nl_fd, &req, req.nh.nlmsg_len, 0) < 0 ? -1 : 0;
 }
 
 /* ------------------------------------------------------------ */
@@ -98,6 +103,8 @@ static bool clear_link_state(struct graph *g, const char *ifname)
         changed = true;
     }
 
+    changed |= signal_address_clear(n);
+    n->link_seen = false;
     changed |= graph_observe_link(n, 0, 0);
 
     /* ---- signals ---- */
@@ -119,8 +126,12 @@ static bool apply_link_state(struct graph *g,
     bool changed = false;
 
     struct node *n = graph_find_node(g, ifname);
+    /* A renamed interface must not leave the old name's addresses behind. */
+    for (struct node *old = g->nodes; old; old = old->next)
+        if (old != n && old->kernel_ifindex == ifindex)
+            changed |= clear_link_state(g, old->id);
     if (!n)
-        return false;
+        return changed;
 
     /* Same name, new ifindex: end the old netdevice lifecycle. */
     if (n->kernel_ifindex && n->kernel_ifindex != ifindex)
@@ -128,8 +139,10 @@ static bool apply_link_state(struct graph *g,
 
     if (!n->kernel_present) {
         n->kernel_present = true;
+        address_sync_needed = true;
         changed = true;
     }
+    n->link_seen = true;
 
     /* ---- presence edge ---- */
     if (!n->present) {
@@ -159,6 +172,8 @@ static bool apply_link_state(struct graph *g,
 /* AF_BRIDGE VLAN notifications are not complete link observations. */
 bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
 {
+    if (nh->nlmsg_type == RTM_NEWADDR || nh->nlmsg_type == RTM_DELADDR)
+        return signal_address_apply(g, nh);
     if (nh->nlmsg_type != RTM_NEWLINK && nh->nlmsg_type != RTM_DELLINK)
         return false;
     if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
@@ -211,130 +226,184 @@ int signal_netlink_fd(void)
     return nl_fd;
 }
 
-static void drain_netlink_socket(int fd)
+/* Read complete kernel datagrams. A truncated datagram is a lost
+ * observation, just like ENOBUFS, and must trigger a resync.
+ */
+static ssize_t receive(void *buf, size_t size)
 {
-    for (;;) {
-        char buf[4096];
-        struct iovec iov = {
-            .iov_base = buf,
-            .iov_len  = sizeof(buf),
-        };
-        struct sockaddr_nl sa;
-        struct msghdr msg = {
-            .msg_name    = &sa,
-            .msg_namelen = sizeof(sa),
-            .msg_iov     = &iov,
-            .msg_iovlen  = 1,
-        };
-
-        ssize_t len = recvmsg(fd, &msg, 0);
-        if (len < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                return;
-            return;
-        }
+    struct iovec iov = { .iov_base = buf, .iov_len = size };
+    struct sockaddr_nl sa = {0};
+    struct msghdr msg = {
+        .msg_name = &sa,
+        .msg_namelen = sizeof(sa),
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+    };
+    ssize_t len = recvmsg(nl_fd, &msg, 0);
+    if (len >= 0 && (msg.msg_flags & MSG_TRUNC)) {
+        errno = ENOBUFS;
+        return -1;
     }
+    if (len >= 0 && sa.nl_pid != 0)
+        return 0;
+    return len;
 }
 
-/* initial RTM_GETLINK dump */
-int signal_netlink_sync(struct graph *g)
+/* Process multicast notifications even while a dump is in progress.
+ * Only the matching sequence can complete the requested snapshot. */
+static int receive_dump(struct graph *g, unsigned int type)
 {
-    drain_netlink_socket(nl_fd);
-
-    if (request_getlink(nl_fd) < 0)
+    uint32_t seq = ++dump_seq;
+    if (request_dump(type, seq) < 0)
         return -1;
 
-    bool done = false;
-
+    bool done = false, interrupted = false;
+    int result = 0;
     while (!done) {
-        char buf[4096];
-
-        struct iovec iov = {
-            .iov_base = buf,
-            .iov_len  = sizeof(buf),
-        };
-
-        struct sockaddr_nl sa;
-        struct msghdr msg = {
-            .msg_name    = &sa,
-            .msg_namelen = sizeof(sa),
-            .msg_iov     = &iov,
-            .msg_iovlen  = 1,
-        };
-
-        ssize_t len = recvmsg(nl_fd, &msg, 0);
+        union { struct nlmsghdr align; char bytes[8192]; } buf;
+        ssize_t len = receive(buf.bytes, sizeof(buf.bytes));
         if (len < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                /* wait for more dump data */
-                struct pollfd pfd = {
-                    .fd = nl_fd,
-                    .events = POLLIN,
-                };
-                poll(&pfd, 1, -1);
+                struct pollfd pfd = { .fd = nl_fd, .events = POLLIN };
+                if (poll(&pfd, 1, -1) < 0)
+                    return -1;
                 continue;
             }
             return -1;
         }
 
-        for (struct nlmsghdr *nh = (struct nlmsghdr *)buf;
-             NLMSG_OK(nh, len);
-             nh = NLMSG_NEXT(nh, len)) {
-
-            if (nh->nlmsg_type == NLMSG_DONE) {
-                done = true;
-                break;
+        for (struct nlmsghdr *nh = (void *)buf.bytes;
+             NLMSG_OK(nh, len); nh = NLMSG_NEXT(nh, len)) {
+            if (nh->nlmsg_seq == seq) {
+                interrupted |= !!(nh->nlmsg_flags & NLM_F_DUMP_INTR);
+                if (nh->nlmsg_type == NLMSG_DONE) {
+                    if (NLMSG_PAYLOAD(nh, 0) >= sizeof(int))
+                        memcpy(&result, NLMSG_DATA(nh), sizeof(result));
+                    done = true;
+                    continue;
+                }
+                if (nh->nlmsg_type == NLMSG_ERROR) {
+                    if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr)))
+                        result = -EPROTO;
+                    else
+                        result = ((struct nlmsgerr *)NLMSG_DATA(nh))->error;
+                    if (result)
+                        done = true;
+                    continue;
+                }
             }
-
-            signal_netlink_apply(g, nh);
+            if (nh->nlmsg_type == NLMSG_OVERRUN) {
+                errno = ENOBUFS;
+                return -1;
+            }
+            if (nh->nlmsg_seq == seq || !(nh->nlmsg_flags & NLM_F_MULTI))
+                signal_netlink_apply(g, nh);
+        }
+        if (len) {
+            errno = EPROTO;
+            return -1;
         }
     }
 
+    if (result || interrupted) {
+        errno = result < 0 ? -result : EINTR;
+        return -1;
+    }
     return 0;
 }
 
-/* ------------------------------------------------------------ */
+static int sync_addresses(struct graph *g)
+{
+    do {
+        address_sync_needed = false;
+        signal_address_dump_begin(g);
+        int ret = receive_dump(g, RTM_GETADDR);
+        if (ret < 0 && errno == EINTR) {
+            signal_address_dump_begin(g);
+            ret = receive_dump(g, RTM_GETADDR);
+        }
+        signal_address_dump_end(g, ret == 0);
+        if (ret < 0) {
+            perror("RTM_GETADDR");
+            /* Retry on the next kernel activity, never on a timer. */
+            address_sync_needed = true;
+            return ret;
+        }
+        /* A link discovered during this dump may have appeared after its
+         * address records were traversed. Observe its initial state too. */
+    } while (address_sync_needed);
+    return 0;
+}
 
-bool signal_netlink_handle(struct graph *g)
+/* Startup and recovery after lost netlink notifications. */
+int signal_netlink_sync(struct graph *g)
+{
+    int ret;
+    for (unsigned int attempt = 0; ; attempt++) {
+        for (struct node *n = g->nodes; n; n = n->next)
+            n->link_seen = false;
+        ret = receive_dump(g, RTM_GETLINK);
+        if (ret == 0 || errno != EINTR || attempt)
+            break;
+    }
+    if (ret < 0) {
+        perror("RTM_GETLINK");
+        signal_address_dump_end(g, false);
+        full_sync_needed = true;
+        return -1;
+    }
+    full_sync_needed = false;
+    for (struct node *n = g->nodes; n; n = n->next)
+        if (n->kernel_present && !n->link_seen)
+            clear_link_state(g, n->id);
+    return sync_addresses(g);
+}
+
+bool signal_netlink_handle(struct graph *g, bool *link_activity)
 {
     bool changed = false;
-
+    *link_activity = false;
     for (;;) {
-        char buf[4096];
-
-        struct iovec iov = {
-            .iov_base = buf,
-            .iov_len  = sizeof(buf),
-        };
-
-        struct sockaddr_nl sa;
-        struct msghdr msg = {
-            .msg_name    = &sa,
-            .msg_namelen = sizeof(sa),
-            .msg_iov     = &iov,
-            .msg_iovlen  = 1,
-        };
-
-        ssize_t len = recvmsg(nl_fd, &msg, 0);
+        union { struct nlmsghdr align; char bytes[8192]; } buf;
+        ssize_t len = receive(buf.bytes, sizeof(buf.bytes));
         if (len < 0) {
             if (errno == ENOBUFS) {
-                /* kernel dropped messages */
+                *link_activity = true;
                 signal_netlink_sync(g);
                 return true;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                break;
-
-            return changed;
+            break;
         }
- 
-        for (struct nlmsghdr *nh = (struct nlmsghdr *)buf;
-             NLMSG_OK(nh, len);
-             nh = NLMSG_NEXT(nh, len)) {
-
+        for (struct nlmsghdr *nh = (void *)buf.bytes;
+             NLMSG_OK(nh, len); nh = NLMSG_NEXT(nh, len)) {
+            if (nh->nlmsg_type == NLMSG_OVERRUN) {
+                *link_activity = true;
+                signal_netlink_sync(g);
+                return true;
+            }
+            if (nh->nlmsg_flags & NLM_F_MULTI)
+                continue; /* stale dump after an earlier failed resync */
+            if (nh->nlmsg_type == RTM_NEWLINK || nh->nlmsg_type == RTM_DELLINK)
+                *link_activity = true;
             changed |= signal_netlink_apply(g, nh);
         }
+        if (len) {
+            *link_activity = true;
+            signal_netlink_sync(g);
+            return true;
+        }
     }
-
+    /* A newly observed name may already have addresses (e.g. rename).
+     * One snapshot per discovery batch, never per ordinary link event. */
+    if (full_sync_needed) {
+        signal_netlink_sync(g);
+        *link_activity = true;
+        changed = true;
+    } else if (address_sync_needed) {
+        sync_addresses(g);
+        *link_activity = true;
+        changed = true;
+    }
     return changed;
 }
 
@@ -346,4 +415,6 @@ void signal_netlink_close(void)
         close(nl_fd);
         nl_fd = -1;
     }
+    address_sync_needed = false;
+    full_sync_needed = false;
 }

@@ -104,6 +104,8 @@ It does not activate or alter the node.
 | `up` | Enabled node is graph-active (observed operational readiness, independent of activation) |
 | `activated` | Enabled node has successfully completed its optional activation step; stays false for purely passive nodes |
 | `present` | RTNL has observed the interface in the kernel |
+| `ipv4` | At least one usable global-scope IPv4 address |
+| `ipv6` | At least one usable global-scope IPv6 address |
 | any other name | Corresponding node signal is true (e.g. admin_up, carrier, running, associated) |
 
 Signals need not exist yet; a future event can register them. Unknown
@@ -252,6 +254,55 @@ automatically recreated merely because they were removed.
 
 `WAIT <node> activated` can gate a service needing the configured
 addresses, even without carrier. This confirms successful kernel
-assignment, not IPv6 Duplicate Address Detection completion. This
-milestone does not observe RTM_NEWADDR/RTM_DELADDR or monitor address
-readiness; STATUS/up retains its existing link-readiness meaning.
+assignment, not IPv6 Duplicate Address Detection completion. Kernel
+assignment is distinct from observed address readiness (see below);
+STATUS/up retains its existing link-readiness meaning.
+
+
+---
+
+## 14. Address observation
+
+The daemon subscribes to RTM_NEWADDR and RTM_DELADDR for both IPv4 and
+IPv6 on its existing RTNL socket. A startup RTM_GETADDR snapshot covers
+addresses assigned before the daemon starts. Lost netlink messages
+trigger a fresh link/address snapshot; newly observed interface names
+also trigger an address snapshot. Interrupted dumps are retried once;
+a failed snapshot invalidates the address view until the next successful
+resync. No periodic polling is introduced.
+
+STATUS (all or one node), WATCH snapshots and WATCH events contain the
+actual observed local CIDR strings in `addresses`, including link-local,
+host-scope and tentative addresses. Point-to-point interfaces report
+their local address, not the peer. The order is deterministic (family,
+local address, prefix), independent of netlink notification order.
+
+Two read-only derived signals are exposed in `signals`: `ipv4` and
+`ipv6`. Each is true when the interface has at least one global-scope
+address of the corresponding family, excluding link-local ranges and
+addresses flagged tentative or dadfailed. RFC1918 IPv4 and IPv6 ULAs
+count; a deprecated but otherwise valid address also counts. The
+signals are independent of carrier, activation, enabled state, routing
+and DNS. They are reserved: they cannot be supplied as configurable
+required signals or overridden via SIGNAL.
+
+```sh
+lnmgr wait wan ipv4
+lnmgr wait wan ipv6
+```
+
+These conditions do not require `up` and do not imply Internet access.
+A caller can wait for both address and link readiness if necessary.
+
+WATCH reports an address-set change even when both readiness signals
+and the node state remain unchanged. DAD transitions that change
+readiness also produce events. Identical notifications and changes
+only to address lifetimes/metadata that do not alter readiness are not
+reported. Multiple notifications in a batch can coalesce into one
+observed snapshot; no DHCP, SLAAC or other protocol-specific logic is
+involved.
+
+SAVE still serializes only configured static address intent and existing
+graph configuration, never the observed address set or these derived
+signals. Address deletion does not re-arm auto activation or replace
+externally assigned addresses.

@@ -14,6 +14,7 @@
 #include "config.h"
 #include "link_observation.h"
 #include "socket.h"
+#include "signal/signal_address.h"
 
 static int epfd;
 
@@ -345,6 +346,185 @@ static void test_passive_virtual(void)
     puts("passive virtual links: OK");
 }
 
+/* Real RTNL address message including IFA_FLAGS and optional PPP peer. */
+static bool observe_address(struct graph *g, unsigned int index, int type,
+                            int family, const char *local, unsigned int prefix,
+                            unsigned int scope, uint32_t flags, const char *peer)
+{
+    struct {
+        struct nlmsghdr nh;
+        struct ifaddrmsg ifa;
+        char attrs[64];
+    } msg = {
+        .nh = {
+            .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg)),
+            .nlmsg_type = type,
+        },
+        .ifa = {
+            .ifa_family = family,
+            .ifa_prefixlen = prefix,
+            .ifa_index = index,
+            .ifa_scope = scope,
+            /* Deliberately different low flags: IFA_FLAGS overrides. */
+            .ifa_flags = IFA_F_TENTATIVE,
+        },
+    };
+    unsigned int bytes = family == AF_INET ? 4 : 16;
+    struct rtattr *a = (void *)msg.attrs;
+    a->rta_type = IFA_ADDRESS;
+    a->rta_len = RTA_LENGTH(bytes);
+    assert(inet_pton(family, peer ? peer : local, RTA_DATA(a)) == 1);
+    msg.nh.nlmsg_len += RTA_ALIGN(a->rta_len);
+    if (peer) {
+        a = (void *)((char *)&msg + msg.nh.nlmsg_len);
+        a->rta_type = IFA_LOCAL;
+        a->rta_len = RTA_LENGTH(bytes);
+        assert(inet_pton(family, local, RTA_DATA(a)) == 1);
+        msg.nh.nlmsg_len += RTA_ALIGN(a->rta_len);
+    }
+    a = (void *)((char *)&msg + msg.nh.nlmsg_len);
+    a->rta_type = IFA_FLAGS;
+    a->rta_len = RTA_LENGTH(sizeof(flags));
+    memcpy(RTA_DATA(a), &flags, sizeof(flags));
+    msg.nh.nlmsg_len += RTA_ALIGN(a->rta_len);
+    assert(msg.nh.nlmsg_len <= sizeof(msg));
+    return signal_netlink_apply(g, &msg.nh);
+}
+
+static void test_address_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g);
+    struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
+    assert(wan);
+    wan->enabled = true;
+    const unsigned int link_flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
+    observe_link(g, "wan", 2, 0, link_flags, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(wan->state == NODE_ACTIVE && !wan->activated);
+    expect(request(g, "WAIT wan up\n", SOCKET_CLOSE), ok);
+
+    int w4 = request(g, "WAIT wan ipv4\n", SOCKET_KEEP);
+    int w6 = request(g, "WAIT wan ipv6\n", SOCKET_KEEP);
+    int watch = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"ipv4\": false, \"ipv6\": false");
+    assert(observe_address(g, 2, RTM_NEWADDR, AF_INET6, "fe80::1", 64,
+                           RT_SCOPE_LINK, 0, NULL));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"addresses\": [\"fe80::1/64\"]");
+    expect_pending(w4);
+    expect_pending(w6);
+    assert(wan->state == NODE_ACTIVE);
+
+    /* IPv4 link-local is not a WAN-ready address, even with global scope. */
+    assert(observe_address(g, 2, RTM_NEWADDR, AF_INET, "169.254.1.1", 16,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"ipv4\": false, \"ipv6\": false");
+    expect_pending(w4);
+    assert(observe_address(g, 2, RTM_DELADDR, AF_INET, "169.254.1.1", 16,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"addresses\": [\"fe80::1/64\"]");
+
+    /* Initial IPv4 DHCP address and a tentative IPv6 address. */
+    assert(observe_address(g, 2, RTM_NEWADDR, AF_INET, "192.0.2.1", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    assert(observe_address(g, 2, RTM_NEWADDR, AF_INET6, "fd00::1", 64,
+                           RT_SCOPE_UNIVERSE, IFA_F_TENTATIVE, NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"ipv4\": true, \"ipv6\": false");
+    expect(w4, ok);
+    expect_pending(w6);
+    assert(observe_address(g, 2, RTM_NEWADDR, AF_INET6, "fd00::1", 64,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"ipv4\": true, \"ipv6\": true");
+    expect(w6, ok);
+    expect(request(g, "WAIT wan ipv6\n", SOCKET_CLOSE), ok);
+
+    /* DHCP renew/address replacement with continuous readiness. */
+    assert(!observe_address(g, 2, RTM_NEWADDR, AF_INET, "192.0.2.1", 24,
+                            RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect_pending(watch);
+    assert(observe_address(g, 2, RTM_NEWADDR, AF_INET, "192.0.2.2", 24,
+                           RT_SCOPE_UNIVERSE, 0, "192.0.2.254"));
+    assert(observe_address(g, 2, RTM_DELADDR, AF_INET, "192.0.2.1", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"addresses\": [\"192.0.2.2/24\",\"fd00::1/64\",\"fe80::1/64\"]");
+    expect(request(g, "WAIT wan ipv4\n", SOCKET_CLOSE), ok);
+    int fd = request(g, "STATUS wan\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"addresses\": [\"192.0.2.2/24\",\"fd00::1/64\",\"fe80::1/64\"]");
+    close(fd);
+    assert(wan->state == NODE_ACTIVE && !wan->activated);
+
+    /* DAD failure unsets ipv6 even though the CIDR is still listed. */
+    assert(observe_address(g, 2, RTM_NEWADDR, AF_INET6, "fd00::1", 64,
+                           RT_SCOPE_UNIVERSE, IFA_F_DADFAILED, NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"ipv4\": true, \"ipv6\": false");
+    w6 = request(g, "WAIT wan ipv6\n", SOCKET_KEEP);
+    expect_pending(w6);
+
+    /* A full resync sweeps a missed IPv4 deletion; unchanged entries don't
+     * cause a spurious event. */
+    signal_address_dump_begin(g);
+    assert(!observe_address(g, 2, RTM_NEWADDR, AF_INET6, "fd00::1", 64,
+                            RT_SCOPE_UNIVERSE, IFA_F_DADFAILED, NULL));
+    assert(!observe_address(g, 2, RTM_NEWADDR, AF_INET6, "fe80::1", 64,
+                            RT_SCOPE_LINK, 0, NULL));
+    signal_address_dump_end(g, true);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"ipv4\": false, \"ipv6\": false");
+    w4 = request(g, "WAIT wan ipv4\n", SOCKET_KEEP);
+    expect_pending(w4);
+
+    /* Observed signals cannot be injected and never leak into SAVE. */
+    assert(!graph_set_signal(g, "wan", "ipv4", true));
+    assert(graph_add_signal(g, "wan", "ipv6") < 0);
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    char saved[1024] = {0};
+    ssize_t len = read(fd, saved, sizeof(saved) - 1);
+    assert(len > 0 && !strstr(saved, "addresses") && !strstr(saved, "ipv4") &&
+           !strstr(saved, "ipv6") && !strstr(saved, "fd00"));
+    close(fd);
+
+    /* Device removal invalidates all addresses without reactivation.
+     * Late notifications for the old ifindex cannot satisfy a new device. */
+    observe_link(g, "wan", 2, 0, 0, AF_UNSPEC, RTM_DELLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"addresses\": []");
+    assert(!observe_address(g, 2, RTM_NEWADDR, AF_INET, "192.0.2.1", 24,
+                            RT_SCOPE_UNIVERSE, 0, NULL));
+    observe_link(g, "wan", 3, 0, link_flags, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"state\": \"up\"");
+    expect_pending(w4);
+    expect_pending(w6);
+    assert(observe_address(g, 3, RTM_NEWADDR, AF_INET, "192.0.2.3", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"192.0.2.3/24\"");
+    expect(w4, ok);
+
+    /* Interrupted resync invalidates readiness rather than keeping stale IP. */
+    signal_address_dump_begin(g);
+    signal_address_dump_end(g, false);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"addresses\": []");
+    expect_pending(w6);
+    close(w6);
+    close(watch);
+    reap_disconnected();
+    graph_destroy(g);
+    puts("address observation and wait: OK");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -361,7 +541,7 @@ int main(void)
     int up = request(g, "WAIT wan\n", SOCKET_KEEP);
     expect_pending(up);
     expect(request(g, "STATUS\n", SOCKET_CLOSE),
-           "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"waiting\", \"code\": \"signal\", \"present\": false, \"activated\": false }] }\n");
+           "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"waiting\", \"code\": \"signal\", \"present\": false, \"activated\": false, \"signals\": {\"ipv4\": false, \"ipv6\": false}, \"addresses\": [] }] }\n");
 
     wan->present = true;
     int present = request(g, "WAIT wan present\n", SOCKET_KEEP);
@@ -420,11 +600,11 @@ int main(void)
     expect_line_contains(watch, diagnostic);
     close(watch);
     snprintf(reply, sizeof(reply),
-             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true} }] }\n",
+             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false}, \"addresses\": [] }] }\n",
              diagnostic);
     expect(request(g, "STATUS\n", SOCKET_CLOSE), reply);
     snprintf(reply, sizeof(reply),
-             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true} }\n",
+             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false}, \"addresses\": [] }\n",
              diagnostic);
     expect(request(g, "STATUS wan\n", SOCKET_CLOSE), reply);
 
@@ -500,6 +680,7 @@ int main(void)
     reap_disconnected();
     test_passive_virtual();
     test_listener_limit();
+    test_address_observation();
     close(epfd);
     return 0;
 }

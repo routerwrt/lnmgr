@@ -1,0 +1,178 @@
+#include <stdlib.h>
+#include <string.h>
+#include <linux/rtnetlink.h>
+
+#include "graph.h"
+#include "signal_address.h"
+
+int signal_address_family(const char *name)
+{
+    if (!strcmp(name, "ipv4"))
+        return AF_INET;
+    if (!strcmp(name, "ipv6"))
+        return AF_INET6;
+    return AF_UNSPEC;
+}
+
+bool signal_address_ready(const struct node *n, int family)
+{
+    if (!n->kernel_present)
+        return false;
+    for (const struct observed_address *a = n->observed_addresses; a; a = a->next) {
+        if (a->local.family != family || a->scope != RT_SCOPE_UNIVERSE ||
+            (a->flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED)))
+            continue;
+        /* Also exclude link-local ranges explicitly if a manually assigned
+         * address was given an unusual global scope. */
+        const uint8_t *b = a->local.bytes;
+        if ((family == AF_INET && b[0] == 169 && b[1] == 254) ||
+            (family == AF_INET6 && b[0] == 0xfe && (b[1] & 0xc0) == 0x80))
+            continue;
+        return true;
+    }
+    return false;
+}
+
+static void remove_address(struct node *n, struct observed_address **pp)
+{
+    struct observed_address *a = *pp;
+    *pp = a->next;
+    free(a);
+    n->address_revision++;
+}
+
+bool signal_address_clear(struct node *n)
+{
+    bool changed = n->observed_addresses != NULL;
+    while (n->observed_addresses)
+        remove_address(n, &n->observed_addresses);
+    return changed;
+}
+
+/* Mark and sweep only around a full successful RTM_GETADDR response.
+ * A failed dump invalidates the address view rather than claiming readiness
+ * from a potentially stale or incomplete snapshot.
+ */
+void signal_address_dump_begin(struct graph *g)
+{
+    for (struct node *n = g->nodes; n; n = n->next)
+        for (struct observed_address *a = n->observed_addresses; a; a = a->next)
+            a->seen = false;
+}
+
+void signal_address_dump_end(struct graph *g, bool complete)
+{
+    for (struct node *n = g->nodes; n; n = n->next) {
+        struct observed_address **pp = &n->observed_addresses;
+        while (*pp) {
+            if (!complete || !(*pp)->seen)
+                remove_address(n, pp);
+            else
+                pp = &(*pp)->next;
+        }
+    }
+}
+
+bool signal_address_apply(struct graph *g, const struct nlmsghdr *nh)
+{
+    if ((nh->nlmsg_type != RTM_NEWADDR && nh->nlmsg_type != RTM_DELADDR) ||
+        nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg)))
+        return false;
+
+    const struct ifaddrmsg *ifa = NLMSG_DATA(nh);
+    size_t size;
+    if (ifa->ifa_family == AF_INET && ifa->ifa_prefixlen <= 32)
+        size = 4;
+    else if (ifa->ifa_family == AF_INET6 && ifa->ifa_prefixlen <= 128)
+        size = 16;
+    else
+        return false;
+
+    struct node *n = g->nodes;
+    while (n && (!n->kernel_present || n->kernel_ifindex != ifa->ifa_index))
+        n = n->next;
+    if (!n)
+        return false;
+
+    const void *local = NULL, *address = NULL;
+    uint32_t flags = ifa->ifa_flags;
+    int len = IFA_PAYLOAD(nh);
+    for (struct rtattr *a = IFA_RTA(ifa); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+        switch (a->rta_type & NLA_TYPE_MASK) {
+        case IFA_LOCAL:
+            if (RTA_PAYLOAD(a) != size)
+                return false;
+            local = RTA_DATA(a);
+            break;
+        case IFA_ADDRESS:
+            if (RTA_PAYLOAD(a) != size)
+                return false;
+            address = RTA_DATA(a);
+            break;
+        case IFA_FLAGS:
+            if (RTA_PAYLOAD(a) != sizeof(flags))
+                return false;
+            memcpy(&flags, RTA_DATA(a), sizeof(flags));
+            break;
+        }
+    }
+
+    /* IFA_LOCAL is essential on point-to-point interfaces (IFA_ADDRESS
+     * can describe the peer). IPv6 ordinarily has only IFA_ADDRESS.
+     */
+    if (!local)
+        local = address;
+    if (len || !local)
+        return false;
+
+    struct ip_address ip = {
+        .family = ifa->ifa_family,
+        .prefixlen = ifa->ifa_prefixlen,
+    };
+    memcpy(ip.bytes, local, size);
+
+    struct observed_address **pp = &n->observed_addresses;
+    /* Stable ordering by family, address bytes, prefix; independent of
+     * dump order, so duplicate notifications don't cause WATCH events. */
+    while (*pp) {
+        const struct ip_address *old = &(*pp)->local;
+        int cmp = (int)old->family - ip.family;
+        if (!cmp)
+            cmp = memcmp(old->bytes, ip.bytes, sizeof(ip.bytes));
+        if (!cmp)
+            cmp = (int)old->prefixlen - ip.prefixlen;
+        if (cmp >= 0)
+            break;
+        pp = &(*pp)->next;
+    }
+
+    struct observed_address *a = *pp;
+    bool exists = a && !memcmp(&a->local, &ip, sizeof(ip));
+    if (nh->nlmsg_type == RTM_DELADDR) {
+        if (!exists)
+            return false;
+        remove_address(n, pp);
+        return true;
+    }
+
+    if (exists) {
+        bool ready = signal_address_ready(n, ip.family);
+        a->scope = ifa->ifa_scope;
+        a->flags = flags;
+        a->seen = true;
+        if (ready == signal_address_ready(n, ip.family))
+            return false;
+    } else {
+        a = calloc(1, sizeof(*a));
+        if (!a)
+            return false;
+        a->local = ip;
+        a->scope = ifa->ifa_scope;
+        a->flags = flags;
+        a->seen = true;
+        a->next = *pp;
+        *pp = a;
+    }
+    n->address_revision++;
+    return true;
+}

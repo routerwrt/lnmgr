@@ -48,6 +48,7 @@ SRC = \
     src/json/jsmn_impl.c \
     src/enum_str.c \
     src/signal/signal_netlink.c \
+    src/signal/signal_address.c \
     src/signal/signal_nl80211.c \
     src/kernel/kernel_link.c \
     src/kernel/kernel_address.c \
@@ -89,7 +90,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync
 
 .PHONY: all clean test-protocol
 
@@ -137,3 +138,11 @@ test-basic-addresses: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-basic-addresses
 
 .PHONY: test-basic-addresses
+
+test-address-sync: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-address-sync tests/address_sync.c $^ \
+	    -Wl,--wrap=socket,--wrap=setsockopt,--wrap=bind,--wrap=send,--wrap=recvmsg
+	./build-test-address-sync
+	rm -f build-test-address-sync
+
+.PHONY: test-address-sync
