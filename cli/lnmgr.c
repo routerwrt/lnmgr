@@ -128,8 +128,9 @@ static void usage(const char *argv0)
         "  %s watch\n"
         "  %s wait <node> [condition]\n"
         "  %s add '{JSON node}'\n"
-        "  %s delete <node>\n",
-        argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+        "  %s delete <node>\n"
+        "  %s replace '{JSON node}'\n",
+        argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv)
@@ -195,21 +196,24 @@ int main(int argc, char **argv)
         }
         want_wait = true;
 
-    } else if (strcmp(argv[1], "add") == 0) {
-        if (argc != 3 || strlen(argv[2]) > LNMGR_COMMAND_MAX - 4) {
+    } else if (!strcmp(argv[1], "add") || !strcmp(argv[1], "replace")) {
+        bool replace = !strcmp(argv[1], "replace");
+        const char *verb = replace ? "REPLACE " : "ADD ";
+        size_t prefix = strlen(verb);
+        if (argc != 3 || strlen(argv[2]) > LNMGR_COMMAND_MAX - prefix) {
             usage(argv[0]);
             return 1;
         }
-        large_cmd = malloc(strlen(argv[2]) + 5);
+        large_cmd = malloc(strlen(argv[2]) + prefix + 1);
         if (!large_cmd) {
             perror("lnmgr: malloc");
             return 1;
         }
-        strcpy(large_cmd, "ADD ");
-        strcpy(large_cmd + 4, argv[2]);
+        strcpy(large_cmd, verb);
+        strcpy(large_cmd + prefix, argv[2]);
         /* Accept pretty-printed JSON in a single quoted shell argument. */
         bool quoted = false, escaped = false;
-        for (char *p = large_cmd + 4; *p; p++) {
+        for (char *p = large_cmd + prefix; *p; p++) {
             if (*p == '\n' || *p == '\r') {
                 if (quoted) {
                     free(large_cmd);
@@ -225,7 +229,7 @@ int main(int argc, char **argv)
             else if (*p == '"')
                 quoted = !quoted;
         }
-        expected = LNMGR_ADD_OK;
+        expected = replace ? LNMGR_REPLACE_OK : LNMGR_ADD_OK;
 
     } else if (strcmp(argv[1], "delete") == 0) {
         if (argc != 3 || !valid_arg(argv[2]) ||

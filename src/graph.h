@@ -45,6 +45,8 @@ struct explain {
 struct signal {
     const char *name;
     bool value;
+    bool required; /* readiness requirement, not merely an observation */
+    bool observed; /* value supplied by an observation/signal update */
     struct signal *next;
 };
 
@@ -72,12 +74,14 @@ struct node {
  
     bool                auto_up;
     bool present;        /* eligible for activation/materialization */
+    bool validation_seen; /* temporary dependency traversal marker */
     bool link_seen;      /* temporary marker during RTM_GETLINK dump */
     bool kernel_present; /* observed RTNL interface presence */
     unsigned int kernel_ifindex;
     unsigned int kernel_master_ifindex; /* 0 = no master */
     struct observed_address *observed_addresses;
     uint32_t address_revision; /* WATCH change detection */
+    uint32_t intent_revision; /* successful runtime REPLACE */
     bool auto_latched;   /* auto-up already attempted this lifecycle */
     bool                activated;
 
@@ -136,7 +140,8 @@ int graph_enable_node(struct graph *g, const char *id);
 int graph_disable_node(struct graph *g, const char *id);
 
 int graph_prepare(struct graph *g);
-int graph_prepare_added_node(struct graph *g, struct node *n);
+/* Takes ownership of candidate on success; on failure it remains detached. */
+int graph_install_node(struct graph *g, struct node *candidate, struct node *old);
 
 bool graph_state_machine(struct graph *g);
 

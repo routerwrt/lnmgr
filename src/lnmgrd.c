@@ -331,9 +331,9 @@ int main(int argc, char **argv)
 
             int r = socket_handle_client(cfd, g);
 
-            if (r == SOCKET_ADDED) {
-                /* The device may already exist, with addresses and AP
-                 * mode set before the node was added to the graph. */
+            if (r == SOCKET_ADDED || r == SOCKET_REPLACED) {
+                /* Refresh the current device facts before evaluating
+                 * newly added or explicitly replaced intent. */
                 signal_netlink_sync(g);
                 if (wifi_fd >= 0)
                     signal_nl80211_sync(g);

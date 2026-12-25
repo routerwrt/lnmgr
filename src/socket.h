@@ -11,6 +11,7 @@ enum socket_result {
     SOCKET_KEEP  = 1,
     SOCKET_MUTATE = 2,
     SOCKET_ADDED = 3, /* observe newly added node, then evaluate */
+    SOCKET_REPLACED = 4, /* refresh observations, then evaluate */
 };
 
 /* create, bind, listen */
@@ -24,6 +25,7 @@ int socket_listen(const char *path);
  *   1  → fd is a pending WAIT or subscriber, socket layer owns it
  *   2  → graph mutated, caller must close fd
  *   3  → node added, caller must close fd and resync
+ *   4  → node replaced, caller must close fd and resync
  *  -1  → protocol error, caller should close fd
  */
 int socket_handle_client(int fd, struct graph *g);

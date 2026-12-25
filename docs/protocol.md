@@ -17,7 +17,7 @@ It exposes **state**, **intent**, and **structure** — not policy.
 - Server: `lnmgrd`
 - Clients: CLI, UI, automation tools
 
-Socket filesystem permissions control connectivity. ADD and DELETE additionally
+Socket filesystem permissions control connectivity. ADD, DELETE and REPLACE additionally
 check Unix peer credentials (see section 15).
 
 ---
@@ -362,9 +362,72 @@ These graph membership events are distinct from kernel presence changes.
 A subsequent add of the same ID starts fresh observations.
 
 Only clients whose Unix peer UID matches the daemon's effective UID
-(usually root) can ADD or DELETE. An invalid startup graph does not
+(usually root) can ADD, DELETE or REPLACE. An invalid startup graph does not
 accept runtime edits. Other existing commands keep their access rules.
 
 Changes are in-memory only, with no automatic file writes. SAVE exports
 the current intent; to persist changes, explicitly save it to the startup
-configuration file. REPLACE and transactions are not yet implemented.
+configuration file. Multi-node transactions are not yet implemented.
+
+
+---
+
+## 16. Replacing node intent
+
+```sh
+lnmgr replace '{"id":"wan.35","type":"vlan","parent":"wan","vid":35,"enabled":true,"auto":true,"addresses":["198.51.100.35/24"]}'
+```
+
+The wire command is `REPLACE <JSON object>`, with the same parser,
+request bounds and peer-credential check as ADD. An existing ID is
+required. This is a complete replacement of the node's configured intent,
+not a partial JSON merge or a DELETE followed by ADD. Missing optional
+fields use the startup configuration defaults. The node's concrete type
+must remain the same; a change of type needs an explicit delete/add.
+
+The candidate is parsed, resolved and validated separately before making
+any changes to the graph. Incoming parent, master and requires references
+remain attached to the original node; outgoing references are replaced.
+Introduced dependency cycles (including mixed parent/master/requires
+cycles), invalid dependencies and incompatible dependent port VLAN
+configurations are rejected. A rejected request leaves the original
+intent, observations, activation state and diagnostics unchanged.
+
+An accepted replacement retains the node identity, list position,
+observed kernel ifindex, master ifindex, address list and current link
+signals. Observed custom signals that are omitted from the new intent
+remain observable but stop being readiness requirements. Kernel link
+signals retain their implicit readiness role; AP-mode observation
+continues for bridged Wi-Fi. Omitted, never-observed custom requirements
+are removed. SAVE excludes the removed requirements.
+
+The daemon resets the replaced node's activation latch, activated flag
+and old action error, refreshes observations and evaluates the new intent.
+Enabled `auto:true` permits one new activation attempt, even if the new
+intent is identical. Enabled `auto:false` is passive; disabled intent
+also makes no kernel changes to the replaced device. Neither operation
+invokes deactivation. Existing waiters continue to track their conditions
+on the same node (normal disabled/failed-condition rules still apply).
+Other nodes' activation latches and diagnostics are not reset.
+
+Omitting previously configured addresses, master membership or VLAN
+entries does **not** remove them from Linux. REPLACE uses the existing
+activation actions, not a destructive reconcile or automatic rollback.
+In particular, an existing VLAN with an incompatible parent or VID, or
+an existing bridge with incompatible filtering, can fail the normal
+kernel compatibility checks; REPLACE does not destroy and recreate
+such a device. Kernel failure leaves the newly accepted intent in the
+graph with its diagnostic.
+
+Success is exactly:
+```json
+{ "type": "replace", "result": "ok" }
+```
+
+This acknowledges accepted intent, not successful kernel activation.
+Use WAIT activated or STATUS afterward. WATCH sends a full node event
+with `"change": "replace"` after evaluation, even if observed state is
+unchanged. Subsequent kernel observations produce ordinary events.
+SAVE serializes the new intent, not the previously configured or
+currently observed addresses. Changes remain in memory until explicitly
+saved.

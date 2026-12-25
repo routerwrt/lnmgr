@@ -689,6 +689,230 @@ static void test_runtime_nodes(void)
     puts("runtime add/delete: OK");
 }
 
+static action_result_t fail_action(struct node *n)
+{
+    action_calls++;
+    return action_result(n, -ENOSPC, "vlan_create", n->topo.vid);
+}
+
+static const struct action_ops fail_ops = {
+    .materialize = fail_action,
+};
+
+static void test_runtime_replace(void)
+{
+    struct graph *g = graph_create();
+    assert(g && config_load_file(g, "examples/basic_vlan.json") == 0 &&
+           graph_prepare(g) == 0);
+    struct node *wan = graph_find_node(g, "wan");
+    struct node *vlan = graph_find_node(g, "wan.7");
+    assert(wan && vlan);
+    wan->actions = vlan->actions = &count_ops;
+    action_calls = 0;
+    observe_link(g, wan->id, 2, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    observe_link(g, vlan->id, 7, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    assert(observe_address(g, 7, RTM_NEWADDR, AF_INET, "192.0.2.7", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    graph_evaluate(g);
+    assert(wan->activated && vlan->activated);
+    assert(graph_add_signal(g, vlan->id, "unobserved") == 0);
+    graph_set_signal(g, vlan->id, "ready", false);
+    graph_evaluate(g);
+    assert(vlan->state == NODE_WAITING);
+    unsigned int previous_calls = action_calls;
+    struct observed_address *addresses = vlan->observed_addresses;
+    uint32_t revision = vlan->address_revision;
+    struct node_feature *features = vlan->features;
+    struct signal *signals = vlan->signals;
+
+    int watch = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"type\": \"snapshot\"");
+    int waiting = request(g, "WAIT wan.7 ready\n", SOCKET_KEEP);
+    int w6 = request(g, "WAIT wan.7 ipv6\n", SOCKET_KEEP);
+
+    expect(request(g, "REPLACE {\"id\":\"missing\",\"type\":\"link\"}\n",
+                   SOCKET_CLOSE), "{ \"error\": \"unknown node\" }\n");
+    expect(request(g, "REPLACE {\"id\":\"wan.7\",\"type\":\"ethernet\"}\n",
+                   SOCKET_CLOSE), "{ \"error\": \"node type cannot change\" }\n");
+    expect(request(g, "REPLACE {\"id\":\"wan\",\"type\":\"ethernet\","
+                   "\"requires\":[\"wan.7\"]}\n", SOCKET_CLOSE),
+           "{ \"error\": \"dependency cycle\" }\n");
+    assert(config_replace_node_json(g, "{\"id\":\"wan.7\",\"type\":\"vlan\","
+           "\"parent\":\"missing\",\"vid\":7}") < 0);
+    assert(config_replace_node_json(g, "{\"id\":\"wan.7\",\"type\":\"vlan\","
+           "\"parent\":\"wan\",\"vid\":7,\"addresses\":[\"invalid\"]}") < 0);
+    assert(vlan->features == features && vlan->signals == signals &&
+           vlan->observed_addresses == addresses && !vlan->intent_revision);
+    assert(vlan->activated && wan->activated && action_calls == previous_calls);
+    expect_pending(watch);
+    expect_pending(waiting);
+    expect_pending(w6);
+
+    const char passive[] =
+        "REPLACE {\"id\":\"wan.7\",\"type\":\"vlan\",\"parent\":\"wan\","
+        "\"vid\":7,\"enabled\":true,\"auto\":false,"
+        "\"addresses\":[\"198.51.100.7/24\"]}\n";
+    expect(request(g, passive, SOCKET_REPLACED), LNMGR_REPLACE_OK);
+    assert(graph_find_node(g, "wan.7") == vlan && g->nodes == vlan);
+    assert(vlan->observed_addresses == addresses &&
+           vlan->address_revision == revision && vlan->kernel_ifindex == 7);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"change\": \"replace\", \"id\": \"wan.7\"");
+    assert(vlan->state == NODE_ACTIVE && !vlan->activated &&
+           action_calls == previous_calls);
+    assert(wan->activated && wan->auto_latched && vlan->intent_revision == 1);
+    expect_pending(waiting);
+    expect_pending(w6);
+    expect(request(g, "WAIT wan.7 ipv4\n", SOCKET_CLOSE), ok);
+
+    /* A removed custom requirement remains observable if it had a value;
+     * an unobserved, omitted requirement disappears. SAVE contains intent. */
+    int saved = request(g, "SAVE\n", SOCKET_MUTATE);
+    char buf[1024];
+    ssize_t len = read(saved, buf, sizeof(buf)-1);
+    assert(len > 0);
+    buf[len] = 0;
+    assert(strstr(buf, "198.51.100.7/24") && !strstr(buf, "192.0.2.7/24"));
+    assert(!strstr(buf, "\"ready\"") && !strstr(buf, "\"unobserved\""));
+    close(saved);
+    assert(graph_set_signal(g, vlan->id, "ready", true));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect(waiting, ok);
+    expect_line_contains(watch, "\"ready\": true");
+    assert(observe_address(g, 7, RTM_NEWADDR, AF_INET6, "fd00:7::1", 64,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect(w6, ok);
+    expect_line_contains(watch, "fd00:7::1/64");
+
+    /* Identical intent still gives a replacement event, but no kernel
+     * writes for passive intent. A newly connected WATCH gets a snapshot
+     * and no spurious replacement event. */
+    expect(request(g, passive, SOCKET_REPLACED), LNMGR_REPLACE_OK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"change\": \"replace\"");
+    expect_pending(watch);
+    int later = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    expect_line_contains(later, "\"type\": \"snapshot\"");
+    socket_notify_subscribers(g, true);
+    expect_pending(later);
+    close(later);
+    reap_disconnected();
+
+    const char active[] =
+        "REPLACE {\"id\":\"wan.7\",\"type\":\"vlan\",\"parent\":\"wan\","
+        "\"vid\":7,\"enabled\":true,\"auto\":true}\n";
+    int activation = request(g, "WAIT wan.7 activated\n", SOCKET_KEEP);
+    expect(request(g, active, SOCKET_REPLACED), LNMGR_REPLACE_OK);
+    vlan->actions = &count_ops;
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect(activation, ok);
+    expect_line_contains(watch, "\"change\": \"replace\"");
+    assert(vlan->activated && action_calls == previous_calls + 2);
+    graph_evaluate(g);
+    assert(action_calls == previous_calls + 2);
+
+    /* An explicit retry is allowed, and a kernel failure keeps accepted
+     * intent plus its diagnostic, until a valid replacement clears it. */
+    expect(request(g, active, SOCKET_REPLACED), LNMGR_REPLACE_OK);
+    vlan->actions = &fail_ops;
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"operation\": \"vlan_create\"");
+    assert(vlan->state == NODE_FAILED && vlan->action_errno == ENOSPC);
+    assert(config_replace_node_json(g, "{\"id\":\"wan.7\",\"type\":\"vlan\"}") < 0);
+    assert(vlan->state == NODE_FAILED && vlan->action_errno == ENOSPC);
+    previous_calls = action_calls;
+    expect(request(g, passive, SOCKET_REPLACED), LNMGR_REPLACE_OK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"change\": \"replace\"");
+    assert(!vlan->action_errno && vlan->state == NODE_ACTIVE &&
+           vlan->fail_reason == FAIL_NONE && action_calls == previous_calls);
+    assert(wan->activated && wan->auto_latched);
+
+    /* Explicit auto can materialize a previously deleted virtual link. */
+    observe_link(g, vlan->id, 7, 0, 0, AF_UNSPEC, RTM_DELLINK);
+    assert(!vlan->present);
+    expect(request(g, active, SOCKET_REPLACED), LNMGR_REPLACE_OK);
+    vlan->actions = &count_ops;
+    graph_evaluate(g);
+    assert(vlan->activated && action_calls == previous_calls + 2);
+    socket_close(-1, NULL);
+    close(watch);
+    graph_destroy(g);
+    puts("runtime replace: OK");
+}
+
+static void test_replace_topology(void)
+{
+    struct graph *g = graph_create();
+    assert(g && graph_prepare(g) == 0);
+    const char bridge[] =
+        "{\"id\":\"br-a\",\"type\":\"bridge\",\"enabled\":true,"
+        "\"bridge\":{\"vlan_filtering\":true,\"vlans\":[{\"vid\":100}]}}";
+    assert(config_add_node_json(g, bridge) == 0);
+    assert(config_add_node_json(g, "{\"id\":\"br-b\",\"type\":\"bridge\","
+           "\"enabled\":true,\"bridge\":{\"vlan_filtering\":true}}") == 0);
+    assert(config_add_node_json(g, "{\"id\":\"port\",\"type\":\"ethernet\","
+           "\"enabled\":true,\"master\":\"br-a\","
+           "\"bridge-port\":{\"vlans\":[{\"vid\":100}]}}") == 0);
+    assert(config_add_node_json(g, "{\"id\":\"vlan\",\"type\":\"vlan\","
+           "\"enabled\":true,\"parent\":\"br-a\",\"vid\":100}") == 0);
+    assert(config_add_node_json(g, "{\"id\":\"service\",\"type\":\"link\","
+           "\"requires\":[\"port\"]}") == 0);
+
+    struct node *a = graph_find_node(g, "br-a"), *b = graph_find_node(g, "br-b");
+    struct node *port = graph_find_node(g, "port"), *vlan = graph_find_node(g, "vlan");
+    struct node *service = graph_find_node(g, "service");
+    assert(a && b && port && vlan && service);
+    assert(a->topo.slaves == port && port->topo.master == a);
+
+    assert(config_replace_node_json(g, "{\"id\":\"br-a\",\"type\":\"bridge\","
+           "\"enabled\":true}") == -EBUSY);
+    assert(config_replace_node_json(g, "{\"id\":\"br-a\",\"type\":\"bridge\","
+           "\"enabled\":true,\"bridge\":{\"vlan_filtering\":true},"
+           "\"requires\":[\"service\"]}") == -ELOOP);
+    assert(a->topo.vlan_filtering && a->topo.vlans->vid == 100 &&
+           a->topo.slaves == port && !a->intent_revision);
+    assert(config_replace_node_json(g, bridge) == 0);
+    assert(graph_find_node(g, "br-a") == a &&
+           a->topo.slaves == port && port->topo.master == a &&
+           vlan->topo.parent == a);
+    assert(graph_del_node(g, "br-a") == -EBUSY);
+
+    observe_link(g, port->id, 11, 10, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    assert(config_replace_node_json(g, "{\"id\":\"port\",\"type\":\"ethernet\","
+           "\"enabled\":true,\"master\":\"br-b\","
+           "\"bridge-port\":{\"vlans\":[{\"vid\":200}]}}") == 0);
+    assert(graph_find_node(g, "port") == port && !a->topo.slaves &&
+           b->topo.slaves == port && port->topo.master == b &&
+           port->topo.vlans->vid == 200 && port->kernel_master_ifindex == 10 &&
+           service->requires->node == port);
+    assert(config_replace_node_json(g, "{\"id\":\"port\",\"type\":\"ethernet\","
+           "\"enabled\":true}") == 0);
+    assert(!b->topo.slaves && !port->topo.master && !port->topo.vlans &&
+           port->kernel_master_ifindex == 10 && service->requires->node == port);
+    assert(graph_del_node(g, "br-b") == 0);
+    assert(graph_del_node(g, "port") == -EBUSY);
+    /* Parent cycles also reject before touching the old graph. */
+    assert(config_add_node_json(g, "{\"id\":\"vlan2\",\"type\":\"vlan\","
+           "\"parent\":\"vlan\",\"vid\":200}") == 0);
+    assert(config_replace_node_json(g, "{\"id\":\"vlan\",\"type\":\"vlan\","
+           "\"parent\":\"vlan2\",\"vid\":100}") == -ELOOP);
+    assert(vlan->topo.parent == a && !vlan->intent_revision);
+
+    graph_destroy(g);
+    puts("runtime replace topology: OK");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -847,6 +1071,8 @@ int main(void)
     test_address_observation();
     reap_disconnected();
     test_runtime_nodes();
+    test_runtime_replace();
+    test_replace_topology();
     close(epfd);
     return 0;
 }

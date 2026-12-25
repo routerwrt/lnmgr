@@ -45,6 +45,7 @@ struct node_state {
     bool present;
     bool activated;
     uint32_t address_revision;
+    uint32_t intent_revision;
     struct signal_state *signals;
     struct node_state *next;
 };
@@ -95,7 +96,7 @@ static int listener_add(struct listener *l, struct listener **head, int fd,
     return 0;
 }
 
-static void free_node_state(struct node_state *ns)
+static void free_signal_states(struct node_state *ns)
 {
     while (ns->signals) {
         struct signal_state *ss = ns->signals;
@@ -103,6 +104,11 @@ static void free_node_state(struct node_state *ns)
         free(ss->name);
         free(ss);
     }
+}
+
+static void free_node_state(struct node_state *ns)
+{
+    free_signal_states(ns);
     free(ns->id);
     free(ns);
 }
@@ -513,10 +519,10 @@ static bool json_emit_node_status(int fd, struct node *n,
 }
 
 static bool socket_send_event(int fd, struct node *n,
-                              const struct lnmgr_explain *ex, bool added)
+                              const struct lnmgr_explain *ex, const char *change)
 {
     return fd_printf_nb(fd, "{ \"type\": \"event\", ") &&
-           (!added || fd_printf_nb(fd, "\"change\": \"add\", ")) &&
+           (!change || fd_printf_nb(fd, "\"change\": \"%s\", ", change)) &&
            json_emit_node_status(fd, n, ex, false) &&
            fd_printf_nb(fd, " }\n");
 }
@@ -537,7 +543,11 @@ static void notify_subscribers(struct graph *g, bool admin_up)
                 continue;
 
             bool added = ns->last.status == LNMGR_STATUS_UNKNOWN;
-            bool changed = added;
+            bool replaced = ns->intent_revision != n->intent_revision;
+            ns->intent_revision = n->intent_revision;
+            if (replaced)
+                free_signal_states(ns); /* omitted requirements may disappear */
+            bool changed = added || replaced;
 
             if (ns->last.status != now.status ||
                 ns->last.code   != now.code) {
@@ -552,7 +562,8 @@ static void notify_subscribers(struct graph *g, bool admin_up)
             if (!changed)
                 continue;
 
-            if (!socket_send_event(l->fd, n, &now, added)) {
+            if (!socket_send_event(l->fd, n, &now,
+                                   added ? "add" : replaced ? "replace" : NULL)) {
                 alive = false;
                 break;   /* stop sending to this subscriber */
             }
@@ -608,6 +619,7 @@ static void subscriber_init_states(struct subscriber *s, struct graph *g)
         ns->last = lnmgr_status_for_node(g, n, true /* admin_up placeholder */);
         master_changed(ns, n);
         readiness_changed(ns, n);
+        ns->intent_revision = n->intent_revision;
         signals_changed(ns, n);
 
         if (!tail)
@@ -914,6 +926,7 @@ static int handle_graph_cmd(int fd, struct graph *g, char *line)
     }
 
     bool add = !strncmp(line, "ADD", 3);
+    bool replace = !strncmp(line, "REPLACE", 7);
     const char *arg = strchr(line, ' ');
     int ret = -EINVAL;
     if (!g->prepared)
@@ -922,6 +935,8 @@ static int handle_graph_cmd(int fd, struct graph *g, char *line)
         arg++;
         if (add)
             ret = config_add_node_json(g, arg);
+        else if (replace)
+            ret = config_replace_node_json(g, arg);
         else if (!strpbrk(arg, " \t\r\n\"\\"))
             ret = graph_del_node(g, arg);
     }
@@ -930,8 +945,11 @@ static int handle_graph_cmd(int fd, struct graph *g, char *line)
         const char *error;
         switch (-ret) {
         case EEXIST: error = "node exists"; break;
-        case ENOENT: error = add ? "unknown dependency" : "unknown node"; break;
-        case EBUSY: error = "node is referenced"; break;
+        case ENOENT: error = add || replace ? "unknown dependency" : "unknown node"; break;
+        case ESRCH: error = "unknown node"; break;
+        case ELOOP: error = "dependency cycle"; break;
+        case EOPNOTSUPP: error = "node type cannot change"; break;
+        case EBUSY: error = replace ? "incompatible dependent node" : "node is referenced"; break;
         case EPERM: error = "invalid startup graph"; break;
         case ENOMEM: error = "out of memory"; break;
         default: error = "invalid node or configuration"; break;
@@ -947,12 +965,17 @@ static int handle_graph_cmd(int fd, struct graph *g, char *line)
         return SOCKET_ADDED;
     }
 
+    if (replace) {
+        write_all(fd, LNMGR_REPLACE_OK, sizeof(LNMGR_REPLACE_OK) - 1);
+        return SOCKET_REPLACED;
+    }
+
     notify_deleted(g, arg);
     write_all(fd, LNMGR_DELETE_OK, sizeof(LNMGR_DELETE_OK) - 1);
     return SOCKET_CLOSE;
 }
 
-enum { SOCKET_CONTINUE = 4 };
+enum { SOCKET_CONTINUE = 5 };
 
 static int handle_command(int fd, struct graph *g, char *line)
 {
@@ -960,12 +983,13 @@ static int handle_command(int fd, struct graph *g, char *line)
     if (strcmp(line, "HELLO") == 0) {
         if (!fd_printf_nb(fd,
             "{ \"type\": \"hello\", \"version\": 1, "
-            "\"features\": [\"status\",\"dump\",\"save\",\"subscribe\",\"wait\",\"add\",\"delete\"] }\n"))
+            "\"features\": [\"status\",\"dump\",\"save\",\"subscribe\",\"wait\",\"add\",\"delete\",\"replace\"] }\n"))
             return SOCKET_ERROR;
         return SOCKET_CONTINUE;
     }
     if (!strcmp(line, "ADD") || !strncmp(line, "ADD ", 4) ||
-        !strcmp(line, "DELETE") || !strncmp(line, "DELETE ", 7))
+        !strcmp(line, "DELETE") || !strncmp(line, "DELETE ", 7) ||
+        !strcmp(line, "REPLACE") || !strncmp(line, "REPLACE ", 8))
         return handle_graph_cmd(fd, g, line);
 
     if (strcmp(line, "SUBSCRIBE") == 0)

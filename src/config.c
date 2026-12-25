@@ -582,7 +582,7 @@ static bool runtime_name(const char *s)
     return true;
 }
 
-int config_add_node_json(struct graph *g, const char *js)
+static int config_update_node_json(struct graph *g, const char *js, bool replace)
 {
     if (!g->prepared)
         return -EPERM;
@@ -610,8 +610,9 @@ int config_add_node_json(struct graph *g, const char *js)
     if (parse_node_object(js, toks, &i, &tmp) < 0 ||
         i != count || !runtime_name(tmp.id))
         goto out;
-    if (graph_find_node(g, tmp.id)) {
-        ret = -EEXIST;
+    struct node *old = graph_find_node(g, tmp.id);
+    if (replace ? !old : !!old) {
+        ret = replace ? -ESRCH : -EEXIST;
         goto out;
     }
     for (int r = 0; r < tmp.requires_n; r++) {
@@ -626,7 +627,10 @@ int config_add_node_json(struct graph *g, const char *js)
         if (!runtime_name(tmp.signals[j]))
             goto out;
 
-    struct node *n = graph_add_node(g, tmp.id, tmp.kind);
+    /* Stage the candidate separately. A temporary lookup view lets the
+     * existing require/signal helpers find the new node and dependencies. */
+    struct graph staged = {0};
+    struct node *n = graph_add_node(&staged, tmp.id, tmp.kind);
     if (!n) {
         ret = -ENOMEM;
         goto out;
@@ -636,22 +640,35 @@ int config_add_node_json(struct graph *g, const char *js)
     n->features = tmp.features;
     tmp.features = NULL;
 
+    n->next = g->nodes;
     for (int j = 0; j < tmp.signals_n; j++)
-        if (graph_add_signal(g, n->id, tmp.signals[j]) < 0)
+        if (graph_add_signal(&staged, n->id, tmp.signals[j]) < 0)
             goto rollback;
     for (int r = 0; r < tmp.requires_n; r++)
-        if (graph_add_require(g, n->id, tmp.requires[r]) < 0)
+        if (graph_add_require(&staged, n->id, tmp.requires[r]) < 0)
             goto rollback;
 
-    ret = graph_prepare_added_node(g, n);
+    n->next = NULL;
+    ret = graph_install_node(g, n, old);
     if (ret)
         goto rollback;
     goto out;
 
 rollback:
-    graph_del_node(g, tmp.id);
+    n->next = NULL;
+    graph_del_node(&staged, tmp.id);
 out:
     node_tmp_free(&tmp);
     free(toks);
     return ret;
+}
+
+int config_add_node_json(struct graph *g, const char *js)
+{
+    return config_update_node_json(g, js, false);
+}
+
+int config_replace_node_json(struct graph *g, const char *js)
+{
+    return config_update_node_json(g, js, true);
 }

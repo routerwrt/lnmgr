@@ -61,7 +61,7 @@ static struct node *node_create(const char *id, node_kind_t kind)
     return n;
 }
 
-static void node_destroy(struct node *n)
+static void node_free_intent(struct node *n)
 {
     struct require *r = n->requires;
     while (r) {
@@ -78,7 +78,6 @@ static void node_destroy(struct node *n)
         free(tmp);
     }
 
-    signal_address_clear(n);
     node_features_free(n->features);
     while (n->topo.vlans) {
         struct l2_vlan *v = n->topo.vlans;
@@ -86,6 +85,15 @@ static void node_destroy(struct node *n)
         free(v);
     }
 
+    n->requires = NULL;
+    n->signals = NULL;
+    n->features = NULL;
+}
+
+static void node_destroy(struct node *n)
+{
+    node_free_intent(n);
+    signal_address_clear(n);
     free(n->id);
     free(n);
 }
@@ -158,6 +166,20 @@ struct node *graph_add_node(struct graph *g,
     return n;
 }
 
+static void graph_unlink_slave(struct node *n)
+{
+    /* Unlink the reverse topology edge, without any kernel action. */
+    if (n->topo.master) {
+        struct node **pp = &n->topo.master->topo.slaves;
+        while (*pp && *pp != n)
+            pp = &(*pp)->topo.slave_next;
+        if (*pp)
+            *pp = n->topo.slave_next;
+    }
+
+    n->topo.slave_next = NULL;
+}
+
 int graph_del_node(struct graph *g, const char *id)
 {
     struct node *victim = graph_find_node(g, id);
@@ -174,14 +196,7 @@ int graph_del_node(struct graph *g, const char *id)
                 return -EBUSY;
     }
 
-    /* Unlink the reverse topology edge, without any kernel action. */
-    if (victim->topo.master) {
-        struct node **pp = &victim->topo.master->topo.slaves;
-        while (*pp && *pp != victim)
-            pp = &(*pp)->topo.slave_next;
-        if (*pp)
-            *pp = victim->topo.slave_next;
-    }
+    graph_unlink_slave(victim);
 
     struct node **pp = &g->nodes;
     while (*pp != victim)
@@ -191,11 +206,8 @@ int graph_del_node(struct graph *g, const char *id)
     return 0;
 }
 
-int graph_add_signal(struct graph *g,
-                     const char *node_id,
-                     const char *signal)
+static int node_add_signal(struct node *n, const char *signal)
 {
-    struct node *n = graph_find_node(g, node_id);
     if (!n || !signal)
         return -1;
 
@@ -213,10 +225,16 @@ int graph_add_signal(struct graph *g,
         return -1;
     }
     s->value = false;
+    s->required = true;
     s->next = n->signals;
     n->signals = s;
 
     return 0;
+}
+
+int graph_add_signal(struct graph *g, const char *node_id, const char *signal)
+{
+    return node_add_signal(graph_find_node(g, node_id), signal);
 }
 
 /*
@@ -252,11 +270,14 @@ bool graph_set_signal(struct graph *g,
         }
 
         s->value = value;
+        s->required = true;
+        s->observed = true;
         s->next = n->signals;
         n->signals = s;
         return true; /* NEW signal => changed */
     }
 
+    s->observed = true;
     if (s->value == value)
         return false; /* no change */
 
@@ -477,7 +498,7 @@ static bool signals_met(struct node *n)
         return false;
 
     for (struct signal *s = n->signals; s; s = s->next) {
-        if (!s->value)
+        if (s->required && !s->value)
             return false;
     }
     return true;
@@ -647,7 +668,7 @@ struct explain graph_explain_node(struct graph *g, const char *id)
         }
 
         for (struct signal *s = n->signals; s; s = s->next) {
-            if (!s->value) {
+            if (s->required && !s->value) {
                 e.type = EXPLAIN_SIGNAL;
                 e.detail = s->name;
                 return e;
@@ -749,6 +770,8 @@ int graph_save_json(struct graph *g, int fd)
         dprintf(fd, ", \"signals\": [");
         bool sfirst = true;
         for (struct signal *s = n->signals; s; s = s->next) {
+            if (!s->required)
+                continue;
             if (!sfirst)
                 dprintf(fd, ",");
             sfirst = false;
@@ -775,7 +798,7 @@ int graph_save_json(struct graph *g, int fd)
     return 0;
 }
 
-static int graph_build_node_topology(struct graph *g, struct node *n)
+static int graph_build_node_topology(struct node *n)
 {
     struct feat_parent *fp =
         (struct feat_parent *)node_feature_find(n, FEAT_PARENT);
@@ -799,7 +822,7 @@ static int graph_build_node_topology(struct graph *g, struct node *n)
         n->actions = &action_bridge_port_ops;
         if (n->kind == KIND_LINK_WIFI &&
             !find_signal(n, "ap_mode") &&
-            graph_add_signal(g, n->id, "ap_mode") < 0)
+            node_add_signal(n, "ap_mode") < 0)
             return -ENOMEM;
     }
     return 0;
@@ -816,7 +839,7 @@ static void graph_link_slave(struct node *n)
 static int graph_build_topology(struct graph *g)
 {
     for (struct node *n = g->nodes; n; n = n->next) {
-        int r = graph_build_node_topology(g, n);
+        int r = graph_build_node_topology(n);
         if (r)
             return r;
         graph_link_slave(n);
@@ -927,24 +950,169 @@ static int graph_resolve_vlans(struct graph *g)
     return 0;
 }
 
-/* The existing graph is valid and has no references to a new ID.
- * Only the new node needs preparation; self-references are rejected by
- * feature validation and config_add_node_json(). No existing node is reset.
- */
-int graph_prepare_added_node(struct graph *g, struct node *n)
+/* Prepare detached intent. Resolution reads the live graph but does not
+ * change it; reverse edges are installed only after validation succeeds. */
+static int graph_prepare_candidate(struct graph *g, struct node *n)
 {
     node_topology_reset(n);
     if (graph_features_validate(g, n) ||
         graph_features_resolve(g, n) ||
         graph_features_cap_check(g, n) ||
-        graph_build_node_topology(g, n) ||
+        graph_build_node_topology(n) ||
         graph_validate_node_topology(n) ||
         graph_validate_node_vlans(n))
         return -EINVAL;
 
     if (!(node_kind_lookup(n->kind)->flags & NKF_PHYSICAL))
         n->present = true;
-    graph_link_slave(n);
+    return 0;
+}
+
+/* Follow all three kinds of prerequisites, not just parent chains.
+ * The queue is bounded by the current graph size, with a temporary
+ * visited bit to keep the traversal linear and avoid recursive stacks. */
+static bool enqueue_dependency(struct node *n, struct node *old,
+                               struct node **queue, size_t *end)
+{
+    if (!n)
+        return false;
+    if (n == old)
+        return true;
+    if (!n->validation_seen) {
+        n->validation_seen = true;
+        queue[(*end)++] = n;
+    }
+    return false;
+}
+
+static int replacement_cycle(struct graph *g, struct node *candidate,
+                             struct node *old)
+{
+    size_t count = 0;
+    for (struct node *n = g->nodes; n; n = n->next)
+        count++;
+    struct node **queue = calloc(count, sizeof(*queue));
+    if (!queue)
+        return -ENOMEM;
+
+    size_t end = 0, pos = 0;
+    bool cycle = false;
+    struct node *n = candidate;
+    do {
+        cycle = enqueue_dependency(n->topo.parent, old, queue, &end) ||
+                enqueue_dependency(n->topo.master, old, queue, &end);
+        for (struct require *r = n->requires; r && !cycle; r = r->next)
+            cycle = enqueue_dependency(r->node, old, queue, &end);
+        if (cycle || pos == end)
+            break;
+        n = queue[pos++];
+    } while (true);
+
+    for (size_t i = 0; i < end; i++)
+        queue[i]->validation_seen = false;
+    free(queue);
+    return cycle ? -ELOOP : 0;
+}
+
+static bool implicit_signal(const struct node *n, const char *name)
+{
+    if (n->type != NODE_LINK && n->type != NODE_L2_AGGREGATE)
+        return false;
+    return !strcmp(name, "carrier") || !strcmp(name, "admin_up") ||
+           !strcmp(name, "running") ||
+           (n->kind == KIND_LINK_WIFI && n->topo.is_bridge_port &&
+            !strcmp(name, "ap_mode"));
+}
+
+/* Keep actual observations, not the previous list of configured
+ * requirements. Kernel link signals remain implicit readiness signals.
+ * Explicitly omitted custom signals remain observable but not required.
+ */
+static int preserve_signals(struct node *candidate, struct node *old)
+{
+    for (struct signal *s = old->signals; s; s = s->next) {
+        if (!s->observed)
+            continue;
+        /* nl80211 currently observes AP mode only for bridge ports. */
+        if (old->kind == KIND_LINK_WIFI && !strcmp(s->name, "ap_mode") &&
+            !candidate->topo.is_bridge_port)
+            continue;
+        struct signal *dst = find_signal(candidate, s->name);
+        if (!dst) {
+            if (node_add_signal(candidate, s->name))
+                return -ENOMEM;
+            dst = find_signal(candidate, s->name);
+            dst->required = implicit_signal(candidate, s->name);
+        }
+        dst->value = s->value;
+        dst->observed = true;
+    }
+    return 0;
+}
+
+int graph_install_node(struct graph *g, struct node *candidate, struct node *old)
+{
+    if (old && old->kind != candidate->kind)
+        return -EOPNOTSUPP;
+    int ret = graph_prepare_candidate(g, candidate);
+    if (ret)
+        return ret;
+
+    if (!old) {
+        candidate->next = g->nodes;
+        g->nodes = candidate;
+        graph_link_slave(candidate);
+        return 0;
+    }
+
+    /* A bridge's existing port membership still has to be valid. */
+    if (old->topo.is_bridge && !candidate->topo.vlan_filtering)
+        for (struct node *p = old->topo.slaves; p; p = p->topo.slave_next)
+            if (p->topo.vlans)
+                return -EBUSY;
+
+    ret = replacement_cycle(g, candidate, old);
+    if (ret)
+        return ret;
+    ret = preserve_signals(candidate, old);
+    if (ret)
+        return ret;
+
+    /* Commit: no further allocation or validation can fail. The node
+     * address remains stable for all incoming dependency references.
+     * Keep kernel ifindex, presence, address list and observation revision.
+     */
+    struct node *slaves = old->topo.slaves;
+    graph_unlink_slave(old);
+    clear_action_error(old);
+    node_free_intent(old);
+
+    old->enabled = candidate->enabled;
+    old->auto_up = candidate->auto_up;
+    old->signals = candidate->signals;
+    old->requires = candidate->requires;
+    old->features = candidate->features;
+    old->topo = candidate->topo;
+    old->topo.slaves = slaves;
+    old->actions = candidate->actions;
+    graph_link_slave(old);
+
+    /* A new explicit intent authorizes one new attempt; passive or
+     * disabled replacements make no kernel changes. Explicit auto may
+     * also materialize an absent virtual device again. */
+    if (old->enabled && old->auto_up && candidate->present)
+        old->present = true;
+    old->auto_latched = false;
+    old->activated = false;
+    old->state = old->enabled ? NODE_WAITING : NODE_INACTIVE;
+    old->fail_reason = FAIL_NONE;
+    old->intent_revision++;
+
+    candidate->signals = NULL;
+    candidate->requires = NULL;
+    candidate->features = NULL;
+    candidate->topo.vlans = NULL;
+    node_destroy(candidate);
     return 0;
 }
 

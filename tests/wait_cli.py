@@ -53,3 +53,13 @@ test(["wan"], b"DELETE wan\n", b'{ "error": "node is referenced" }\n',
 test(["wan"], b"DELETE wan\n", b"", False, "delete")
 test(["wan"], b"DELETE wan\n", DELETE_OK[:-1], False, "delete")
 print("runtime node CLI: OK")
+
+REPLACE_OK = b'{ "type": "replace", "result": "ok" }\n'
+test([node], b"REPLACE " + node.encode() + b"\n", REPLACE_OK, True, "replace")
+test([pretty], b"REPLACE " + pretty.replace("\n", " ").encode() + b"\n",
+     REPLACE_OK, True, "replace")
+test([node], b"REPLACE " + node.encode() + b"\n",
+     b'{ "error": "unknown node" }\n', False, "replace")
+test([node], b"REPLACE " + node.encode() + b"\n", b"", False, "replace")
+test([node], b"REPLACE " + node.encode() + b"\n", REPLACE_OK[:-1], False, "replace")
+print("runtime replace CLI: OK")
