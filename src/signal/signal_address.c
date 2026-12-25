@@ -33,10 +33,19 @@ bool signal_address_ready(const struct node *n, int family)
     return false;
 }
 
+static void address_set_changed(struct node *n, int family)
+{
+    if (family == AF_INET)
+        n->ipv4_revision++;
+    else
+        n->ipv6_revision++;
+}
+
 static void remove_address(struct node *n, struct observed_address **pp)
 {
     struct observed_address *a = *pp;
     *pp = a->next;
+    address_set_changed(n, a->local.family);
     free(a);
     n->address_revision++;
 }
@@ -55,14 +64,22 @@ bool signal_address_clear(struct node *n)
  */
 void signal_address_dump_begin(struct graph *g)
 {
+    g->address_incomplete = false;
     for (struct node *n = g->nodes; n; n = n->next)
         for (struct observed_address *a = n->observed_addresses; a; a = a->next)
             a->seen = false;
 }
 
-void signal_address_dump_end(struct graph *g, bool complete)
+bool signal_address_dump_end(struct graph *g, bool complete)
 {
+    complete = complete && !g->address_incomplete;
     for (struct node *n = g->nodes; n; n = n->next) {
+        if (!complete) {
+            n->address_known = false;
+            n->address_epoch++;
+        } else {
+            n->address_known = n->link_known;
+        }
         struct observed_address **pp = &n->observed_addresses;
         while (*pp) {
             if (!complete || !(*pp)->seen)
@@ -71,6 +88,7 @@ void signal_address_dump_end(struct graph *g, bool complete)
                 pp = &(*pp)->next;
         }
     }
+    return complete;
 }
 
 bool signal_address_apply(struct graph *g, const struct nlmsghdr *nh)
@@ -164,14 +182,19 @@ bool signal_address_apply(struct graph *g, const struct nlmsghdr *nh)
             return false;
     } else {
         a = calloc(1, sizeof(*a));
-        if (!a)
-            return false;
+        if (!a) {
+            n->address_known = false;
+            n->address_epoch++;
+            g->address_incomplete = true;
+            return true;
+        }
         a->local = ip;
         a->scope = ifa->ifa_scope;
         a->flags = flags;
         a->seen = true;
         a->next = *pp;
         *pp = a;
+        address_set_changed(n, ip.family);
     }
     n->address_revision++;
     return true;

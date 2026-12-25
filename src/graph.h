@@ -76,10 +76,15 @@ struct node {
     bool present;        /* eligible for activation/materialization */
     bool validation_seen; /* temporary dependency traversal marker */
     bool link_seen;      /* temporary marker during RTM_GETLINK dump */
+    bool link_known;     /* complete presence observation */
+    bool address_known;  /* complete address set */
+    uint32_t link_epoch, address_epoch; /* observation gaps */
+    uint32_t link_lifecycle; /* distinguishes successive netdevices */
     bool kernel_present; /* observed RTNL interface presence */
     unsigned int kernel_ifindex;
     unsigned int kernel_master_ifindex; /* 0 = no master */
     struct observed_address *observed_addresses;
+    uint32_t ipv4_revision, ipv6_revision; /* address-set changes only */
     uint32_t address_revision; /* WATCH change detection */
     uint32_t intent_revision; /* successful runtime REPLACE */
     bool auto_latched;   /* auto-up already attempted this lifecycle */
@@ -110,6 +115,7 @@ struct node {
  */
 struct graph {
     struct node *nodes;
+    bool address_incomplete; /* allocation failure during address observation */
     bool prepared; /* startup graph passed structural validation */
 };
 

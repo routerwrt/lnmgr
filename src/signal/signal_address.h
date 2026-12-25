@@ -19,7 +19,7 @@ struct observed_address {
 bool signal_address_apply(struct graph *g, const struct nlmsghdr *nh);
 bool signal_address_clear(struct node *n);
 void signal_address_dump_begin(struct graph *g);
-void signal_address_dump_end(struct graph *g, bool complete);
+bool signal_address_dump_end(struct graph *g, bool complete);
 bool signal_address_ready(const struct node *n, int family);
 /* Returns AF_UNSPEC for an ordinary, non-address signal name. */
 int signal_address_family(const char *name);

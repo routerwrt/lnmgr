@@ -19,6 +19,7 @@
 int  signal_netlink_fd(void);
 
 int signal_netlink_sync(struct graph *g);
+void signal_netlink_invalidate(struct graph *g);
 
 /* Shared parser for link and address observations. */
 struct nlmsghdr;

@@ -314,7 +314,7 @@ int main(void)
     wlan = graph_find_node(g, "wlan0");
     assert(signal_nl80211_sync(g) == 0);
     mode_reply(NL80211_CMD_NEW_INTERFACE, query_seq, NL80211_IFTYPE_STATION, true);
-    assert(!signal_nl80211_handle(g));
+    assert(signal_nl80211_handle(g)); /* first observed false is new information */
     graph_evaluate(g);
     assert(wlan->state == NODE_WAITING && !wlan->activated && !port_add);
     mode_reply(NL80211_CMD_SET_INTERFACE, 0, NL80211_IFTYPE_AP, false);

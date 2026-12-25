@@ -125,7 +125,7 @@ static void usage(const char *argv0)
         "  %s status [node]\n"
         "  %s dump\n"
         "  %s save\n"
-        "  %s watch\n"
+        "  %s watch [node]\n"
         "  %s wait <node> [condition]\n"
         "  %s add '{JSON node}'\n"
         "  %s delete <node>\n"
@@ -175,11 +175,14 @@ int main(int argc, char **argv)
         snprintf(cmd, sizeof(cmd), "SAVE");
 
     } else if (strcmp(argv[1], "watch") == 0) {
-        if (argc != 2) {
+        if (argc == 2) {
+            snprintf(cmd, sizeof(cmd), "SUBSCRIBE");
+        } else if (argc == 3 && valid_arg(argv[2]) && strlen(argv[2]) <= 63) {
+            snprintf(cmd, sizeof(cmd), "SUBSCRIBE %s", argv[2]);
+        } else {
             usage(argv[0]);
             return 1;
         }
-        snprintf(cmd, sizeof(cmd), "SUBSCRIBE");
         want_watch = true;
 
     } else if (strcmp(argv[1], "wait") == 0) {

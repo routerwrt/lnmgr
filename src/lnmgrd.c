@@ -287,6 +287,7 @@ int main(int argc, char **argv)
 
         if (nl_events & (EPOLLERR | EPOLLHUP)) {
             DPRINTF("netlink error → resync\n");
+            signal_netlink_invalidate(g);
             signal_netlink_sync(g);
             changed = true;
             link_activity = true;
@@ -303,6 +304,7 @@ int main(int argc, char **argv)
             changed |= signal_nl80211_handle(g);
 
         if (wifi_events & (EPOLLERR | EPOLLHUP)) {
+            signal_nl80211_invalidate(g);
             signal_nl80211_sync(g);
             changed = true;
         }

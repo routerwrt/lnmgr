@@ -39,6 +39,8 @@ static void expect(int fd, const char *reply)
     char buf[1024];
     size_t i = 0;
     ssize_t n;
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    assert(poll(&pfd, 1, 1000) > 0);
     while ((n = read(fd, buf + i, sizeof(buf) - i - 1)) > 0) {
         i += n;
         assert(i < sizeof(buf) - 1);
@@ -55,7 +57,7 @@ static void expect_pending(int fd)
     assert(poll(&pfd, 1, 0) == 0);
 }
 
-static void expect_line_contains(int fd, const char *part)
+static void expect_line_filtered(int fd, const char *part, const char *excluded)
 {
     char buf[1024];
     size_t i = 0;
@@ -65,6 +67,13 @@ static void expect_line_contains(int fd, const char *part)
     } while (buf[i++] != '\n');
     buf[i] = 0;
     assert(strstr(buf, part));
+    if (excluded)
+        assert(!strstr(buf, excluded));
+}
+
+static void expect_line_contains(int fd, const char *part)
+{
+    expect_line_filtered(fd, part, NULL);
 }
 
 /* Like the daemon, reap the entire batch before notifying any listener. */
@@ -105,12 +114,13 @@ static void test_listener_limit(void)
 
     /* Immediate WAIT replies do not consume a listener slot. */
     wan->state = NODE_ACTIVE;
+    wan->link_known = wan->kernel_present = true;
     expect(request(g, "WAIT wan up\n", SOCKET_CLOSE), ok);
 
     /* Disconnect a middle entry, then reuse capacity with a WATCH. */
     close(listeners[3]);
     assert(reap_disconnected() == 1);
-    listeners[3] = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    listeners[3] = request(g, "SUBSCRIBE wan\n", SOCKET_KEEP);
     expect_line_contains(listeners[3], "\"type\": \"snapshot\"");
     assert(reap_disconnected() == 0);
     expect(request(g, "WAIT wan carrier\n", SOCKET_CLOSE),
@@ -392,6 +402,172 @@ static bool observe_address(struct graph *g, unsigned int index, int type,
     return signal_netlink_apply(g, &msg.nh);
 }
 
+static void test_wait_conditions(void)
+{
+    struct graph *g = graph_create();
+    assert(g);
+    struct node *n = graph_add_node(g, "usb-eth", KIND_LINK_ETHERNET);
+    assert(n);
+    n->enabled = true;
+    const unsigned int flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
+
+    /* Unknown is neither false nor true; first observation is a baseline. */
+    int absent = request(g, "WAIT usb-eth absent\n", SOCKET_KEEP);
+    int present = request(g, "WAIT usb-eth present\n", SOCKET_KEEP);
+    int pc = request(g, "WAIT usb-eth present_changed\n", SOCKET_KEEP);
+    int cc = request(g, "WAIT usb-eth carrier_changed\n", SOCKET_KEEP);
+    int nc = request(g, "WAIT usb-eth no_carrier\n", SOCKET_KEEP);
+    int ad = request(g, "WAIT usb-eth admin_down\n", SOCKET_KEEP);
+    int no4 = request(g, "WAIT usb-eth no_ipv4\n", SOCKET_KEEP);
+    int no6 = request(g, "WAIT usb-eth no_ipv6\n", SOCKET_KEEP);
+    int ac4 = request(g, "WAIT usb-eth ipv4_changed\n", SOCKET_KEEP);
+    int ac6 = request(g, "WAIT usb-eth ipv6_changed\n", SOCKET_KEEP);
+    int mc = request(g, "WAIT usb-eth master_changed\n", SOCKET_KEEP);
+    int sc = request(g, "WAIT usb-eth state_changed\n", SOCKET_KEEP);
+    socket_notify_subscribers(g, true);
+    expect_pending(absent); expect_pending(present); expect_pending(pc);
+    expect_pending(cc); expect_pending(nc); expect_pending(ad);
+    expect_pending(no4); expect_pending(no6);
+    expect_pending(ac4); expect_pending(ac6);
+    expect_pending(mc); expect_pending(sc);
+
+    /* A completed initial dump, with no interface of the configured name. */
+    n->link_known = true;
+    signal_address_dump_begin(g);
+    signal_address_dump_end(g, true);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect(absent, ok); expect(no4, ok); expect(no6, ok);
+    expect_pending(pc); expect_pending(ac4); expect_pending(ac6);
+    expect_pending(cc); expect_pending(nc); expect_pending(ad);
+    expect_pending(mc); expect_pending(sc);
+
+    observe_link(g, n->id, 12, 0, 0, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    /* In the daemon, discovery and the initial address dump are one batch. */
+    int empty = request(g, "WAIT usb-eth no_ipv4\n", SOCKET_KEEP);
+    int ready = request(g, "WAIT usb-eth ipv4\n", SOCKET_KEEP);
+    signal_address_dump_begin(g);
+    assert(observe_address(g, 12, RTM_NEWADDR, AF_INET, "192.0.2.1", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    signal_address_dump_end(g, true);
+    socket_notify_subscribers(g, true);
+    expect(ac4, ok); expect(ready, ok);
+    expect(present, ok); expect(pc, ok); expect(nc, ok); expect(ad, ok);
+    expect_pending(cc); expect_pending(mc); expect_pending(sc);
+    expect_pending(empty); expect_pending(ac6);
+
+    observe_link(g, n->id, 12, 9, flags, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect(cc, ok); expect(mc, ok); expect(sc, ok);
+
+    /* A known nonempty set is a baseline too; duplicate and other family
+     * notifications cannot complete an IPv4-change waiter. */
+    ac4 = request(g, "WAIT usb-eth ipv4_changed\n", SOCKET_KEEP);
+    assert(!observe_address(g, 12, RTM_NEWADDR, AF_INET, "192.0.2.1", 24,
+                            RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect_pending(ac4);
+    assert(observe_address(g, 12, RTM_NEWADDR, AF_INET6, "fd00::1", 64,
+                           RT_SCOPE_UNIVERSE, IFA_F_TENTATIVE, NULL));
+    socket_notify_subscribers(g, true);
+    expect(ac6, ok); expect_pending(ac4);
+    ac6 = request(g, "WAIT usb-eth ipv6_changed\n", SOCKET_KEEP);
+    assert(observe_address(g, 12, RTM_NEWADDR, AF_INET6, "fd00::1", 64,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect_pending(ac6); expect_pending(ac4);
+    assert(observe_address(g, 12, RTM_NEWADDR, AF_INET, "192.0.2.2", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect(ac4, ok); expect_pending(empty);
+    ac4 = request(g, "WAIT usb-eth ipv4_changed\n", SOCKET_KEEP);
+    assert(observe_address(g, 12, RTM_DELADDR, AF_INET, "192.0.2.1", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect(ac4, ok); expect_pending(empty);
+    ac4 = request(g, "WAIT usb-eth ipv4_changed\n", SOCKET_KEEP);
+    assert(observe_address(g, 12, RTM_DELADDR, AF_INET, "192.0.2.2", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect(ac4, ok); expect(empty, ok);
+
+    /* An interrupted snapshot is unknown, not an empty address set.
+     * Even a complete replacement snapshot must only rebase change waiters. */
+    ac4 = request(g, "WAIT usb-eth ipv4_changed\n", SOCKET_KEEP);
+    signal_address_dump_begin(g);
+    signal_address_dump_end(g, false);
+    no4 = request(g, "WAIT usb-eth no_ipv4\n", SOCKET_KEEP);
+    no6 = request(g, "WAIT usb-eth no_ipv6\n", SOCKET_KEEP);
+    socket_notify_subscribers(g, true);
+    expect_pending(ac4); expect_pending(ac6);
+    expect_pending(no4); expect_pending(no6);
+    signal_address_dump_begin(g);
+    assert(observe_address(g, 12, RTM_NEWADDR, AF_INET, "192.0.2.3", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    signal_address_dump_end(g, true);
+    socket_notify_subscribers(g, true);
+    expect(no6, ok); expect_pending(no4);
+    expect_pending(ac4); expect_pending(ac6);
+    assert(observe_address(g, 12, RTM_DELADDR, AF_INET, "192.0.2.3", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect(ac4, ok); expect(no4, ok);
+
+    /* Loss followed by a resync in the same event batch also rebases. */
+    pc = request(g, "WAIT usb-eth present_changed\n", SOCKET_KEEP);
+    cc = request(g, "WAIT usb-eth carrier_changed\n", SOCKET_KEEP);
+    signal_netlink_invalidate(g);
+    int down = request(g, "WAIT usb-eth no_carrier\n", SOCKET_KEEP);
+    expect_pending(down);
+    observe_link(g, n->id, 12, 9, 0, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect(down, ok); expect_pending(cc); expect_pending(pc);
+    /* Unplug: carrier unknown, presence known absent. */
+    observe_link(g, n->id, 12, 0, 0, AF_UNSPEC, RTM_DELLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect(pc, ok); expect_pending(cc);
+    nc = request(g, "WAIT usb-eth no_carrier\n", SOCKET_KEEP);
+    pc = request(g, "WAIT usb-eth present_changed\n", SOCKET_KEEP);
+    observe_link(g, n->id, 13, 0, flags, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect(pc, ok); expect_pending(cc); expect_pending(nc);
+    observe_link(g, n->id, 13, 0, 0, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect(cc, ok); expect(nc, ok);
+    close(ac6);
+    assert(reap_disconnected() == 1);
+
+    /* Initial known-present and nonempty snapshots are baselines, not
+     * changes from the zero-initialized storage in a graph node. */
+    struct node *late = graph_add_node(g, "late", KIND_LINK_ETHERNET);
+    assert(late);
+    late->enabled = true;
+    pc = request(g, "WAIT late present_changed\n", SOCKET_KEEP);
+    ac4 = request(g, "WAIT late ipv4_changed\n", SOCKET_KEEP);
+    no4 = request(g, "WAIT late no_ipv4\n", SOCKET_KEEP);
+    observe_link(g, late->id, 14, 0, flags, AF_UNSPEC, RTM_NEWLINK);
+    signal_address_dump_begin(g);
+    assert(observe_address(g, 14, RTM_NEWADDR, AF_INET, "192.0.2.4", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    signal_address_dump_end(g, true);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_pending(pc); expect_pending(ac4); expect_pending(no4);
+    observe_link(g, late->id, 14, 0, 0, AF_UNSPEC, RTM_DELLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect(pc, ok); expect(ac4, ok); expect(no4, ok);
+    assert(reap_disconnected() == 0);
+    graph_destroy(g);
+    puts("positive, negative and change wait conditions: OK");
+}
+
 static void test_address_observation(void)
 {
     struct graph *g = graph_create();
@@ -401,6 +577,8 @@ static void test_address_observation(void)
     wan->enabled = true;
     const unsigned int link_flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
     observe_link(g, "wan", 2, 0, link_flags, AF_UNSPEC, RTM_NEWLINK);
+    signal_address_dump_begin(g);
+    signal_address_dump_end(g, true);
     graph_evaluate(g);
     assert(wan->state == NODE_ACTIVE && !wan->activated);
     expect(request(g, "WAIT wan up\n", SOCKET_CLOSE), ok);
@@ -502,6 +680,8 @@ static void test_address_observation(void)
     assert(!observe_address(g, 2, RTM_NEWADDR, AF_INET, "192.0.2.1", 24,
                             RT_SCOPE_UNIVERSE, 0, NULL));
     observe_link(g, "wan", 3, 0, link_flags, AF_UNSPEC, RTM_NEWLINK);
+    signal_address_dump_begin(g);
+    signal_address_dump_end(g, true);
     graph_evaluate(g);
     socket_notify_subscribers(g, true);
     expect_line_contains(watch, "\"state\": \"up\"");
@@ -662,6 +842,8 @@ static void test_runtime_nodes(void)
     port->actions = &count_ops;
     observe_link(g, port->id, 11, 10, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
                  AF_UNSPEC, RTM_NEWLINK);
+    signal_address_dump_begin(g);
+    signal_address_dump_end(g, true);
     assert(observe_address(g, 11, RTM_NEWADDR, AF_INET, "192.0.2.1", 24,
                            RT_SCOPE_UNIVERSE, 0, NULL));
     graph_evaluate(g);
@@ -713,6 +895,8 @@ static void test_runtime_replace(void)
                  AF_UNSPEC, RTM_NEWLINK);
     observe_link(g, vlan->id, 7, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
                  AF_UNSPEC, RTM_NEWLINK);
+    signal_address_dump_begin(g);
+    signal_address_dump_end(g, true);
     assert(observe_address(g, 7, RTM_NEWADDR, AF_INET, "192.0.2.7", 24,
                            RT_SCOPE_UNIVERSE, 0, NULL));
     graph_evaluate(g);
@@ -913,6 +1097,122 @@ static void test_replace_topology(void)
     puts("runtime replace topology: OK");
 }
 
+static void test_selective_watch(void)
+{
+    struct graph *g = graph_create();
+    assert(g && graph_prepare(g) == 0);
+    const char wan[] =
+        "{\"id\":\"wan\",\"type\":\"ethernet\",\"enabled\":true}";
+    const char vlan[] =
+        "{\"id\":\"wan.35\",\"type\":\"vlan\",\"parent\":\"wan\","
+        "\"vid\":35,\"enabled\":true,\"auto\":false}";
+    assert(config_add_node_json(g, wan) == 0);
+    assert(config_add_node_json(g, vlan) == 0);
+    observe_link(g, "wan", 2, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    observe_link(g, "wan.35", 35, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+
+    expect(request(g, "SUBSCRIBE \n", SOCKET_CLOSE),
+           "{ \"error\": \"invalid syntax\" }\n");
+    expect(request(g, "SUBSCRIBE wan wan.35\n", SOCKET_CLOSE),
+           "{ \"error\": \"invalid syntax\" }\n");
+    expect(request(g, "SUBSCRIBE \"wan\"\n", SOCKET_CLOSE),
+           "{ \"error\": \"invalid syntax\" }\n");
+
+    int global = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    int w = request(g, "SUBSCRIBE wan\n", SOCKET_KEEP);
+    int v = request(g, "SUBSCRIBE wan.35\n", SOCKET_KEEP);
+    int v2 = request(g, "SUBSCRIBE wan.35\n", SOCKET_KEEP);
+    int future = request(g, "SUBSCRIBE hot0\n", SOCKET_KEEP);
+    expect_line_contains(global, "\"type\": \"snapshot\"");
+    expect_line_filtered(w, "\"id\": \"wan\"", "\"id\": \"wan.35\"");
+    expect_line_filtered(v, "\"id\": \"wan.35\"", "\"id\": \"wan\"");
+    expect_line_filtered(v2, "\"id\": \"wan.35\"", "\"id\": \"wan\"");
+    expect_line_contains(future, "{ \"type\": \"snapshot\", \"nodes\": [] }");
+
+    /* Address changes on the parent are not forwarded to a VLAN watch. */
+    assert(observe_address(g, 2, RTM_NEWADDR, AF_INET, "192.0.2.1", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(global, "\"id\": \"wan\"");
+    expect_line_contains(w, "192.0.2.1/24");
+    expect_pending(v);
+    expect_pending(v2);
+    expect_pending(future);
+
+    assert(observe_address(g, 35, RTM_NEWADDR, AF_INET, "192.0.2.35", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(global, "192.0.2.35/24");
+    expect_line_contains(v, "192.0.2.35/24");
+    expect_line_contains(v2, "192.0.2.35/24");
+    expect_pending(w);
+    expect_pending(future);
+    socket_notify_subscribers(g, true);
+    expect_pending(global);
+    expect_pending(v);
+    expect_pending(v2);
+
+    /* A replacement is not a new WATCH or a new identity. */
+    assert(config_replace_node_json(g, vlan) == 0);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(global, "\"change\": \"replace\", \"id\": \"wan.35\"");
+    expect_line_contains(v, "\"change\": \"replace\", \"id\": \"wan.35\"");
+    expect_line_contains(v2, "\"change\": \"replace\", \"id\": \"wan.35\"");
+    expect_pending(w);
+    expect_pending(future);
+
+    /* Disconnect only one of two selective listeners. The other survives. */
+    close(v2);
+    assert(reap_disconnected() == 1);
+
+    int waiting = request(g, "WAIT wan.35 ipv6\n", SOCKET_KEEP);
+    expect(request(g, "DELETE wan.35\n", SOCKET_CLOSE), LNMGR_DELETE_OK);
+    expect(waiting, "{ \"error\": \"unknown node\" }\n");
+    expect_line_contains(global, "\"change\": \"delete\", \"id\": \"wan.35\"");
+    expect_line_contains(v, "\"change\": \"delete\", \"id\": \"wan.35\"");
+    expect_pending(w);
+    expect_pending(future);
+    expect_pending(v);
+
+    assert(config_add_node_json(g, vlan) == 0);
+    observe_link(g, "wan.35", 35, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(global, "\"change\": \"add\", \"id\": \"wan.35\"");
+    expect_line_contains(v, "\"change\": \"add\", \"id\": \"wan.35\"");
+    expect_pending(w);
+    expect_pending(future);
+
+    /* A subscription to a future ID starts with an empty snapshot and
+     * becomes live when that node is registered. */
+    expect(request(g, "ADD {\"id\":\"hot0\",\"type\":\"ethernet\","
+                   "\"enabled\":true}\n", SOCKET_ADDED), LNMGR_ADD_OK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(global, "\"change\": \"add\", \"id\": \"hot0\"");
+    expect_line_contains(future, "\"change\": \"add\", \"id\": \"hot0\"");
+    expect_pending(w);
+    expect_pending(v);
+    expect(request(g, "DELETE hot0\n", SOCKET_CLOSE), LNMGR_DELETE_OK);
+    expect_line_contains(global, "\"change\": \"delete\", \"id\": \"hot0\"");
+    expect_line_contains(future, "\"change\": \"delete\", \"id\": \"hot0\"");
+    expect_pending(w);
+    expect_pending(v);
+
+    close(global);
+    close(w);
+    close(v);
+    close(future);
+    assert(reap_disconnected() == 4);
+    graph_destroy(g);
+    puts("selective watch: OK");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -934,7 +1234,7 @@ int main(void)
     wan->present = true;
     int present = request(g, "WAIT wan present\n", SOCKET_KEEP);
     expect_pending(present);
-    wan->kernel_present = true;
+    wan->link_known = wan->kernel_present = true;
     socket_notify_subscribers(g, true);
     expect(present, ok);
     expect_pending(up);
@@ -1068,11 +1368,13 @@ int main(void)
     reap_disconnected();
     test_passive_virtual();
     test_listener_limit();
+    test_wait_conditions();
     test_address_observation();
     reap_disconnected();
     test_runtime_nodes();
     test_runtime_replace();
     test_replace_topology();
+    test_selective_watch();
     close(epfd);
     return 0;
 }

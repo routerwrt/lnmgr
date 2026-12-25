@@ -92,7 +92,10 @@ static bool clear_link_state(struct graph *g, const char *ifname)
     if (!n)
         return false;
 
+    changed |= !n->link_known || !n->address_known;
+    n->link_known = n->address_known = true;
     if (n->kernel_present) {
+        n->link_lifecycle++;
         n->kernel_present = false;
         changed = true;
     }
@@ -111,8 +114,12 @@ static bool clear_link_state(struct graph *g, const char *ifname)
     changed |= graph_set_signal(g, ifname, "carrier",  false);
     changed |= graph_set_signal(g, ifname, "admin_up", false);
     changed |= graph_set_signal(g, ifname, "running",  false);
-    if (n->kind == KIND_LINK_WIFI && n->topo.is_bridge_port)
+    if (n->kind == KIND_LINK_WIFI && n->topo.is_bridge_port) {
         changed |= graph_set_signal(g, ifname, "ap_mode", false);
+        for (struct signal *s = n->signals; s; s = s->next)
+            if (!strcmp(s->name, "ap_mode"))
+                s->observed = false;
+    }
 
     return changed;
 }
@@ -137,7 +144,11 @@ static bool apply_link_state(struct graph *g,
     if (n->kernel_ifindex && n->kernel_ifindex != ifindex)
         changed |= clear_link_state(g, ifname);
 
+    changed |= !n->link_known;
+    n->link_known = true;
     if (!n->kernel_present) {
+        n->link_lifecycle++;
+        n->address_known = false;
         n->kernel_present = true;
         address_sync_needed = true;
         changed = true;
@@ -319,11 +330,20 @@ static int sync_addresses(struct graph *g)
         signal_address_dump_begin(g);
         int ret = receive_dump(g, RTM_GETADDR);
         if (ret < 0 && errno == EINTR) {
+            for (struct node *n = g->nodes; n; n = n->next)
+                n->address_epoch++;
             signal_address_dump_begin(g);
             ret = receive_dump(g, RTM_GETADDR);
         }
-        signal_address_dump_end(g, ret == 0);
+        if (!signal_address_dump_end(g, ret == 0) && ret == 0) {
+            errno = ENOMEM;
+            ret = -1;
+        }
         if (ret < 0) {
+            if (errno == ENOBUFS || errno == EPROTO) {
+                signal_netlink_invalidate(g);
+                full_sync_needed = true;
+            }
             perror("RTM_GETADDR");
             /* Retry on the next kernel activity, never on a timer. */
             address_sync_needed = true;
@@ -333,6 +353,19 @@ static int sync_addresses(struct graph *g)
          * address records were traversed. Observe its initial state too. */
     } while (address_sync_needed);
     return 0;
+}
+
+/* Observations across lost notifications cannot establish a change. */
+void signal_netlink_invalidate(struct graph *g)
+{
+    for (struct node *n = g->nodes; n; n = n->next) {
+        n->link_known = n->address_known = false;
+        n->link_epoch++;
+        n->address_epoch++;
+        for (struct signal *s = n->signals; s; s = s->next)
+            if (!strcmp(s->name, "ap_mode"))
+                s->observed = false;
+    }
 }
 
 /* Startup and recovery after lost netlink notifications. */
@@ -345,17 +378,21 @@ int signal_netlink_sync(struct graph *g)
         ret = receive_dump(g, RTM_GETLINK);
         if (ret == 0 || errno != EINTR || attempt)
             break;
+        signal_netlink_invalidate(g);
     }
     if (ret < 0) {
         perror("RTM_GETLINK");
+        signal_netlink_invalidate(g);
         signal_address_dump_end(g, false);
         full_sync_needed = true;
         return -1;
     }
     full_sync_needed = false;
-    for (struct node *n = g->nodes; n; n = n->next)
+    for (struct node *n = g->nodes; n; n = n->next) {
         if (n->kernel_present && !n->link_seen)
             clear_link_state(g, n->id);
+        n->link_known = true;
+    }
     return sync_addresses(g);
 }
 
@@ -369,6 +406,7 @@ bool signal_netlink_handle(struct graph *g, bool *link_activity)
         if (len < 0) {
             if (errno == ENOBUFS) {
                 *link_activity = true;
+                signal_netlink_invalidate(g);
                 signal_netlink_sync(g);
                 return true;
             }
@@ -378,6 +416,7 @@ bool signal_netlink_handle(struct graph *g, bool *link_activity)
              NLMSG_OK(nh, len); nh = NLMSG_NEXT(nh, len)) {
             if (nh->nlmsg_type == NLMSG_OVERRUN) {
                 *link_activity = true;
+                signal_netlink_invalidate(g);
                 signal_netlink_sync(g);
                 return true;
             }
@@ -389,6 +428,7 @@ bool signal_netlink_handle(struct graph *g, bool *link_activity)
         }
         if (len) {
             *link_activity = true;
+            signal_netlink_invalidate(g);
             signal_netlink_sync(g);
             return true;
         }
@@ -399,7 +439,7 @@ bool signal_netlink_handle(struct graph *g, bool *link_activity)
         signal_netlink_sync(g);
         *link_activity = true;
         changed = true;
-    } else if (address_sync_needed) {
+    } else if (address_sync_needed || g->address_incomplete) {
         sync_addresses(g);
         *link_activity = true;
         changed = true;

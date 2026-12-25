@@ -53,10 +53,21 @@ struct node_state {
 struct subscriber {
     struct listener listener;
     struct node_state *states;
+    char filter[]; /* empty = all nodes; otherwise persistent node ID */
+};
+
+/* A one-shot change waiter remembers its first complete observation.
+ * Epochs prevent comparing samples across lost observations. */
+struct wait_sample {
+    bool known;
+    uint32_t value;
+    uint32_t epoch;
+    uint32_t lifecycle;
 };
 
 struct waiter {
     struct listener listener;
+    struct wait_sample baseline;
     char args[];        /* node followed by condition, both NUL-terminated */
 };
 
@@ -154,9 +165,47 @@ static bool wait_reply(int fd, const char *error)
     return send(fd, reply, len, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)len;
 }
 
+static bool netdev_node(const struct node *n)
+{
+    return n->type == NODE_LINK || n->type == NODE_L2_AGGREGATE;
+}
+
+static struct wait_sample observed_signal(const struct node *n, const char *name)
+{
+    struct wait_sample sample = {0};
+    bool link_signal = !strcmp(name, "carrier") || !strcmp(name, "admin_up") ||
+                       !strcmp(name, "running") || !strcmp(name, "ap_mode");
+    if (link_signal && (!n->link_known || !n->kernel_present))
+        return sample;
+
+    for (const struct signal *s = n->signals; s; s = s->next) {
+        if (!strcmp(s->name, name) && s->observed) {
+            sample.known = true;
+            sample.value = s->value;
+            if (link_signal) {
+                sample.epoch = n->link_epoch;
+                sample.lifecycle = n->link_lifecycle;
+            }
+            break;
+        }
+    }
+    return sample;
+}
+
+static bool change_ready(struct wait_sample *baseline, struct wait_sample now)
+{
+    bool changed = baseline->known && now.known &&
+                   baseline->epoch == now.epoch &&
+                   baseline->lifecycle == now.lifecycle &&
+                   baseline->value != now.value;
+    *baseline = now;
+    return changed;
+}
+
 /* Return 1 when ready, 0 while pending, or -1 on a terminal error. */
 static int wait_condition(struct graph *g, const char *id,
-                          const char *condition, const char **error)
+                          const char *condition, struct wait_sample *baseline,
+                          const char **error)
 {
     struct node *n = graph_find_node(g, id);
     if (!n) {
@@ -171,24 +220,70 @@ static int wait_condition(struct graph *g, const char *id,
         }
         if (!strcmp(condition, "activated"))
             return n->activated;
+        if (netdev_node(n) && !n->link_known)
+            return 0;
+        for (const struct signal *s = n->signals; s; s = s->next)
+            if (s->required && !s->observed)
+                return 0;
         return n->state == NODE_ACTIVE;
     }
 
+    struct wait_sample now = {0};
+    bool invert = false, change = false;
     int family = signal_address_family(condition);
-    if (family != AF_UNSPEC)
-        return signal_address_ready(n, family);
-
-    if (!strcmp(condition, "present")) {
-        /* Virtual nodes are logically present before materialization. */
-        return n->kernel_present;
+    if (!strcmp(condition, "no_ipv4") || !strcmp(condition, "ipv4_changed")) {
+        family = AF_INET;
+    } else if (!strcmp(condition, "no_ipv6") || !strcmp(condition, "ipv6_changed")) {
+        family = AF_INET6;
+    }
+    if (family != AF_UNSPEC) {
+        now.known = n->address_known;
+        now.epoch = n->address_epoch;
+        change = !strcmp(condition, "ipv4_changed") ||
+                 !strcmp(condition, "ipv6_changed");
+        invert = !strcmp(condition, "no_ipv4") || !strcmp(condition, "no_ipv6");
+        now.value = change ? (family == AF_INET ? n->ipv4_revision : n->ipv6_revision)
+                           : signal_address_ready(n, family);
+    } else if (!strcmp(condition, "present") || !strcmp(condition, "absent") ||
+               !strcmp(condition, "present_changed")) {
+        now.known = n->link_known;
+        now.epoch = n->link_epoch;
+        now.value = n->kernel_present;
+        invert = !strcmp(condition, "absent");
+        change = !strcmp(condition, "present_changed");
+    } else if (!strcmp(condition, "master_changed")) {
+        now.known = n->link_known && n->kernel_present;
+        now.value = n->kernel_master_ifindex;
+        now.epoch = n->link_epoch;
+        now.lifecycle = n->link_lifecycle;
+        change = true;
+    } else if (!strcmp(condition, "state_changed")) {
+        now.value = lnmgr_status_for_node(g, n, true).status;
+        now.known = now.value != LNMGR_STATUS_UNKNOWN &&
+                    (!netdev_node(n) || n->link_known ||
+                     now.value == LNMGR_STATUS_DISABLED ||
+                     now.value == LNMGR_STATUS_FAILED);
+        now.epoch = n->link_epoch;
+        change = true;
+    } else {
+        const char *signal = condition;
+        if (!strcmp(condition, "admin_down")) {
+            signal = "admin_up";
+            invert = true;
+        } else if (!strcmp(condition, "no_carrier")) {
+            signal = "carrier";
+            invert = true;
+        } else if (!strcmp(condition, "carrier_changed")) {
+            signal = "carrier";
+            change = true;
+        }
+        now = observed_signal(n, signal);
     }
 
-    for (struct signal *s = n->signals; s; s = s->next)
-        if (!strcmp(s->name, condition))
-            return s->value;
-
-    /* Signals can be registered dynamically by a later kernel event. */
-    return 0;
+    if (change)
+        return change_ready(baseline, now);
+    /* Unknown is neither true nor false, even for negated predicates. */
+    return now.known && (invert ? !now.value : !!now.value);
 }
 
 static void notify_waiters(struct graph *g)
@@ -198,7 +293,7 @@ static void notify_waiters(struct graph *g)
         struct waiter *w = (struct waiter *)l;
         const char *error = NULL;
         const char *condition = w->args + strlen(w->args) + 1;
-        if (wait_condition(g, w->args, condition, &error)) {
+        if (wait_condition(g, w->args, condition, &w->baseline, &error)) {
             wait_reply(l->fd, error);
             socket_listener_reap(l);
         }
@@ -219,7 +314,8 @@ static int handle_wait_cmd(int fd, struct graph *g, char *args)
         condition = "up";
 
     const char *error = NULL;
-    int result = wait_condition(g, id, condition, &error);
+    struct wait_sample baseline = {0};
+    int result = wait_condition(g, id, condition, &baseline, &error);
     if (result) {
         wait_reply(fd, error);
         return SOCKET_CLOSE;
@@ -238,6 +334,7 @@ static int handle_wait_cmd(int fd, struct graph *g, char *args)
         return SOCKET_CLOSE;
     }
 
+    w->baseline = baseline;
     memcpy(w->args, id, id_len);
     memcpy(w->args + id_len, condition, condition_len);
     if (listener_add(&w->listener, &waiters, fd, false) < 0) {
@@ -527,6 +624,35 @@ static bool socket_send_event(int fd, struct node *n,
            fd_printf_nb(fd, " }\n");
 }
 
+static bool subscriber_notify_node(struct subscriber *s, struct graph *g,
+                                   struct node *n, bool admin_up)
+{
+    struct lnmgr_explain now = lnmgr_status_for_node(g, n, admin_up);
+    struct node_state *ns = subscriber_get_node(s, n->id);
+    if (!ns)
+        return false; /* reconnect for a consistent snapshot */
+
+    bool added = ns->last.status == LNMGR_STATUS_UNKNOWN;
+    bool replaced = ns->intent_revision != n->intent_revision;
+    ns->intent_revision = n->intent_revision;
+    if (replaced)
+        free_signal_states(ns); /* omitted requirements may disappear */
+    bool changed = added || replaced;
+
+    if (ns->last.status != now.status || ns->last.code != now.code) {
+        ns->last = now;
+        changed = true;
+    }
+
+    changed |= signals_changed(ns, n);
+    changed |= master_changed(ns, n);
+    changed |= readiness_changed(ns, n);
+
+    return !changed ||
+           socket_send_event(s->listener.fd, n, &now,
+                             added ? "add" : replaced ? "replace" : NULL);
+}
+
 static void notify_subscribers(struct graph *g, bool admin_up)
 {
     for (struct listener *l = subscribers, *next; l; l = next) {
@@ -534,38 +660,18 @@ static void notify_subscribers(struct graph *g, bool admin_up)
         struct subscriber *s = (struct subscriber *)l;
         bool alive = true;
 
-        for (struct node *n = g->nodes; n; n = n->next) {
-            struct lnmgr_explain now =
-                lnmgr_status_for_node(g, n, admin_up);
-
-            struct node_state *ns = subscriber_get_node(s, n->id);
-            if (!ns)
-                continue;
-
-            bool added = ns->last.status == LNMGR_STATUS_UNKNOWN;
-            bool replaced = ns->intent_revision != n->intent_revision;
-            ns->intent_revision = n->intent_revision;
-            if (replaced)
-                free_signal_states(ns); /* omitted requirements may disappear */
-            bool changed = added || replaced;
-
-            if (ns->last.status != now.status ||
-                ns->last.code   != now.code) {
-                ns->last = now;
-                changed = true;
-            }
-
-            changed |= signals_changed(ns, n);
-            changed |= master_changed(ns, n);
-            changed |= readiness_changed(ns, n);
-
-            if (!changed)
-                continue;
-
-            if (!socket_send_event(l->fd, n, &now,
-                                   added ? "add" : replaced ? "replace" : NULL)) {
-                alive = false;
-                break;   /* stop sending to this subscriber */
+        if (s->filter[0]) {
+            /* Resolve by name on every update: deletion/re-addition must
+             * never leave a subscriber holding a stale node pointer. */
+            struct node *n = graph_find_node(g, s->filter);
+            if (n)
+                alive = subscriber_notify_node(s, g, n, admin_up);
+        } else {
+            for (struct node *n = g->nodes; n; n = n->next) {
+                if (!subscriber_notify_node(s, g, n, admin_up)) {
+                    alive = false;
+                    break;
+                }
             }
         }
 
@@ -602,19 +708,20 @@ static bool send_snapshot(int fd, struct subscriber *s, struct graph *g)
     return write_all(fd, "] }\n", 4);
 }
 
-static void subscriber_init_states(struct subscriber *s, struct graph *g)
+static bool subscriber_init_states(struct subscriber *s, struct graph *g)
 {
     struct node_state *tail = NULL;
 
-    for (struct node *n = g->nodes; n; n = n->next) {
+    struct node *first = s->filter[0] ? graph_find_node(g, s->filter) : g->nodes;
+    for (struct node *n = first; n; n = s->filter[0] ? NULL : n->next) {
         struct node_state *ns = calloc(1, sizeof(*ns));
         if (!ns)
-            continue;
+            return false;
 
         ns->id = strdup(n->id);
         if (!ns->id) {
             free(ns);
-            continue;
+            return false;
         }
         ns->last = lnmgr_status_for_node(g, n, true /* admin_up placeholder */);
         master_changed(ns, n);
@@ -629,6 +736,7 @@ static void subscriber_init_states(struct subscriber *s, struct graph *g)
 
         tail = ns;
     }
+    return true;
 }
 
 /*
@@ -636,24 +744,46 @@ static void subscriber_init_states(struct subscriber *s, struct graph *g)
  * They may be disconnected at any time.
  * Reconnection + snapshot is the only recovery mechanism.
  */
-static int add_subscriber(int fd, struct graph *g)
+static bool valid_watch_id(const char *id)
 {
+    if (!*id || strlen(id) > 63)
+        return false;
+    for (; *id; id++)
+        if ((unsigned char)*id <= 32 || (unsigned char)*id >= 127 ||
+            *id == '"' || *id == '\\')
+            return false;
+    return true;
+}
+
+static int add_subscriber(int fd, struct graph *g, const char *filter)
+{
+    if (filter && !valid_watch_id(filter)) {
+        wait_reply(fd, "invalid syntax");
+        return SOCKET_CLOSE;
+    }
     if (listener_count >= listener_limit) {
         wait_reply(fd, "too many listeners");
         return SOCKET_CLOSE;
     }
 
-    struct subscriber *s = calloc(1, sizeof(*s));
+    size_t len = filter ? strlen(filter) : 0;
+    struct subscriber *s = calloc(1, sizeof(*s) + len + 1);
     if (!s) {
         wait_reply(fd, "out of memory");
         return SOCKET_CLOSE;
     }
 
+    if (filter)
+        memcpy(s->filter, filter, len + 1);
+
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
         goto fail;
 
-    subscriber_init_states(s, g);
+    if (!subscriber_init_states(s, g)) {
+        wait_reply(fd, "out of memory");
+        goto fail;
+    }
     /* An incomplete snapshot is not useful to a subscriber. */
     if (!send_snapshot(fd, s, g))
         goto fail;
@@ -903,6 +1033,8 @@ static void notify_deleted(struct graph *g, const char *id)
     for (struct listener *l = subscribers, *next; l; l = next) {
         next = l->next;
         struct subscriber *s = (struct subscriber *)l;
+        if (s->filter[0] && strcmp(s->filter, id))
+            continue;
         struct node_state **pp = &s->states;
         while (*pp && strcmp((*pp)->id, id))
             pp = &(*pp)->next;
@@ -983,7 +1115,7 @@ static int handle_command(int fd, struct graph *g, char *line)
     if (strcmp(line, "HELLO") == 0) {
         if (!fd_printf_nb(fd,
             "{ \"type\": \"hello\", \"version\": 1, "
-            "\"features\": [\"status\",\"dump\",\"save\",\"subscribe\",\"wait\",\"add\",\"delete\",\"replace\"] }\n"))
+            "\"features\": [\"status\",\"dump\",\"save\",\"subscribe\",\"subscribe-node\",\"wait\",\"add\",\"delete\",\"replace\"] }\n"))
             return SOCKET_ERROR;
         return SOCKET_CONTINUE;
     }
@@ -993,7 +1125,9 @@ static int handle_command(int fd, struct graph *g, char *line)
         return handle_graph_cmd(fd, g, line);
 
     if (strcmp(line, "SUBSCRIBE") == 0)
-        return add_subscriber(fd, g);
+        return add_subscriber(fd, g, NULL);
+    if (!strncmp(line, "SUBSCRIBE ", 10))
+        return add_subscriber(fd, g, line + 10);
 
     if (strcmp(line, "WAIT") == 0) {
         wait_reply(fd, "invalid syntax");

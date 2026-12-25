@@ -245,6 +245,20 @@ static bool handle_interface(struct graph *g, struct nlmsghdr *nh)
     return graph_set_signal(g, ifname, "ap_mode", mode == NL80211_IFTYPE_AP);
 }
 
+/* A missed nl80211 notification makes the cached mode uncertain until a
+ * new interface snapshot arrives. */
+bool signal_nl80211_invalidate(struct graph *g)
+{
+    bool changed = false;
+    for (struct node *n = g->nodes; n; n = n->next)
+        for (struct signal *s = n->signals; s; s = s->next)
+            if (!strcmp(s->name, "ap_mode") && s->observed) {
+                s->observed = false;
+                changed = true;
+            }
+    return changed;
+}
+
 bool signal_nl80211_handle(struct graph *g)
 {
     bool changed = false;
@@ -255,13 +269,16 @@ bool signal_nl80211_handle(struct graph *g)
         if (len < 0) {
             if (errno == EINTR)
                 continue;
-            if (errno == ENOBUFS)
+            if (errno == ENOBUFS) {
+                changed |= signal_nl80211_invalidate(g);
                 signal_nl80211_sync(g);
+            }
             break;
         }
         if (!len)
             break;
         if ((size_t)len > sizeof(reply.buf)) {
+            changed |= signal_nl80211_invalidate(g);
             signal_nl80211_sync(g);
             continue;
         }

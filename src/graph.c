@@ -277,9 +277,10 @@ bool graph_set_signal(struct graph *g,
         return true; /* NEW signal => changed */
     }
 
+    bool first = !s->observed;
     s->observed = true;
     if (s->value == value)
-        return false; /* no change */
+        return first; /* no change */
 
     s->value = value;
     return true;

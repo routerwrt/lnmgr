@@ -100,19 +100,54 @@ condition is `up`. It checks the current state and, if necessary, retains
 the connection until a later graph/signal update satisfies the condition.
 It does not activate or alter the node.
 
+### Level conditions (positive and negative)
+
 | Condition | Meaning |
 | --- | --- |
 | `up` | Enabled node is graph-active (observed operational readiness, independent of activation) |
 | `activated` | Enabled node has successfully completed its optional activation step; stays false for purely passive nodes |
-| `present` | RTNL has observed the interface in the kernel |
-| `ipv4` | At least one usable global-scope IPv4 address |
-| `ipv6` | At least one usable global-scope IPv6 address |
-| any other name | Corresponding node signal is true (e.g. admin_up, carrier, running, associated) |
+| `present` / `absent` | Netdevice is known to exist / known not to exist |
+| `admin_up` / `admin_down` | Observed administrative flag is set / clear |
+| `carrier` / `no_carrier` | Observed carrier flag is set / clear |
+| `ipv4` / `no_ipv4` | At least one / no usable global-scope IPv4 address |
+| `ipv6` / `no_ipv6` | At least one / no usable global-scope IPv6 address |
+| any other signal name | Corresponding observed node signal is true (e.g. running, ap_mode, associated) |
+
+Level conditions return immediately if already satisfied. Unknown observations
+satisfy neither polarity. A configured signal's initial false value is not
+an observation. An absent interface has no known carrier or admin flag;
+a complete observation of its absence establishes an empty address set.
+Address readiness and its negation require a complete address view.
+
+### Change conditions
+
+| Condition | Observed change |
+| --- | --- |
+| `present_changed` | Netdevice appeared or disappeared |
+| `carrier_changed` | Carrier flag changed on an existing netdevice |
+| `master_changed` | Actual kernel master ifindex changed on an existing netdevice |
+| `ipv4_changed` | Observed IPv4 address/prefix set changed |
+| `ipv6_changed` | Observed IPv6 address/prefix set changed |
+| `state_changed` | Reported graph state (e.g. waiting/up/failed) changed |
+
+Change conditions never complete from the current observation alone.
+Each waiter records its own baseline at registration, or at the first
+subsequent known observation if the value is initially unknown. A later
+known change completes the request once. After a lost or incomplete
+observation, the next complete observation establishes a new baseline.
+Carrier and master observations also rebase on a new netdevice lifecycle.
+
+Address changes include additions and removals, including transitions
+between an empty and nonempty set and link-local address changes. An
+identical address renewal or a change only to flags (including IPv6 DAD)
+does not change the address/prefix set; readiness can still change.
+Change conditions are evaluated at the same event-batch boundaries as
+WATCH. They are not a replay of every intermediate kernel event.
 
 Signals need not exist yet; a future event can register them. Unknown
 node IDs and malformed requests return errors immediately. Disabled or
-failed nodes return errors for `up` and `activated`; raw observed signals
-and presence remain independent of admin intent.
+failed nodes return errors for `up` and `activated`; raw observed signals,
+presence and change conditions remain independent of admin intent.
 
 Success is exactly:
 ```json
@@ -127,8 +162,9 @@ There is no timeout or periodic polling. The CLI exits zero only after receiving
 a complete success response; a daemon error, connection failure or EOF
 without success returns nonzero.
 
-Examples: `lnmgr wait wan`, `lnmgr wait wan carrier`,
-`lnmgr wait br-lan activated`.
+Examples: `lnmgr wait wan`, `lnmgr wait wan no_carrier`,
+`lnmgr wait br-lan activated`, `lnmgr wait wan ipv4_changed`,
+`lnmgr wait usb-eth present_changed`.
 
 ---
 
@@ -431,3 +467,45 @@ unchanged. Subsequent kernel observations produce ordinary events.
 SAVE serializes the new intent, not the previously configured or
 currently observed addresses. Changes remain in memory until explicitly
 saved.
+
+---
+
+## 17. Selective WATCH
+
+```sh
+lnmgr watch
+lnmgr watch wan.35
+```
+
+The wire commands are `SUBSCRIBE` and `SUBSCRIBE <id>`. The original
+unfiltered command is unchanged. The optional selector is one complete,
+case-sensitive node ID (1–63 printable ASCII bytes, excluding whitespace,
+quotes and backslashes). The server advertises the `subscribe-node`
+capability in HELLO.
+
+The filtered stream uses exactly the same JSON message format as the
+global stream. Its initial snapshot contains just the selected node,
+or an empty nodes array if the ID has not been registered yet:
+
+```json
+{ "type": "snapshot", "nodes": [] }
+```
+
+The subscription follows the graph ID, not a particular allocation or
+kernel interface lifecycle. It receives ordinary changes and the
+selected node's add, replace and delete events. Deletion frees the
+subscriber's cached node state but does not close the subscription.
+A later ADD with the same ID emits a fresh add event. This allows
+subscribing before runtime registration and through deletion/re-addition.
+Changes to unrelated nodes are not emitted; changes to a selected
+node's own derived status or master observations still are.
+
+Filtered subscribers retain state for at most one node, and use a
+direct graph ID lookup instead of visiting every graph node at each
+notification boundary. Both modes use the same epoll listener handling,
+best-effort output and shared WAIT/WATCH budget. No new polling,
+timer or separate kernel subscription is introduced.
+
+The first line remains a snapshot and subsequent lines are events,
+so scripts can consume either stream one line at a time. This does
+not change WAIT conditions or provide event replay.

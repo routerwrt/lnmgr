@@ -28,7 +28,7 @@ def test(args, command, reply, success, verb="wait"):
             out, err = proc.communicate(timeout=3)
             assert (proc.returncode == 0) == success, (out, err)
             assert out == (reply if success and verb != "wait" else b"")
-            if success:
+            if success and verb != "watch":
                 assert not err
 
 test(["wan"], b"WAIT wan up\n", OK, True)
@@ -63,3 +63,13 @@ test([node], b"REPLACE " + node.encode() + b"\n",
 test([node], b"REPLACE " + node.encode() + b"\n", b"", False, "replace")
 test([node], b"REPLACE " + node.encode() + b"\n", REPLACE_OK[:-1], False, "replace")
 print("runtime replace CLI: OK")
+
+SNAPSHOT = b'{ "type": "snapshot", "nodes": [] }\n'
+EVENT = b'{ "type": "event", "change": "add", "id": "wan.35" }\n'
+test([], b"SUBSCRIBE\n", SNAPSHOT + EVENT, True, "watch")
+test(["wan.35"], b"SUBSCRIBE wan.35\n", SNAPSHOT + EVENT, True, "watch")
+for args in (["wan", "wan.35"], [""], ["a b"], ["a" * 64]):
+    proc = subprocess.run(["./build-test-wait-cli", "watch", *args],
+                          capture_output=True, timeout=3)
+    assert proc.returncode != 0 and b"usage:" in proc.stderr, proc.stderr
+print("selective watch CLI: OK")

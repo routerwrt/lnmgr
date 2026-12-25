@@ -170,10 +170,14 @@ int main(void)
     struct node *usb = graph_add_node(g, "usb-eth", KIND_LINK_ETHERNET);
     assert(wan && usb);
     wan->enabled = usb->enabled = true;
+    assert(!wan->link_known && !usb->link_known &&
+           !wan->address_known && !usb->address_known);
     assert(signal_netlink_fd() >= 0);
     interrupt_once = true;
     assert(signal_netlink_sync(g) == 0);
     assert(getlinks == 1 && getaddrs == 2);
+    assert(wan->link_known && wan->address_known && wan->kernel_present);
+    assert(usb->link_known && usb->address_known && !usb->kernel_present);
     expect_v4(wan, "192.0.2.1/24");
     assert(signal_address_ready(wan, AF_INET6));
 
@@ -186,10 +190,13 @@ int main(void)
     assert(getlinks == 1 && getaddrs == 2);
 
     /* Recovery after an overrun removes addresses no longer in the dump. */
+    uint32_t link_epoch = wan->link_epoch, address_epoch = wan->address_epoch;
     lost = true;
     v4 = "192.0.2.3";
     assert(signal_netlink_handle(g, &link_activity) && link_activity);
     expect_v4(wan, "192.0.2.3/24");
+    assert(wan->link_known && wan->address_known &&
+           wan->link_epoch != link_epoch && wan->address_epoch != address_epoch);
     assert(getlinks == 2 && getaddrs == 3);
 
     /* Rename transfers observations to the configured new name, not the
@@ -198,6 +205,7 @@ int main(void)
     queue_link(0);
     assert(signal_netlink_handle(g, &link_activity) && link_activity);
     assert(!wan->kernel_present && !wan->observed_addresses);
+    assert(wan->link_known && wan->address_known && usb->link_known && usb->address_known);
     expect_v4(usb, "192.0.2.3/24");
     assert(getlinks == 2 && getaddrs == 4);
 
@@ -206,6 +214,7 @@ int main(void)
     assert(signal_netlink_handle(g, &link_activity) && link_activity);
     assert(!usb->kernel_present && !usb->observed_addresses &&
            !signal_address_ready(usb, AF_INET6));
+    assert(usb->link_known && usb->address_known);
     signal_netlink_close();
     close(pair[1]);
     graph_destroy(g);
