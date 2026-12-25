@@ -22,7 +22,7 @@
  *  - No dynamic policy engine.
  *  - No automatic network configuration or probing.
  *  - No UI logic or user interaction.
- *  - No long-lived client connections.
+ *  - No unbounded long-lived client connections.
  *
  * The daemon is intentionally small and conservative. Higher-level behavior
  * (CLI, policy, orchestration, UI) is implemented outside of lnmgrd via the
@@ -38,7 +38,9 @@
 #include <errno.h>
 #include <string.h>
 #include <stdbool.h>
-#include <poll.h>
+#include <sys/epoll.h>
+#include <limits.h>
+#include <stdint.h>
 #include <fcntl.h>
 
 
@@ -79,7 +81,7 @@ static void on_sigint(int signo)
     running = false;
 
     if (sigpipe[1] >= 0) {
-        /* wake poll */
+        /* wake epoll_wait */
         ssize_t r = write(sigpipe[1], "x", 1);
         (void)r;
     }
@@ -110,10 +112,46 @@ static void setup_signals(void)
     signal(SIGPIPE, SIG_IGN);
 }
 
+/* Keep the small-router default; larger systems can opt in at startup. */
+static bool listener_limit(unsigned int *limit)
+{
+    const char *value = getenv("LNMGR_MAX_LISTENERS");
+    *limit = SOCKET_DEFAULT_MAX_LISTENERS;
+    if (!value)
+        return true;
+
+    char *end;
+    errno = 0;
+    unsigned long n = strtoul(value, &end, 10);
+    if (value[0] < '0' || value[0] > '9' || *end ||
+        errno || n == 0 || n > UINT_MAX)
+        return false;
+    *limit = (unsigned int)n;
+    return true;
+}
+
+/* Static sources use their address as a unique tag. All other event
+ * pointers refer to registered, dynamically allocated socket listeners.
+ */
+static int register_source(int epfd, int *fd)
+{
+    struct epoll_event event = {
+        .events = EPOLLIN,
+        .data.ptr = fd,
+    };
+    return epoll_ctl(epfd, EPOLL_CTL_ADD, *fd, &event);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <config.json>\n", argv[0]);
+        return 1;
+    }
+
+    unsigned int max_listeners;
+    if (!listener_limit(&max_listeners)) {
+        fprintf(stderr, "invalid LNMGR_MAX_LISTENERS\n");
         return 1;
     }
 
@@ -157,6 +195,23 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    int epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (epfd < 0 ||
+        register_source(epfd, &sigpipe[0]) < 0 ||
+        register_source(epfd, &nl_fd) < 0 ||
+        (wifi_fd >= 0 && register_source(epfd, &wifi_fd) < 0) ||
+        register_source(epfd, &ctl_fd) < 0) {
+        perror("epoll initialization");
+        socket_close(ctl_fd, LNMGR_SOCKET_PATH);
+        signal_netlink_close();
+        signal_nl80211_close();
+        graph_destroy(g);
+        if (epfd >= 0)
+            close(epfd);
+        return 1;
+    }
+    socket_listener_init(epfd, max_listeners);
+
     /* topology, features, validation already done */
     graph_init_presence(g);
 
@@ -174,69 +229,62 @@ int main(int argc, char **argv)
     printf("lnmgrd: configuration loaded, running (Ctrl+C to exit)\n");
 
     /* ---------- main event loop ---------- */
+    /* Batch size bounds stack use, not the number of registered fds. */
+    struct epoll_event events[32];
+    int exit_status = 0;
     while (running) {
-        struct pollfd pfds[4 + SOCKET_MAX_WAITERS];
-        nfds_t nfds = 0;
-
-        pfds[nfds++] = (struct pollfd){
-            .fd     = sigpipe[0],
-            .events = POLLIN | POLLERR | POLLHUP,
-        };
-
-        pfds[nfds++] = (struct pollfd){
-            .fd     = nl_fd,
-            .events = POLLIN | POLLERR | POLLHUP,
-        };
-
-        if (wifi_fd >= 0) {
-            pfds[nfds++] = (struct pollfd){
-                .fd     = wifi_fd,
-                .events = POLLIN | POLLERR | POLLHUP,
-            };
-        }
-
-        pfds[nfds++] = (struct pollfd){
-            .fd     = ctl_fd,
-            .events = POLLIN | POLLERR | POLLHUP,
-        };
-
-        nfds_t waiter_start = nfds;
-        nfds += socket_waiter_pollfds(pfds + waiter_start);
-
-        int rc = poll(pfds, nfds, -1);
-        if (rc < 0) {
+        int count = epoll_wait(epfd, events,
+                               sizeof(events) / sizeof(events[0]), -1);
+        if (count < 0) {
             if (errno == EINTR)
                 continue;
-            perror("poll");
+            perror("epoll_wait");
+            exit_status = 1;
             break;
         }
 
-        socket_waiter_reap(pfds + waiter_start, nfds - waiter_start);
+        uint32_t sig_events = 0, nl_events = 0, wifi_events = 0,
+                 ctl_events = 0;
+
+        /* Reap disconnected listeners first, while every returned pointer
+         * is still valid. Notifications can free other listeners; accepting
+         * a client can also reuse their fd or allocation.
+         */
+        for (int i = 0; i < count; i++) {
+            void *tag = events[i].data.ptr;
+            uint32_t mask = events[i].events;
+            if (tag == &sigpipe[0])
+                sig_events |= mask;
+            else if (tag == &nl_fd)
+                nl_events |= mask;
+            else if (tag == &wifi_fd)
+                wifi_events |= mask;
+            else if (tag == &ctl_fd)
+                ctl_events |= mask;
+            else if (mask & (EPOLLERR | EPOLLHUP))
+                socket_listener_reap(tag);
+        }
 
         bool changed = false;
         bool nl_activity = false;
-        nfds_t i = 0;
 
         /* ---------- signal pipe ---------- */
-        if (pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) {
+        if (sig_events || !running) {
             char buf[32];
             while (read(sigpipe[0], buf, sizeof(buf)) > 0) {
                 /* drain */
             }
             break;
         }
-        i++;
 
         /* ---------- rtnetlink ---------- */
-        if (pfds[i].revents & POLLIN) {
-            DPRINTF("poll nl_fd=%d\n", nl_fd);
-            if (pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) {
-                nl_activity = signal_netlink_handle(g);
-                changed |= nl_activity;
-            }
+        if (nl_events & EPOLLIN) {
+            DPRINTF("epoll nl_fd=%d\n", nl_fd);
+            nl_activity = signal_netlink_handle(g);
+            changed |= nl_activity;
         }
 
-        if (pfds[i].revents & (POLLERR | POLLHUP)) {
+        if (nl_events & (EPOLLERR | EPOLLHUP)) {
             DPRINTF("netlink error → resync\n");
             signal_netlink_sync(g);
             changed = true;
@@ -245,20 +293,16 @@ int main(int argc, char **argv)
          * newly discovered wlan interface and driver/admin state changes).
          * Config notifications cover type-only changes.
          */
-        if (wifi_fd >= 0 && (pfds[i].revents & (POLLIN | POLLERR | POLLHUP)))
+        if (wifi_fd >= 0 && nl_events)
             signal_nl80211_sync(g);
-        i++;
 
         /* ---------- nl80211 ---------- */
-        if (wifi_fd >= 0) {
-            if (pfds[i].revents & POLLIN)
-                changed |= signal_nl80211_handle(g);
+        if (wifi_events & EPOLLIN)
+            changed |= signal_nl80211_handle(g);
 
-            if (pfds[i].revents & (POLLERR | POLLHUP)) {
-                signal_nl80211_sync(g);
-                changed = true;
-            }
-            i++;
+        if (wifi_events & (EPOLLERR | EPOLLHUP)) {
+            signal_nl80211_sync(g);
+            changed = true;
         }
 
         /* Resolve kernel events before serving a new WAIT or STATUS. */
@@ -270,12 +314,12 @@ int main(int argc, char **argv)
         }
 
         /* ---------- control socket ---------- */
-        if (pfds[i].revents & POLLIN) {
+        if (ctl_events & EPOLLIN) {
             int cfd = accept(ctl_fd, NULL, NULL);
 
             if (cfd < 0) {
                 if (errno == EINTR)
-                    continue;   /* retry poll loop */
+                    continue;   /* retry event loop */
 
                 perror("accept");
                 continue;       /* do NOT exit daemon */
@@ -285,17 +329,18 @@ int main(int argc, char **argv)
 
             int r = socket_handle_client(cfd, g);
 
-            if (r == 2)          /* graph mutated */
+            if (r == SOCKET_MUTATE) /* graph mutated */
                 changed = true;
 
-            if (r <= 0)          /* close client */
+            if (r != SOCKET_KEEP) /* close one-shot client */
                 close(cfd);
 
             DPRINTF("CDF Socket done\n");
         }
  
-        if (pfds[i].revents & (POLLERR | POLLHUP)) {
-            perror("control socket error");
+        if (ctl_events & (EPOLLERR | EPOLLHUP)) {
+            fprintf(stderr, "control socket error\n");
+            exit_status = 1;
             break;
         }
 
@@ -309,9 +354,10 @@ int main(int argc, char **argv)
     printf("lnmgrd: shutting down\n");
 
     socket_close(ctl_fd, LNMGR_SOCKET_PATH);
+    close(epfd);
     signal_netlink_close();
     signal_nl80211_close();
     graph_destroy(g);
 
-    return 0;
+    return exit_status;
 }

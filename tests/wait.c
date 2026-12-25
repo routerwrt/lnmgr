@@ -6,12 +6,16 @@
 #include <linux/if.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/epoll.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include "graph.h"
 #include "config.h"
 #include "link_observation.h"
 #include "socket.h"
+
+static int epfd;
 
 static const char ok[] = "{ \"type\": \"wait\", \"result\": \"ok\" }\n";
 
@@ -59,6 +63,105 @@ static void expect_line_contains(int fd, const char *part)
     } while (buf[i++] != '\n');
     buf[i] = 0;
     assert(strstr(buf, part));
+}
+
+/* Like the daemon, reap the entire batch before notifying any listener. */
+static unsigned int reap_disconnected(void)
+{
+    struct epoll_event events[32];
+    unsigned int total = 0;
+    int count;
+    while ((count = epoll_wait(epfd, events, 32, 0)) > 0) {
+        for (int i = 0; i < count; i++) {
+            assert(events[i].events & (EPOLLHUP | EPOLLERR));
+            socket_listener_reap(events[i].data.ptr);
+        }
+        total += (unsigned int)count;
+    }
+    assert(count == 0);
+    return total;
+}
+
+static void test_listener_limit(void)
+{
+    struct graph *g = graph_create();
+    assert(g);
+    struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
+    assert(wan);
+    wan->enabled = true;
+    wan->state = NODE_WAITING;
+    int listeners[SOCKET_DEFAULT_MAX_LISTENERS];
+    for (unsigned int i = 0; i < SOCKET_DEFAULT_MAX_LISTENERS; i++)
+        listeners[i] = request(g, "WAIT wan carrier\n", SOCKET_KEEP);
+
+    /* A half-closed socket is not a disconnect or a wakeup. */
+    assert(reap_disconnected() == 0);
+    expect(request(g, "WAIT wan carrier\n", SOCKET_CLOSE),
+           "{ \"error\": \"too many waiters\" }\n");
+    expect(request(g, "SUBSCRIBE\n", SOCKET_CLOSE),
+           "{ \"error\": \"too many listeners\" }\n");
+
+    /* Immediate WAIT replies do not consume a listener slot. */
+    wan->state = NODE_ACTIVE;
+    expect(request(g, "WAIT wan up\n", SOCKET_CLOSE), ok);
+
+    /* Disconnect a middle entry, then reuse capacity with a WATCH. */
+    close(listeners[3]);
+    assert(reap_disconnected() == 1);
+    listeners[3] = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    expect_line_contains(listeners[3], "\"type\": \"snapshot\"");
+    assert(reap_disconnected() == 0);
+    expect(request(g, "WAIT wan carrier\n", SOCKET_CLOSE),
+           "{ \"error\": \"too many waiters\" }\n");
+    close(listeners[3]);
+    assert(reap_disconnected() == 1);
+
+    assert(graph_set_signal(g, "wan", "carrier", true));
+    socket_notify_subscribers(g, true);
+    for (unsigned int i = 0; i < SOCKET_DEFAULT_MAX_LISTENERS; i++)
+        if (i != 3)
+            expect(listeners[i], ok);
+    assert(reap_disconnected() == 0);
+
+    /* A failed epoll registration does not consume a slot. */
+    socket_listener_init(-1, 1);
+    expect(request(g, "WAIT wan never\n", SOCKET_CLOSE),
+           "{ \"error\": \"cannot monitor listener\" }\n");
+    socket_listener_init(epfd, 1);
+    int fd = request(g, "WAIT wan never\n", SOCKET_KEEP);
+    close(fd);
+    assert(reap_disconnected() == 1);
+
+    /* A larger runtime limit exceeds both the old cap and batch size. */
+    enum { MANY = 256 };
+    int many[MANY];
+    socket_listener_init(epfd, MANY);
+    for (int i = 0; i < MANY; i++)
+        many[i] = request(g, "WAIT wan new_signal\n", SOCKET_KEEP);
+    assert(reap_disconnected() == 0);
+    expect(request(g, "WAIT wan new_signal\n", SOCKET_CLOSE),
+           "{ \"error\": \"too many waiters\" }\n");
+    for (int i = 0; i < MANY; i += 2)
+        close(many[i]);
+    assert(reap_disconnected() == MANY / 2);
+    for (int i = 0; i < MANY; i += 2)
+        many[i] = request(g, "WAIT wan new_signal\n", SOCKET_KEEP);
+    assert(graph_set_signal(g, "wan", "new_signal", true));
+    socket_notify_subscribers(g, true);
+    for (int i = 0; i < MANY; i++)
+        expect(many[i], ok);
+    assert(reap_disconnected() == 0);
+    socket_listener_init(epfd, SOCKET_DEFAULT_MAX_LISTENERS);
+
+    int watch = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"type\": \"snapshot\"");
+    int pending = request(g, "WAIT wan never\n", SOCKET_KEEP);
+    socket_close(-1, NULL);
+    expect(watch, "");
+    expect(pending, "");
+    assert(reap_disconnected() == 0);
+    graph_destroy(g);
+    puts("epoll listeners: OK");
 }
 
 static unsigned int action_calls;
@@ -245,6 +348,9 @@ static void test_passive_virtual(void)
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
+    epfd = epoll_create1(EPOLL_CLOEXEC);
+    assert(epfd >= 0);
+    socket_listener_init(epfd, SOCKET_DEFAULT_MAX_LISTENERS);
     struct graph *g = graph_create();
     assert(g);
     struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
@@ -330,12 +436,8 @@ int main(void)
 
     int gone = request(g, "WAIT wan never\n", SOCKET_KEEP);
     close(gone);
-    struct pollfd pfds[SOCKET_MAX_WAITERS];
-    nfds_t count = socket_waiter_pollfds(pfds);
-    assert(count == 1);
-    assert(poll(pfds, count, 1000) == 1);
-    socket_waiter_reap(pfds, count);
-    assert(socket_waiter_pollfds(pfds) == 0);
+    assert(reap_disconnected() >= 1);
+    assert(reap_disconnected() == 0);
 
     int pending = request(g, "WAIT wan never\n", SOCKET_KEEP);
     socket_close(-1, NULL);
@@ -393,7 +495,11 @@ int main(void)
     close(watch);
     graph_destroy(g);
     puts("wait protocol: OK");
+    reap_disconnected();
     test_passive();
+    reap_disconnected();
     test_passive_virtual();
+    test_listener_limit();
+    close(epfd);
     return 0;
 }

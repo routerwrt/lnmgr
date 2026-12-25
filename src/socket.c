@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <sys/socket.h>
+#include <sys/epoll.h>
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -14,17 +15,112 @@
 #include "actions/actions.h"
 #include "graph.h"
 
-static struct subscriber *subscribers = NULL;
-
-/* A WAIT client needs no per-node snapshots or signal history. */
-struct waiter {
+/* Both long-lived client types share a limit, with no preallocated slots.
+ * The intrusive links allow O(1) removal on an epoll disconnect.
+ */
+struct listener {
     int fd;
-    struct waiter *next;
+    struct listener *next;
+    struct listener **prev;
+    bool watch;
+};
+
+struct signal_state {
+    char *name;
+    bool value;
+    struct signal_state *next;
+};
+
+struct node_state {
+    char *id;
+    struct lnmgr_explain last;
+    unsigned int ifindex;
+    unsigned int master_ifindex;
+    unsigned int configured_master_ifindex;
+    bool present;
+    bool activated;
+    struct signal_state *signals;
+    struct node_state *next;
+};
+
+struct subscriber {
+    struct listener listener;
+    struct node_state *states;
+};
+
+struct waiter {
+    struct listener listener;
     char args[];        /* node followed by condition, both NUL-terminated */
 };
 
-static struct waiter *waiters;
-static unsigned int waiter_count;
+static struct listener *subscribers;
+static struct listener *waiters;
+static unsigned int listener_count;
+static unsigned int listener_limit = SOCKET_DEFAULT_MAX_LISTENERS;
+static int listener_epfd = -1;
+
+void socket_listener_init(int epfd, unsigned int max_listeners)
+{
+    listener_epfd = epfd;
+    listener_limit = max_listeners;
+}
+
+static int listener_add(struct listener *l, struct listener **head, int fd,
+                        bool watch)
+{
+    /* A client may shutdown(SHUT_WR) after sending WAIT/SUBSCRIBE.
+     * Only full hangup/error is terminal, never EPOLLIN or EPOLLRDHUP.
+     */
+    struct epoll_event event = {
+        .events = EPOLLHUP | EPOLLERR,
+        .data.ptr = l,
+    };
+    if (epoll_ctl(listener_epfd, EPOLL_CTL_ADD, fd, &event) < 0)
+        return -1;
+
+    l->fd = fd;
+    l->watch = watch;
+    l->next = *head;
+    l->prev = head;
+    if (*head)
+        (*head)->prev = &l->next;
+    *head = l;
+    listener_count++;
+    return 0;
+}
+
+static void free_subscriber(struct subscriber *s)
+{
+    while (s->states) {
+        struct node_state *ns = s->states;
+        s->states = ns->next;
+        while (ns->signals) {
+            struct signal_state *ss = ns->signals;
+            ns->signals = ss->next;
+            free(ss->name);
+            free(ss);
+        }
+        free(ns->id);
+        free(ns);
+    }
+    free(s);
+}
+
+void socket_listener_reap(void *ptr)
+{
+    struct listener *l = ptr;
+    *l->prev = l->next;
+    if (l->next)
+        l->next->prev = l->prev;
+
+    /* Closing the owned fd removes its registration from epoll. */
+    close(l->fd);
+    if (l->watch)
+        free_subscriber((struct subscriber *)l);
+    else
+        free(l);
+    listener_count--;
+}
 
 static const char wait_ok[] = "{ \"type\": \"wait\", \"result\": \"ok\" }\n";
 
@@ -74,53 +170,16 @@ static int wait_condition(struct graph *g, const char *id,
     return 0;
 }
 
-static void drop_waiter(struct waiter **pp)
-{
-    struct waiter *w = *pp;
-    *pp = w->next;
-    close(w->fd);
-    free(w);
-    waiter_count--;
-}
-
 static void notify_waiters(struct graph *g)
 {
-    struct waiter **pp = &waiters;
-    while (*pp) {
-        struct waiter *w = *pp;
+    for (struct listener *l = waiters, *next; l; l = next) {
+        next = l->next;
+        struct waiter *w = (struct waiter *)l;
         const char *error = NULL;
         const char *condition = w->args + strlen(w->args) + 1;
-        int result = wait_condition(g, w->args, condition, &error);
-
-        if (result) {
-            wait_reply(w->fd, error);
-            drop_waiter(pp);
-        } else {
-            pp = &w->next;
-        }
-    }
-}
-
-/* No timer or POLLIN: WAIT is one-shot, including for half-closed clients. */
-nfds_t socket_waiter_pollfds(struct pollfd *pfds)
-{
-    nfds_t count = 0;
-    for (struct waiter *w = waiters; w; w = w->next)
-        pfds[count++] = (struct pollfd){ .fd = w->fd };
-    return count;
-}
-
-void socket_waiter_reap(const struct pollfd *pfds, nfds_t count)
-{
-    for (nfds_t i = 0; i < count; i++) {
-        if (!(pfds[i].revents & (POLLHUP | POLLERR | POLLNVAL)))
-            continue;
-
-        for (struct waiter **pp = &waiters; *pp; pp = &(*pp)->next) {
-            if ((*pp)->fd == pfds[i].fd) {
-                drop_waiter(pp);
-                break;
-            }
+        if (wait_condition(g, w->args, condition, &error)) {
+            wait_reply(l->fd, error);
+            socket_listener_reap(l);
         }
     }
 }
@@ -145,7 +204,7 @@ static int handle_wait_cmd(int fd, struct graph *g, char *args)
         return SOCKET_CLOSE;
     }
 
-    if (waiter_count >= SOCKET_MAX_WAITERS) {
+    if (listener_count >= listener_limit) {
         wait_reply(fd, "too many waiters");
         return SOCKET_CLOSE;
     }
@@ -158,12 +217,13 @@ static int handle_wait_cmd(int fd, struct graph *g, char *args)
         return SOCKET_CLOSE;
     }
 
-    w->fd = fd;
     memcpy(w->args, id, id_len);
     memcpy(w->args + id_len, condition, condition_len);
-    w->next = waiters;
-    waiters = w;
-    waiter_count++;
+    if (listener_add(&w->listener, &waiters, fd, false) < 0) {
+        free(w);
+        wait_reply(fd, "cannot monitor listener");
+        return SOCKET_CLOSE;
+    }
     return SOCKET_KEEP;
 }
 
@@ -426,23 +486,11 @@ static bool socket_send_event(int fd, struct node *n,
            fd_printf_nb(fd, " }\n");
 }
 
-static void drop_subscriber(struct subscriber *prev, struct subscriber *s)
-{
-    if (prev)
-        prev->next = s->next;
-    else
-        subscribers = s->next;
-
-    close(s->fd);
-    free(s);
-}
-
 static void notify_subscribers(struct graph *g, bool admin_up)
 {
-    struct subscriber *s = subscribers;
-    struct subscriber *prev = NULL;
-
-    while (s) {
+    for (struct listener *l = subscribers, *next; l; l = next) {
+        next = l->next;
+        struct subscriber *s = (struct subscriber *)l;
         bool alive = true;
 
         for (struct node *n = g->nodes; n; n = n->next) {
@@ -468,21 +516,14 @@ static void notify_subscribers(struct graph *g, bool admin_up)
             if (!changed)
                 continue;
 
-            if (!socket_send_event(s->fd, n, &now)) {
+            if (!socket_send_event(l->fd, n, &now)) {
                 alive = false;
                 break;   /* stop sending to this subscriber */
             }
         }
 
-        if (!alive) {
-            struct subscriber *dead = s;
-            s = s->next;
-            drop_subscriber(prev, dead);
-            continue;
-        }
-
-        prev = s;
-        s = s->next;
+        if (!alive)
+            socket_listener_reap(l);
     }
 }
 
@@ -524,6 +565,10 @@ static void subscriber_init_states(struct subscriber *s, struct graph *g)
             continue;
 
         ns->id = strdup(n->id);
+        if (!ns->id) {
+            free(ns);
+            continue;
+        }
         ns->last = lnmgr_status_for_node(g, n, true /* admin_up placeholder */);
         master_changed(ns, n);
         readiness_changed(ns, n);
@@ -543,42 +588,36 @@ static void subscriber_init_states(struct subscriber *s, struct graph *g)
  * They may be disconnected at any time.
  * Reconnection + snapshot is the only recovery mechanism.
  */
-static void add_subscriber(int fd, struct graph *g)
+static int add_subscriber(int fd, struct graph *g)
 {
-    struct subscriber *s = calloc(1, sizeof(*s));
-    if (!s)
-        return;
-
-    /* make subscriber socket non-blocking */
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0)
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-
-    s->fd = fd;
-    subscriber_init_states(s, g);
-
-    /* IMPORTANT: snapshot must also tolerate EAGAIN */
-    if (!send_snapshot(fd, s, g)) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            /* snapshot incomplete – subscriber still valid */
-            s->next = subscribers;
-            subscribers = s;
-            return;
-        }
-
-        /* real error */
-        close(fd);
-        free(s);
-        return;
+    if (listener_count >= listener_limit) {
+        wait_reply(fd, "too many listeners");
+        return SOCKET_CLOSE;
     }
 
-    s->next = subscribers;
-    subscribers = s;
-}
+    struct subscriber *s = calloc(1, sizeof(*s));
+    if (!s) {
+        wait_reply(fd, "out of memory");
+        return SOCKET_CLOSE;
+    }
 
-void socket_add_subscriber(struct graph *g, int fd)
-{
-    add_subscriber(fd, g);
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        goto fail;
+
+    subscriber_init_states(s, g);
+    /* An incomplete snapshot is not useful to a subscriber. */
+    if (!send_snapshot(fd, s, g))
+        goto fail;
+
+    if (listener_add(&s->listener, &subscribers, fd, true) < 0)
+        goto fail;
+
+    return SOCKET_KEEP;
+
+fail:
+    free_subscriber(s);
+    return SOCKET_CLOSE;
 }
 
 int socket_listen(const char *path)
@@ -800,8 +839,7 @@ int socket_handle_client(int fd, struct graph *g)
 
         if (strcmp(line, "SUBSCRIBE") == 0) {
             DPRINTF("SUBSCRIBE accepted fd=%d\n", fd);
-            socket_add_subscriber(g, fd);
-            return SOCKET_KEEP;   /* DO NOT CLOSE */
+            return add_subscriber(fd, g);
         }
 
         if (strcmp(line, "WAIT") == 0) {
@@ -849,7 +887,9 @@ int socket_handle_client(int fd, struct graph *g)
 void socket_close(int fd, const char *path)
 {
     while (waiters)
-        drop_waiter(&waiters);
+        socket_listener_reap(waiters);
+    while (subscribers)
+        socket_listener_reap(subscribers);
     if (fd >= 0)
         close(fd);
     if (path)

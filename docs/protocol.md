@@ -117,8 +117,10 @@ Success is exactly:
 ```
 
 The daemon closes the connection after the single response. Pending WAIT
-connections are bounded to 32 and are removed on client disconnect. There
-is no timeout or periodic polling. The CLI exits zero only after receiving
+and SUBSCRIBE (WATCH) connections share a default limit of 32. The daemon
+allocates their state only on demand and removes disconnected listeners
+using level-triggered epoll. A write-half-closed client remains valid.
+There is no timeout or periodic polling. The CLI exits zero only after receiving
 a complete success response; a daemon error, connection failure or EOF
 without success returns nonzero.
 
@@ -177,3 +179,28 @@ error, not a synthetic UP state.
 eligibility); `activated` describes completion of the daemon's own
 activation step. Neither is written to SAVE. A passive node can satisfy
 WAIT up without satisfying WAIT activated.
+
+---
+
+## 12. Listener budget
+
+Set `LNMGR_MAX_LISTENERS` to a positive integer in the daemon's
+environment at startup to change the combined WAIT/WATCH limit. For
+example, a runit service on a larger system could use:
+
+```sh
+export LNMGR_MAX_LISTENERS=1024
+exec lnmgrd /etc/lnmgr.json
+```
+
+The default is 32. The limit does not preallocate any slots, and
+immediate WAIT replies and other one-shot requests do not consume
+listener slots. Each connection still requires a file descriptor and
+kernel memory; WATCH also retains per-node snapshots. Ensure the
+process open-file limit leaves room for the daemon's own descriptors
+and transient requests. The epoll event batch size is independent of
+the configured limit.
+
+The budget limits retained listeners, not all potential local denial
+of service: the control socket still uses synchronous command reads
+and filesystem permissions. Restrict its access to trusted clients.
