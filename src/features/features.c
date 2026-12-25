@@ -13,6 +13,7 @@
 #include "features/features_bridge.h"
 #include "features/features_bridge_port.h"
 #include "features/features_address.h"
+#include "features/features_route.h"
 
 
 static const struct node_feature_ops *all_features[] = {
@@ -22,6 +23,7 @@ static const struct node_feature_ops *all_features[] = {
     &feature_bridge_ops,
     &feature_bridge_port_ops,
     &feature_address_ops,
+    &feature_route_ops,
 };
 
 

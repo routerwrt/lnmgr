@@ -4,7 +4,7 @@ lnmgr will never:
 
 - Select a “best” interface
 - Perform automatic failover
-- Manage routing tables
+- Compute routes or implement routing protocols
 - Manage firewall rules
 - Infer user intent
 - Implement policy engines

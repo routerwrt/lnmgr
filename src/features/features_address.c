@@ -16,34 +16,7 @@ static int parse_address(const char *js, const jsmntok_t *tok,
         return -EINVAL;
     tok_strncpy(js, tok, buf, sizeof(buf));
 
-    char *prefix = strchr(buf, '/');
-    if (!prefix)
-        return -EINVAL;
-    *prefix++ = 0;
-
-    unsigned int max;
-    if (inet_pton(AF_INET, buf, addr->bytes) == 1) {
-        addr->family = AF_INET;
-        max = 32;
-    } else if (inet_pton(AF_INET6, buf, addr->bytes) == 1) {
-        addr->family = AF_INET6;
-        max = 128;
-    } else {
-        return -EINVAL;
-    }
-
-    if (!*prefix)
-        return -EINVAL;
-    unsigned int n = 0;
-    for (; *prefix; prefix++) {
-        if (*prefix < '0' || *prefix > '9')
-            return -EINVAL;
-        n = n * 10 + (unsigned int)(*prefix - '0');
-        if (n > max)
-            return -EINVAL;
-    }
-    addr->prefixlen = n;
-    return 0;
+    return ip_address_parse(buf, addr, true);
 }
 
 static int addresses_parse(const char *js, const jsmntok_t *toks,

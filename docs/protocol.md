@@ -273,8 +273,9 @@ and activation prerequisites. Existing-only devices must first be
 observed. It uses RTM_NEWADDR with CREATE and EXCL, with ordinary kernel
 scope defaults (host for loopback addresses, link for IPv6 link-local).
 An existing local address is accepted only when its prefix matches;
-nothing is replaced or flushed. No explicit routes, gateway, DHCP, DNS,
-peer address, broadcast override or address lifetime is configured.
+nothing is replaced or flushed. Routes are configured separately (see
+section 19). No DHCP, DNS, peer address, broadcast override or address
+lifetime is configured.
 
 The node's `activated` flag is set only after every requested address
 has been acknowledged. The first failed operation stops activation and
@@ -446,7 +447,7 @@ invokes deactivation. Existing waiters continue to track their conditions
 on the same node (normal disabled/failed-condition rules still apply).
 Other nodes' activation latches and diagnostics are not reset.
 
-Omitting previously configured addresses, master membership or VLAN
+Omitting previously configured addresses, routes, master membership or VLAN
 entries does **not** remove them from Linux. REPLACE uses the existing
 activation actions, not a destructive reconcile or automatic rollback.
 In particular, an existing VLAN with an incompatible parent or VID, or
@@ -510,7 +511,7 @@ The first line remains a snapshot and subsequent lines are events,
 so scripts can consume either stream one line at a time. This does
 not change WAIT conditions or provide event replay.
 
-## Offline configuration check
+## 18. Offline configuration check
 
 ```sh
 lnmgr check /etc/lnmgr.json
@@ -535,7 +536,7 @@ feature validation reports the containing field; graph preparation
 reports the offending node or reference.
 
 The checks cover the version and node array, known node/feature names,
-parameter types/ranges, duplicate IDs and JSON keys, address prefixes,
+parameter types/ranges, duplicate IDs and JSON keys, address and route prefixes,
 VLAN memberships, resolvable graph references and cycles through parent,
 master or requires edges (including mixed cycles). File parsing remains
 permissive about omitted commas between array entries and trailing
@@ -547,3 +548,63 @@ accept the requested operations. Resource exhaustion, device existence,
 driver capabilities and conflicting live kernel configuration are runtime
 concerns, not reasons to activate or probe during check. This validates
 intent, not a transactional dry run of kernel changes.
+
+---
+
+## 19. Static routes (configuration)
+
+A netdevice node may include a `routes` array, for example:
+
+```json
+{
+    "id": "wan",
+    "type": "ethernet",
+    "enabled": true,
+    "auto": true,
+    "addresses": ["192.0.2.2/24", "2001:db8:7::2/64"],
+    "routes": [
+        {"dst": "default", "via": "192.0.2.1", "metric": 100},
+        {"dst": "10.20.0.0/16", "via": "192.0.2.254"},
+        {"dst": "198.51.100.0/24"},
+        {"dst": "default", "via": "fe80::1", "metric": 100}
+    ]
+}
+```
+
+The keys follow iproute2 terminology:
+
+- `dst` is required: a network prefix, a bare host address (/32 or /128),
+  or `default`. Network prefixes must have zero host bits.
+- `via` is an optional literal gateway of the same address family.
+  With `default`, it determines the family. For a direct default
+  route, use `0.0.0.0/0` or `::/0` without `via`.
+- `metric` is an optional unsigned 32-bit route priority. The effective
+  default is 0 for IPv4 and 1024 for IPv6 (IPv6 metric 0 is also
+  normalized to 1024, matching Linux).
+- The output device is implicit: the containing node. Routes are
+  unicast, protocol static, in the main routing table. Arbitrary
+  tables, policy rules, onlink overrides and multipath are not supported
+  by this initial feature.
+
+Routes with the same destination/prefix and effective metric on one node
+are rejected rather than interpreted as ECMP. Distinct metrics are allowed.
+SAVE emits normalized destinations (including explicit default prefixes)
+and effective metrics, in configured order.
+
+Auto activation adds routes after link setup and configured local
+addresses, in array order. It does not wait for carrier or IPv6 DAD;
+the kernel decides whether a requested gateway is reachable. A
+compatible existing route is accepted after a read-only exact-match
+check on EEXIST. A conflicting route is not replaced or removed.
+
+A kernel rejection stops activation and reports the original errno,
+operation `route_add` and the failed `route` object. Previously
+successful operations are left intact. `WAIT <node> activated` confirms
+that all configured operations were accepted, not gateway or Internet
+reachability.
+
+Passive nodes never install routes. Graph-only DELETE and omitted
+routes in REPLACE leave kernel routes untouched. An explicit active
+REPLACE, fresh daemon startup or new device lifecycle can apply intent
+again; there is no continuous reconciliation. No route observation or
+route-readiness signals are introduced in this feature.

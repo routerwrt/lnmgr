@@ -52,11 +52,13 @@ SRC = \
     src/signal/signal_nl80211.c \
     src/kernel/kernel_link.c \
     src/kernel/kernel_address.c \
+    src/kernel/kernel_route.c \
     src/kernel/kernel_vlan.c \
     src/kernel/kernel_bridge.c \
     src/features/features.c \
     src/features/features_master.c \
     src/features/features_address.c \
+    src/features/features_route.c \
     src/features/features_vlan.c \
     src/features/features_bridge.c \
     src/features/features_bridge_port.c
@@ -90,7 +92,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes
 
 .PHONY: all clean test-protocol
 
@@ -157,3 +159,12 @@ test-check: all
 	rm -f build-test-check
 
 .PHONY: test-check
+
+test-basic-routes: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-routes tests/basic_routes.c $^ \
+	    -Wl,--wrap=if_nametoindex,--wrap=kernel_link_set_updown,--wrap=kernel_rtnl_ack \
+	    -Wl,--wrap=socket,--wrap=sendto,--wrap=recvmsg
+	./build-test-basic-routes
+	rm -f build-test-basic-routes
+
+.PHONY: test-basic-routes

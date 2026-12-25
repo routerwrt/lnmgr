@@ -15,6 +15,7 @@ action_result_t action_result(struct node *n, int ret,
 
 /* Apply static local addresses after link-specific activation succeeds. */
 action_result_t action_addresses_activate(struct node *n);
+action_result_t action_routes_activate(struct node *n);
 
 struct action_ops {
     node_kind_t kind;   /* authoritative discriminator */

@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "wan",
+      "type": "ethernet",
+      "enabled": true,
+      "auto": true,
+      "addresses": ["192.0.2.2/24", "2001:db8:7::2/64"],
+      "routes": [
+        {"dst": "default", "via": "192.0.2.1", "metric": 100},
+        {"dst": "10.20.0.0/16", "via": "192.0.2.254"},
+        {"dst": "198.51.100.0/24"},
+        {"dst": "default", "via": "fe80::1", "metric": 100},
+        {"dst": "2001:db8:8::/64", "via": "2001:db8:7::1"}
+      ]
+    }
+  ]
+}

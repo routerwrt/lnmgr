@@ -18,6 +18,7 @@
 #include "actions/actions.h"
 #include "graph.h"
 #include "kernel/kernel_address.h"
+#include "kernel/kernel_route.h"
 #include "signal/signal_address.h"
 
 /* Both long-lived client types share a limit, with no preallocated slots.
@@ -397,6 +398,13 @@ static bool json_emit_action_error(int fd, const struct node *n)
         char addr[IP_ADDRESS_TEXT_SIZE];
         if (ip_address_format(n->action_address, addr, sizeof(addr)) < 0 ||
             !fd_printf_nb(fd, ", \"address\": \"%s\"", addr))
+            return false;
+    }
+
+    if (n->action_route) {
+        char route[IP_ROUTE_JSON_SIZE];
+        if (ip_route_format_json(n->action_route, route, sizeof(route)) < 0 ||
+            !fd_printf_nb(fd, ", \"route\": %s", route))
             return false;
     }
 

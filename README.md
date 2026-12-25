@@ -13,12 +13,13 @@ or user intent.
 - Brings links up and down explicitly
 - Reacts to kernel and userspace events
 - Manages virtual link constructs (bridges, VLANs, tunnels)
+- Assigns static IPv4/IPv6 addresses and routes
 - Emits observable state changes
 
 ## What lnmgr does not do
 - Choose between links
 - Infer dependencies
-- Manage routing or firewall rules
+- Run routing protocols or manage firewall rules
 - Implement network policy
 
 ## Check a configuration

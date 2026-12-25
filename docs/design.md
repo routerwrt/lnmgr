@@ -10,8 +10,8 @@
 ## Responsibilities
 
 - Kernel: creates interfaces and reports signals
-- lnmgr: manages administrative state and virtual link lifecycle
-- External tools: routing, firewalling, policy, UX
+- lnmgr: manages administrative state, virtual link lifecycle, static addresses and routes
+- External tools: dynamic routing, firewalling, policy, UX
 
 ## Non-negotiables
 

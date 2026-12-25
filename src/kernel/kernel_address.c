@@ -7,6 +7,49 @@
 #include "kernel_address.h"
 #include "kernel_link.h"
 
+/* Parse an IP literal with an optional CIDR prefix. A bare literal
+ * represents a host prefix; local-address intent requires explicit CIDR. */
+int ip_address_parse(const char *text, struct ip_address *addr, bool require_prefix)
+{
+    char buf[IP_ADDRESS_TEXT_SIZE];
+    if (!text || !*text || strlen(text) >= sizeof(buf))
+        return -EINVAL;
+    strcpy(buf, text);
+    char *prefix = strchr(buf, '/');
+    if (prefix)
+        *prefix++ = 0;
+    else if (require_prefix)
+        return -EINVAL;
+
+    memset(addr, 0, sizeof(*addr));
+    unsigned int max;
+    if (inet_pton(AF_INET, buf, addr->bytes) == 1) {
+        addr->family = AF_INET;
+        max = 32;
+    } else if (inet_pton(AF_INET6, buf, addr->bytes) == 1) {
+        addr->family = AF_INET6;
+        max = 128;
+    } else {
+        return -EINVAL;
+    }
+
+    unsigned int n = max;
+    if (prefix) {
+        if (!*prefix)
+            return -EINVAL;
+        n = 0;
+        for (; *prefix; prefix++) {
+            if (*prefix < '0' || *prefix > '9')
+                return -EINVAL;
+            n = n * 10 + (unsigned int)(*prefix - '0');
+            if (n > max)
+                return -EINVAL;
+        }
+    }
+    addr->prefixlen = n;
+    return 0;
+}
+
 int ip_address_format(const struct ip_address *addr, char *buf, size_t len)
 {
     char ip[INET6_ADDRSTRLEN];

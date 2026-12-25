@@ -15,6 +15,7 @@
 #include "features/features_bridge.h"
 #include "features/features_bridge_port.h"
 #include "features/features_address.h"
+#include "features/features_route.h"
 #include "signal/signal_address.h"
 
 static struct signal *find_signal(struct node *n, const char *name)
@@ -489,11 +490,13 @@ bool graph_observe_link(struct node *n, unsigned int ifindex,
 static bool activation_ready(struct node *n)
 {
     /* An existing-only interface must have appeared before assigning
-     * an address. Materializers create their device in the same attempt. */
+     * addresses or routes. Materializers create their device in the same attempt. */
     if (!n->kernel_present && (!n->actions || !n->actions->materialize)) {
         const struct feat_addresses *f =
             (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);
-        if (f && f->count)
+        const struct feat_routes *r =
+            (const struct feat_routes *)node_feature_find(n, FEAT_ROUTES);
+        if ((f && f->count) || (r && r->count))
             return false;
     }
 
@@ -524,6 +527,7 @@ static void clear_action_error(struct node *n)
     n->action_operation = NULL;
     n->action_vid = 0;
     n->action_address = NULL;
+    n->action_route = NULL;
 }
 
 static bool graph_activate_node(struct graph *g, struct node *n)
@@ -536,7 +540,8 @@ static bool graph_activate_node(struct graph *g, struct node *n)
            n->actions->materialize(n) != ACTION_OK) ||
           (n->actions->activate &&
            n->actions->activate(n) != ACTION_OK))) ||
-        action_addresses_activate(n) != ACTION_OK) {
+        action_addresses_activate(n) != ACTION_OK ||
+        action_routes_activate(n) != ACTION_OK) {
         n->state = NODE_FAILED;
         n->fail_reason = FAIL_ACTION;
         return false;
@@ -776,6 +781,22 @@ int graph_save_json(struct graph *g, int fd)
                     return -1;
                 }
                 dprintf(fd, "%s\"%s\"", j ? "," : "", text);
+            }
+            dprintf(fd, "]");
+        }
+
+        const struct feat_routes *routes =
+            (const struct feat_routes *)node_feature_find(n, FEAT_ROUTES);
+        if (routes) {
+            dprintf(fd, ", \"routes\": [");
+            for (unsigned int j = 0; j < routes->count; j++) {
+                char text[IP_ROUTE_JSON_SIZE];
+                if (ip_route_format_json(&routes->routes[j], text,
+                                         sizeof(text)) < 0) {
+                    free(arr);
+                    return -1;
+                }
+                dprintf(fd, "%s%s", j ? "," : "", text);
             }
             dprintf(fd, "]");
         }
