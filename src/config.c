@@ -181,6 +181,8 @@ static int parse_feature(const char *js,
     char key[64];
     const jsmntok_t *k = &toks[*idx - 1];
 
+    if ((size_t)(k->end - k->start) >= sizeof(key))
+        return -EINVAL;
     tok_strncpy(js, k, key, sizeof(key));
 
     const struct node_feature_ops *ops =
@@ -496,4 +498,160 @@ fail:
     free(js);
     errno = EINVAL;
     return -1;
+}
+/* Runtime input has to be a complete, well-shaped object before using the
+ * existing config parser. jsmn deliberately accepts some malformed JSON;
+ * check token boundaries and key/value relationships here. Keep the
+ * startup file parser's existing permissive behavior unchanged.
+ */
+static void skip_space(const char **p)
+{
+    while (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n')
+        (*p)++;
+}
+
+static bool runtime_token(const char *js, const jsmntok_t *toks, int count,
+                          int *i, const char **p, unsigned int depth)
+{
+    if (*i >= count || depth > 16)
+        return false;
+    const jsmntok_t *t = &toks[(*i)++];
+    skip_space(p);
+    if (t->type == JSMN_STRING) {
+        if (*p != js + t->start - 1)
+            return false;
+        /* The shared parser copies strings verbatim, not JSON-unescaped. */
+        for (const char *q = js + t->start; q < js + t->end; q++)
+            if ((unsigned char)*q < 32 || *q == '\\')
+                return false;
+        *p = js + t->end + 1;
+        return true;
+    }
+    if (*p != js + t->start)
+        return false;
+    if (t->type == JSMN_PRIMITIVE) {
+        *p = js + t->end;
+        return true; /* field parsers validate primitive values */
+    }
+    if (t->type != JSMN_OBJECT && t->type != JSMN_ARRAY)
+        return false;
+    (*p)++;
+    int first_key = *i;
+    for (int j = 0; j < t->size; j++) {
+        skip_space(p);
+        if (j && *(*p)++ != ',')
+            return false;
+        if (t->type == JSMN_OBJECT) {
+            if (*i >= count || toks[*i].type != JSMN_STRING ||
+                toks[*i].size != 1)
+                return false;
+            /* Reject duplicate keys before parsing can overwrite ownership. */
+            for (int k = first_key; k < *i; ) {
+                const jsmntok_t *key = &toks[k];
+                if (key->end - key->start == toks[*i].end - toks[*i].start &&
+                    !memcmp(js + key->start, js + toks[*i].start,
+                            (size_t)(key->end - key->start)))
+                    return false;
+                k = tok_skip(toks, k + 1);
+            }
+            if (!runtime_token(js, toks, count, i, p, depth + 1))
+                return false;
+            skip_space(p);
+            if (*(*p)++ != ':')
+                return false;
+        }
+        if (!runtime_token(js, toks, count, i, p, depth + 1))
+            return false;
+    }
+    skip_space(p);
+    if (*p != js + t->end - 1)
+        return false;
+    (*p)++;
+    return true;
+}
+
+/* Names must be usable as unquoted protocol arguments and JSON strings. */
+static bool runtime_name(const char *s)
+{
+    if (!*s || strlen(s) > 63)
+        return false;
+    for (; *s; s++)
+        if ((unsigned char)*s <= 32 || *s == '"' || *s == '\\' ||
+            (unsigned char)*s >= 127)
+            return false;
+    return true;
+}
+
+int config_add_node_json(struct graph *g, const char *js)
+{
+    if (!g->prepared)
+        return -EPERM;
+
+    enum { TOKMAX = 2048 };
+    jsmntok_t *toks = calloc(TOKMAX, sizeof(*toks));
+    if (!toks)
+        return -ENOMEM;
+
+    struct node_tmp tmp = {0};
+    jsmn_parser parser;
+    jsmn_init(&parser);
+    int count = jsmn_parse(&parser, js, strlen(js), toks, TOKMAX);
+    int i = 0;
+    const char *p = js;
+    int ret = -EINVAL;
+    if (count < 1 || toks[0].type != JSMN_OBJECT ||
+        !runtime_token(js, toks, count, &i, &p, 0) || i != count)
+        goto out;
+    skip_space(&p);
+    if (*p)
+        goto out;
+
+    i = 0;
+    if (parse_node_object(js, toks, &i, &tmp) < 0 ||
+        i != count || !runtime_name(tmp.id))
+        goto out;
+    if (graph_find_node(g, tmp.id)) {
+        ret = -EEXIST;
+        goto out;
+    }
+    for (int r = 0; r < tmp.requires_n; r++) {
+        if (!strcmp(tmp.id, tmp.requires[r]))
+            goto out;
+        if (!graph_find_node(g, tmp.requires[r])) {
+            ret = -ENOENT;
+            goto out;
+        }
+    }
+    for (int j = 0; j < tmp.signals_n; j++)
+        if (!runtime_name(tmp.signals[j]))
+            goto out;
+
+    struct node *n = graph_add_node(g, tmp.id, tmp.kind);
+    if (!n) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    n->enabled = tmp.enabled;
+    n->auto_up = tmp.auto_up;
+    n->features = tmp.features;
+    tmp.features = NULL;
+
+    for (int j = 0; j < tmp.signals_n; j++)
+        if (graph_add_signal(g, n->id, tmp.signals[j]) < 0)
+            goto rollback;
+    for (int r = 0; r < tmp.requires_n; r++)
+        if (graph_add_require(g, n->id, tmp.requires[r]) < 0)
+            goto rollback;
+
+    ret = graph_prepare_added_node(g, n);
+    if (ret)
+        goto rollback;
+    goto out;
+
+rollback:
+    graph_del_node(g, tmp.id);
+out:
+    node_tmp_free(&tmp);
+    free(toks);
+    return ret;
 }

@@ -17,7 +17,8 @@ It exposes **state**, **intent**, and **structure** — not policy.
 - Server: `lnmgrd`
 - Clients: CLI, UI, automation tools
 
-Access control is provided **only** by filesystem permissions on the socket.
+Socket filesystem permissions control connectivity. ADD and DELETE additionally
+check Unix peer credentials (see section 15).
 
 ---
 
@@ -306,3 +307,64 @@ SAVE still serializes only configured static address intent and existing
 graph configuration, never the observed address set or these derived
 signals. Address deletion does not re-arm auto activation or replace
 externally assigned addresses.
+
+---
+
+## 15. Runtime node configuration
+
+Add one complete node object using the same fields as a startup
+configuration node, or delete an existing node by ID:
+
+```sh
+lnmgr add '{"id":"wan.35","type":"vlan","parent":"wan","vid":35,"auto":true,"enabled":true}'
+lnmgr delete wan.35
+```
+
+Wire requests are `ADD <JSON object>` and `DELETE <id>`. Commands are
+newline-terminated, with a maximum line length of 16384 bytes. The CLI
+also accepts pretty-printed JSON as a single shell argument and converts
+line breaks outside strings to spaces. The existing 2048-token parser
+budget applies per ADD. Runtime JSON must contain a complete object
+with unique keys, without escapes in strings (the shared parser copies
+strings verbatim). New IDs and signal names must be nonempty,
+whitespace-free printable ASCII and at most 63 bytes.
+
+ADD rejects an existing ID and any invalid intent or unknown structural
+dependency. The new node is validated and resolved without rebuilding
+the existing graph. On acceptance the daemon takes a fresh kernel
+observation snapshot and evaluates the normal one-shot activation
+rules. An absent physical interface can be monitored until it appears.
+Omitting auto creates a passive monitor (set enabled true to participate
+in readiness). Kernel failures after acceptance are reported in STATUS
+and WATCH; the accepted intent remains in the graph.
+
+DELETE rejects an unknown ID or a node referenced as a configured
+parent, master or explicit requirement, even by a disabled node. It
+removes graph intent and observations only: no kernel link deletion,
+admin-down, address removal, detachment or VLAN changes are performed.
+Pending WAIT requests on that ID terminate with "unknown node". Other
+nodes and waiters retain their state.
+
+Success is exactly:
+```json
+{ "type": "add", "result": "ok" }
+{ "type": "delete", "result": "ok" }
+```
+
+An ADD acknowledgement means accepted intent, not successful activation.
+Use WAIT activated or STATUS for the outcome. Both CLI commands return
+nonzero for an error or missing complete acknowledgement.
+
+WATCH reports an added node using the ordinary full node event with
+`"change": "add"`; deletion emits only
+`{ "type": "event", "change": "delete", "id": "wan.35" }`.
+These graph membership events are distinct from kernel presence changes.
+A subsequent add of the same ID starts fresh observations.
+
+Only clients whose Unix peer UID matches the daemon's effective UID
+(usually root) can ADD or DELETE. An invalid startup graph does not
+accept runtime edits. Other existing commands keep their access rules.
+
+Changes are in-memory only, with no automatic file writes. SAVE exports
+the current intent; to persist changes, explicitly save it to the startup
+configuration file. REPLACE and transactions are not yet implemented.

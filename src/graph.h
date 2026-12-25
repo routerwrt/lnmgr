@@ -106,6 +106,7 @@ struct node {
  */
 struct graph {
     struct node *nodes;
+    bool prepared; /* startup graph passed structural validation */
 };
 
 /* graph lifecycle */
@@ -135,6 +136,7 @@ int graph_enable_node(struct graph *g, const char *id);
 int graph_disable_node(struct graph *g, const char *id);
 
 int graph_prepare(struct graph *g);
+int graph_prepare_added_node(struct graph *g, struct node *n);
 
 bool graph_state_machine(struct graph *g);
 

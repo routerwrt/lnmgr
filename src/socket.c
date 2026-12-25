@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,8 @@
 #include <fcntl.h>
 
 #include "socket.h"
+#include "config.h"
+#include "protocol.h"
 #include "enum_str.h"
 #include "actions/actions.h"
 #include "graph.h"
@@ -92,19 +95,24 @@ static int listener_add(struct listener *l, struct listener **head, int fd,
     return 0;
 }
 
+static void free_node_state(struct node_state *ns)
+{
+    while (ns->signals) {
+        struct signal_state *ss = ns->signals;
+        ns->signals = ss->next;
+        free(ss->name);
+        free(ss);
+    }
+    free(ns->id);
+    free(ns);
+}
+
 static void free_subscriber(struct subscriber *s)
 {
     while (s->states) {
         struct node_state *ns = s->states;
         s->states = ns->next;
-        while (ns->signals) {
-            struct signal_state *ss = ns->signals;
-            ns->signals = ss->next;
-            free(ss->name);
-            free(ss);
-        }
-        free(ns->id);
-        free(ns);
+        free_node_state(ns);
     }
     free(s);
 }
@@ -505,9 +513,10 @@ static bool json_emit_node_status(int fd, struct node *n,
 }
 
 static bool socket_send_event(int fd, struct node *n,
-                              const struct lnmgr_explain *ex)
+                              const struct lnmgr_explain *ex, bool added)
 {
     return fd_printf_nb(fd, "{ \"type\": \"event\", ") &&
+           (!added || fd_printf_nb(fd, "\"change\": \"add\", ")) &&
            json_emit_node_status(fd, n, ex, false) &&
            fd_printf_nb(fd, " }\n");
 }
@@ -527,7 +536,8 @@ static void notify_subscribers(struct graph *g, bool admin_up)
             if (!ns)
                 continue;
 
-            bool changed = false;
+            bool added = ns->last.status == LNMGR_STATUS_UNKNOWN;
+            bool changed = added;
 
             if (ns->last.status != now.status ||
                 ns->last.code   != now.code) {
@@ -542,7 +552,7 @@ static void notify_subscribers(struct graph *g, bool admin_up)
             if (!changed)
                 continue;
 
-            if (!socket_send_event(l->fd, n, &now)) {
+            if (!socket_send_event(l->fd, n, &now, added)) {
                 alive = false;
                 break;   /* stop sending to this subscriber */
             }
@@ -673,20 +683,38 @@ fail:
     return -1;
 }
 
-static ssize_t read_line(int fd, char *buf, size_t max)
+/* Grow only for long requests; never execute a truncated or unterminated
+ * line. The newline is the framing boundary, including for ADD JSON. */
+static int read_line(int fd, char **line, size_t *capacity)
 {
     size_t i = 0;
-    while (i + 1 < max) {
+    for (;;) {
         char c;
         ssize_t r = read(fd, &c, 1);
+        if (r < 0 && errno == EINTR)
+            return -EINTR;
         if (r <= 0)
-            break;
-        if (c == '\n')
-            break;
-        buf[i++] = c;
+            return i ? -EINVAL : 0;
+        if (c == '\n') {
+            (*line)[i] = 0;
+            return 1;
+        }
+        if (!c)
+            return -EINVAL;
+        if (i == LNMGR_COMMAND_MAX)
+            return -E2BIG;
+        if (i + 1 == *capacity) {
+            size_t cap = *capacity * 2;
+            if (cap > LNMGR_COMMAND_MAX + 1)
+                cap = LNMGR_COMMAND_MAX + 1;
+            char *buf = realloc(*line, cap);
+            if (!buf)
+                return -ENOMEM;
+            *line = buf;
+            *capacity = cap;
+        }
+        (*line)[i++] = c;
     }
-    buf[i] = '\0';
-    return i;
 }
 
 static bool reply_status_one(int fd, struct graph *g, const char *id)
@@ -847,70 +875,153 @@ static bool handle_signal_cmd(int fd, struct graph *g, char *args)
     return true;
 }
 
+/* Mutating the graph can initiate privileged kernel operations. Keep
+ * read-only observers accessible, but authorize new mutation commands
+ * using the kernel-supplied Unix peer credentials. */
+static bool can_mutate(int fd)
+{
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0 &&
+           len == sizeof(cred) && cred.uid == geteuid();
+}
+
+static void notify_deleted(struct graph *g, const char *id)
+{
+    for (struct listener *l = subscribers, *next; l; l = next) {
+        next = l->next;
+        struct subscriber *s = (struct subscriber *)l;
+        struct node_state **pp = &s->states;
+        while (*pp && strcmp((*pp)->id, id))
+            pp = &(*pp)->next;
+        if (*pp) {
+            struct node_state *ns = *pp;
+            *pp = ns->next;
+            free_node_state(ns);
+        }
+        if (!fd_printf_nb(l->fd,
+            "{ \"type\": \"event\", \"change\": \"delete\", \"id\": \"%s\" }\n", id))
+            socket_listener_reap(l);
+    }
+    notify_waiters(g); /* deleted ID now returns "unknown node" */
+}
+
+static int handle_graph_cmd(int fd, struct graph *g, char *line)
+{
+    if (!can_mutate(fd)) {
+        wait_reply(fd, "permission denied");
+        return SOCKET_CLOSE;
+    }
+
+    bool add = !strncmp(line, "ADD", 3);
+    const char *arg = strchr(line, ' ');
+    int ret = -EINVAL;
+    if (!g->prepared)
+        ret = -EPERM;
+    else if (arg && arg[1]) {
+        arg++;
+        if (add)
+            ret = config_add_node_json(g, arg);
+        else if (!strpbrk(arg, " \t\r\n\"\\"))
+            ret = graph_del_node(g, arg);
+    }
+
+    if (ret) {
+        const char *error;
+        switch (-ret) {
+        case EEXIST: error = "node exists"; break;
+        case ENOENT: error = add ? "unknown dependency" : "unknown node"; break;
+        case EBUSY: error = "node is referenced"; break;
+        case EPERM: error = "invalid startup graph"; break;
+        case ENOMEM: error = "out of memory"; break;
+        default: error = "invalid node or configuration"; break;
+        }
+        wait_reply(fd, error);
+        return SOCKET_CLOSE;
+    }
+
+    if (add) {
+        /* ACK means accepted intent, not successful kernel activation.
+         * The daemon takes an observation snapshot before evaluation. */
+        write_all(fd, LNMGR_ADD_OK, sizeof(LNMGR_ADD_OK) - 1);
+        return SOCKET_ADDED;
+    }
+
+    notify_deleted(g, arg);
+    write_all(fd, LNMGR_DELETE_OK, sizeof(LNMGR_DELETE_OK) - 1);
+    return SOCKET_CLOSE;
+}
+
+enum { SOCKET_CONTINUE = 4 };
+
+static int handle_command(int fd, struct graph *g, char *line)
+{
+
+    if (strcmp(line, "HELLO") == 0) {
+        if (!fd_printf_nb(fd,
+            "{ \"type\": \"hello\", \"version\": 1, "
+            "\"features\": [\"status\",\"dump\",\"save\",\"subscribe\",\"wait\",\"add\",\"delete\"] }\n"))
+            return SOCKET_ERROR;
+        return SOCKET_CONTINUE;
+    }
+    if (!strcmp(line, "ADD") || !strncmp(line, "ADD ", 4) ||
+        !strcmp(line, "DELETE") || !strncmp(line, "DELETE ", 7))
+        return handle_graph_cmd(fd, g, line);
+
+    if (strcmp(line, "SUBSCRIBE") == 0)
+        return add_subscriber(fd, g);
+
+    if (strcmp(line, "WAIT") == 0) {
+        wait_reply(fd, "invalid syntax");
+        return SOCKET_CLOSE;
+    }
+    if (strncmp(line, "WAIT ", 5) == 0)
+        return handle_wait_cmd(fd, g, line + 5);
+
+    if (strcmp(line, "STATUS") == 0)
+        return reply_status_all(fd, g) ? SOCKET_CONTINUE : SOCKET_ERROR;
+    if (strncmp(line, "STATUS ", 7) == 0)
+        return reply_status_one(fd, g, line + 7) ? SOCKET_CONTINUE : SOCKET_ERROR;
+    if (strcmp(line, "DUMP") == 0)
+        return reply_dump(fd, g) ? SOCKET_CONTINUE : SOCKET_ERROR;
+    if (strcmp(line, "SAVE") == 0) {
+        reply_save(fd, g);
+        return SOCKET_MUTATE;
+    }
+    if (strncmp(line, "SIGNAL ", 7) == 0) {
+        if (!handle_signal_cmd(fd, g, line + 7))
+            return SOCKET_ERROR;
+        return SOCKET_MUTATE;
+    }
+    return fd_printf_nb(fd, "{ \"error\": \"unknown command\" }\n") ?
+           SOCKET_CONTINUE : SOCKET_ERROR;
+}
+
 int socket_handle_client(int fd, struct graph *g)
 {
-    char line[256];
-
-    DPRINTF("socket_handle_client(fd=%d)\n", fd);
-
-    for (;;) {
-        ssize_t rc = read_line(fd, line, sizeof(line));
-        if (rc <= 0)
-            return SOCKET_CLOSE;
-
-        if (strcmp(line, "HELLO") == 0) {
-            if (!fd_printf_nb(fd,
-                "{ \"type\": \"hello\", \"version\": 1, "
-                "\"features\": [\"status\",\"dump\",\"save\",\"subscribe\",\"wait\"] }\n"))
-                return SOCKET_ERROR;
-            continue;
-        }
-
-        if (strcmp(line, "SUBSCRIBE") == 0) {
-            DPRINTF("SUBSCRIBE accepted fd=%d\n", fd);
-            return add_subscriber(fd, g);
-        }
-
-        if (strcmp(line, "WAIT") == 0) {
-            wait_reply(fd, "invalid syntax");
-            return SOCKET_CLOSE;
-        }
-
-        if (strncmp(line, "WAIT ", 5) == 0)
-            return handle_wait_cmd(fd, g, line + 5);
-
-        if (strcmp(line, "STATUS") == 0) {
-            if (!reply_status_all(fd, g))
-                return SOCKET_ERROR;
-            continue;
-        }
-
-        if (strncmp(line, "STATUS ", 7) == 0) {
-            if (!reply_status_one(fd, g, line + 7))
-                return SOCKET_ERROR;
-            continue;
-        }
-
-        if (strcmp(line, "DUMP") == 0) {
-            if (!reply_dump(fd, g))
-                return SOCKET_ERROR;
-            continue;
-        }
-
-        if (strcmp(line, "SAVE") == 0) {
-            reply_save(fd, g);
-            return SOCKET_MUTATE;
-        }
-
-        if (strncmp(line, "SIGNAL ", 7) == 0) {
-            if (!handle_signal_cmd(fd, g, line + 7))
-                return SOCKET_ERROR;
-            return SOCKET_MUTATE;
-        }
-
-        if (!fd_printf_nb(fd, "{ \"error\": \"unknown command\" }\n"))
-            return SOCKET_ERROR;
+    size_t capacity = 256;
+    char *line = malloc(capacity);
+    if (!line) {
+        wait_reply(fd, "out of memory");
+        return SOCKET_CLOSE;
     }
+
+    int result;
+    for (;;) {
+        int rc = read_line(fd, &line, &capacity);
+        if (rc <= 0) {
+            if (rc < 0 && rc != -EINTR)
+                wait_reply(fd, rc == -E2BIG ? "command too long" :
+                           rc == -ENOMEM ? "out of memory" : "invalid request");
+            result = SOCKET_CLOSE;
+            break;
+        }
+        result = handle_command(fd, g, line);
+        if (result != SOCKET_CONTINUE)
+            break;
+    }
+    free(line);
+    return result;
 }
 
 void socket_close(int fd, const char *path)

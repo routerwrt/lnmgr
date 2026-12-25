@@ -9,7 +9,7 @@
  *  - Reacts to kernel events (netlink) and external signals.
  *  - Evaluates link readiness based on explicit dependencies and signals.
  *  - Executes activation/deactivation actions when graph state changes.
- *  - Exposes read-only introspection via a local UNIX control socket.
+ *  - Exposes runtime configuration and introspection via a local UNIX control socket.
  *
  * Design principles:
  *  - Single-threaded, deterministic event loop.
@@ -331,8 +331,16 @@ int main(int argc, char **argv)
 
             int r = socket_handle_client(cfd, g);
 
-            if (r == SOCKET_MUTATE) /* graph mutated */
+            if (r == SOCKET_ADDED) {
+                /* The device may already exist, with addresses and AP
+                 * mode set before the node was added to the graph. */
+                signal_netlink_sync(g);
+                if (wifi_fd >= 0)
+                    signal_nl80211_sync(g);
                 changed = true;
+            } else if (r == SOCKET_MUTATE) {
+                changed = true;
+            }
 
             if (r != SOCKET_KEEP) /* close one-shot client */
                 close(cfd);

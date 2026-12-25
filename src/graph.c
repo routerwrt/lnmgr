@@ -40,6 +40,10 @@ static struct node *node_create(const char *id, node_kind_t kind)
         return NULL;
 
     n->id        = strdup(id);
+    if (!n->id) {
+        free(n);
+        return NULL;
+    }
     n->kind      = kind;
     n->type      = kd->type;
 
@@ -156,17 +160,35 @@ struct node *graph_add_node(struct graph *g,
 
 int graph_del_node(struct graph *g, const char *id)
 {
-    struct node **pp = &g->nodes;
-    while (*pp) {
-        if (strcmp((*pp)->id, id) == 0) {
-            struct node *victim = *pp;
-            *pp = victim->next;
-            node_destroy(victim);
-            return 0;
-        }
-        pp = &(*pp)->next;
+    struct node *victim = graph_find_node(g, id);
+    if (!victim)
+        return -ENOENT;
+
+    for (struct node *n = g->nodes; n; n = n->next) {
+        if (n == victim)
+            continue;
+        if (n->topo.parent == victim || n->topo.master == victim)
+            return -EBUSY;
+        for (struct require *r = n->requires; r; r = r->next)
+            if (r->node == victim)
+                return -EBUSY;
     }
-    return -1;
+
+    /* Unlink the reverse topology edge, without any kernel action. */
+    if (victim->topo.master) {
+        struct node **pp = &victim->topo.master->topo.slaves;
+        while (*pp && *pp != victim)
+            pp = &(*pp)->topo.slave_next;
+        if (*pp)
+            *pp = victim->topo.slave_next;
+    }
+
+    struct node **pp = &g->nodes;
+    while (*pp != victim)
+        pp = &(*pp)->next;
+    *pp = victim->next;
+    node_destroy(victim);
+    return 0;
 }
 
 int graph_add_signal(struct graph *g,
@@ -186,6 +208,10 @@ int graph_add_signal(struct graph *g,
         return -1;
 
     s->name = strdup(signal);
+    if (!s->name) {
+        free(s);
+        return -1;
+    }
     s->value = false;
     s->next = n->signals;
     n->signals = s;
@@ -347,59 +373,53 @@ static void node_topology_reset(struct node *n)
     n->topo.is_bridge_port = false;
 }
 
-static int graph_features_validate(struct graph *g)
+static int graph_features_validate(struct graph *g, struct node *n)
 {
-    for (struct node *n = g->nodes; n; n = n->next) {
-        for (struct node_feature *f = n->features; f; f = f->next) {
+    for (struct node_feature *f = n->features; f; f = f->next) {
 
-            const struct node_feature_ops *ops =
-                node_feature_ops_lookup_type(f->type);
+        const struct node_feature_ops *ops =
+            node_feature_ops_lookup_type(f->type);
 
-            if (!ops) {
-                graph_error(g, n,
-                    "unknown feature type %d", f->type);
-                return -1;
-            }
-
-            if (ops->validate) {
-                if (ops->validate(g, n, f) != 0)
-                    return -1;
-            }
+        if (!ops) {
+            graph_error(g, n,
+                "unknown feature type %d", f->type);
+            return -1;
         }
-    }
-    return 0;
-}
 
-static int graph_features_resolve(struct graph *g)
-{
-    for (struct node *n = g->nodes; n; n = n->next) {
-        for (struct node_feature *f = n->features; f; f = f->next) {
-            const struct node_feature_ops *ops =
-                node_feature_ops_lookup_type(f->type);
-
-            if (!ops || !ops->resolve)
-                continue;
-
-            if (ops->resolve(g, n, f) != 0)
+        if (ops->validate) {
+            if (ops->validate(g, n, f) != 0)
                 return -1;
         }
     }
     return 0;
 }
 
-static int graph_features_cap_check(struct graph *g)
+static int graph_features_resolve(struct graph *g, struct node *n)
 {
-    for (struct node *n = g->nodes; n; n = n->next) {
-        for (struct node_feature *f = n->features; f; f = f->next) {
-            const struct node_feature_ops *ops =
-                node_feature_ops_lookup_type(f->type);
+    for (struct node_feature *f = n->features; f; f = f->next) {
+        const struct node_feature_ops *ops =
+            node_feature_ops_lookup_type(f->type);
 
-            if (!ops || !ops->cap_check)
-                continue;
+        if (!ops || !ops->resolve)
+            continue;
 
-            if (ops->cap_check(g, n, f) != 0)
-                return -1;
-        }
+        if (ops->resolve(g, n, f) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int graph_features_cap_check(struct graph *g, struct node *n)
+{
+    for (struct node_feature *f = n->features; f; f = f->next) {
+        const struct node_feature_ops *ops =
+            node_feature_ops_lookup_type(f->type);
+
+        if (!ops || !ops->cap_check)
+            continue;
+
+        if (ops->cap_check(g, n, f) != 0)
+            return -1;
     }
     return 0;
 }
@@ -755,103 +775,104 @@ int graph_save_json(struct graph *g, int fd)
     return 0;
 }
 
+static int graph_build_node_topology(struct graph *g, struct node *n)
+{
+    struct feat_parent *fp =
+        (struct feat_parent *)node_feature_find(n, FEAT_PARENT);
+    struct feat_vlan *fv =
+        (struct feat_vlan *)node_feature_find(n, FEAT_VLAN);
+    struct feat_master *fm =
+        (struct feat_master *)node_feature_find(n, FEAT_MASTER);
+
+    if (fp)
+        n->topo.parent = fp->parent;
+    if (fv)
+        n->topo.vid = fv->vid;
+    if (!fm)
+        return 0;
+    if (!fm->master)
+        return -EINVAL;
+
+    n->topo.master = fm->master;
+    if (fm->master->topo.is_bridge) {
+        n->topo.is_bridge_port = true;
+        n->actions = &action_bridge_port_ops;
+        if (n->kind == KIND_LINK_WIFI &&
+            !find_signal(n, "ap_mode") &&
+            graph_add_signal(g, n->id, "ap_mode") < 0)
+            return -ENOMEM;
+    }
+    return 0;
+}
+
+static void graph_link_slave(struct node *n)
+{
+    if (n->topo.master) {
+        n->topo.slave_next = n->topo.master->topo.slaves;
+        n->topo.master->topo.slaves = n;
+    }
+}
+
 static int graph_build_topology(struct graph *g)
 {
-    /* ---------- reset derived topology ---------- */
-    for (struct node *n = g->nodes; n; n = n->next)
-        node_topology_reset(n);
-
-    /* ---------- build lower-link and master/slave relationships ---------- */
     for (struct node *n = g->nodes; n; n = n->next) {
+        int r = graph_build_node_topology(g, n);
+        if (r)
+            return r;
+        graph_link_slave(n);
+    }
+    return 0;
+}
 
-        struct feat_parent *fp =
-            (struct feat_parent *)node_feature_find(n, FEAT_PARENT);
-        struct feat_vlan *fv =
-            (struct feat_vlan *)node_feature_find(n, FEAT_VLAN);
+static int graph_validate_node_topology(struct node *n)
+{
+    /* ---------- basic topology sanity ---------- */
 
-        if (fp)
-            n->topo.parent = fp->parent;
-        if (fv)
-            n->topo.vid = fv->vid;
-
-        struct feat_master *fm =
-            (struct feat_master *)node_feature_find(n, FEAT_MASTER);
-
-        if (!fm)
-            continue;   /* standalone node */
-
-        /* resolve phase guarantees this */
-        if (!fm->master)
-            return -EINVAL;
-
-        struct node *master = fm->master;
-
-        /* enforce single master */
-        if (n->topo.master)
-            return -EINVAL;
-
-        /* slave → master; the concrete device kind remains unchanged. */
-        n->topo.master = master;
-        if (master->topo.is_bridge) {
-            n->topo.is_bridge_port = true;
-            n->actions = &action_bridge_port_ops;
-            if (n->kind == KIND_LINK_WIFI &&
-                !find_signal(n, "ap_mode") &&
-                graph_add_signal(g, n->id, "ap_mode") < 0)
-                return -ENOMEM;
-        }
-
-        /* master → slave (push front) */
-        n->topo.slave_next = master->topo.slaves;
-        master->topo.slaves = n;
+    if (n->kind == KIND_LINK_VLAN &&
+        (!n->topo.parent || !n->topo.vid || n->topo.master)) {
+        /* Standalone VLANs only for this milestone. */
+        n->fail_reason = FAIL_TOPOLOGY;
+        return -EINVAL;
     }
 
+    /* A bridge must not have a master */
+    if (n->topo.is_bridge && n->topo.master) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        return -EINVAL;
+    }
+
+    /* A bridge port must have a master */
+    if (node_feature_find(n, FEAT_BRIDGE_PORT) && !n->topo.is_bridge_port) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        return -EINVAL;
+    }
+
+    /* For now only L2-producing links can join a bridge. */
+    if (n->topo.is_bridge_port &&
+        !(node_kind_lookup(n->kind)->flags & NKF_PRODUCES_L2)) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        return -EINVAL;
+    }
+
+    /* A node with a master must be a bridge port */
+    if (n->topo.master && !n->topo.is_bridge_port) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        return -EINVAL;
+    }
+
+    /* A bridge port’s master must be a bridge */
+    if (n->topo.master && !n->topo.master->topo.is_bridge) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        return -EINVAL;
+    }
     return 0;
 }
 
 static int graph_validate_topology(struct graph *g)
 {
-    /* ---------- basic topology sanity ---------- */
-    for (struct node *n = g->nodes; n; n = n->next) {
-
-        if (n->kind == KIND_LINK_VLAN &&
-            (!n->topo.parent || !n->topo.vid || n->topo.master)) {
-            /* Standalone VLANs only for this milestone. */
-            n->fail_reason = FAIL_TOPOLOGY;
+    for (struct node *n = g->nodes; n; n = n->next)
+        if (graph_validate_node_topology(n))
             return -EINVAL;
-        }
-
-        /* A bridge must not have a master */
-        if (n->topo.is_bridge && n->topo.master) {
-            n->fail_reason = FAIL_TOPOLOGY;
-            return -EINVAL;
-        }
-
-        /* A bridge port must have a master */
-        if (node_feature_find(n, FEAT_BRIDGE_PORT) && !n->topo.is_bridge_port) {
-            n->fail_reason = FAIL_TOPOLOGY;
-            return -EINVAL;
-        }
-
-        /* For now only L2-producing links can join a bridge. */
-        if (n->topo.is_bridge_port &&
-            !(node_kind_lookup(n->kind)->flags & NKF_PRODUCES_L2)) {
-            n->fail_reason = FAIL_TOPOLOGY;
-            return -EINVAL;
-        }
-
-        /* A node with a master must be a bridge port */
-        if (n->topo.master && !n->topo.is_bridge_port) {
-            n->fail_reason = FAIL_TOPOLOGY;
-            return -EINVAL;
-        }
-
-        /* A bridge port’s master must be a bridge */
-        if (n->topo.master && !n->topo.master->topo.is_bridge) {
-            n->fail_reason = FAIL_TOPOLOGY;
-            return -EINVAL;
-        }
-    }
 
     /* ---------- detect lower-link cycles ---------- */
     for (struct node *n = g->nodes; n; n = n->next) {
@@ -889,17 +910,41 @@ static int graph_validate_topology(struct graph *g)
 }
 
 /* Membership is explicit: no inheritance and no implicit PVID. */
+static int graph_validate_node_vlans(struct node *n)
+{
+    if (!n->topo.vlans)
+        return 0;
+    struct node *br = n->topo.is_bridge ? n : n->topo.master;
+    return (!br || !br->topo.is_bridge || !br->topo.vlan_filtering) ?
+           -EINVAL : 0;
+}
+
 static int graph_resolve_vlans(struct graph *g)
 {
-    for (struct node *n = g->nodes; n; n = n->next) {
-        if (!n->topo.vlans)
-            continue;
-
-        struct node *br = n->topo.is_bridge ? n : n->topo.master;
-        if (!br || !br->topo.is_bridge || !br->topo.vlan_filtering)
+    for (struct node *n = g->nodes; n; n = n->next)
+        if (graph_validate_node_vlans(n))
             return -EINVAL;
-    }
+    return 0;
+}
 
+/* The existing graph is valid and has no references to a new ID.
+ * Only the new node needs preparation; self-references are rejected by
+ * feature validation and config_add_node_json(). No existing node is reset.
+ */
+int graph_prepare_added_node(struct graph *g, struct node *n)
+{
+    node_topology_reset(n);
+    if (graph_features_validate(g, n) ||
+        graph_features_resolve(g, n) ||
+        graph_features_cap_check(g, n) ||
+        graph_build_node_topology(g, n) ||
+        graph_validate_node_topology(n) ||
+        graph_validate_node_vlans(n))
+        return -EINVAL;
+
+    if (!(node_kind_lookup(n->kind)->flags & NKF_PHYSICAL))
+        n->present = true;
+    graph_link_slave(n);
     return 0;
 }
 
@@ -918,6 +963,7 @@ void graph_init_presence(struct graph *g)
 int graph_prepare(struct graph *g)
 {
     int r;
+    g->prepared = false;
 
     /* --------------------------------------------------
      * Phase 0: reset derived / runtime state
@@ -931,23 +977,29 @@ int graph_prepare(struct graph *g)
     /* --------------------------------------------------
      * Phase 1: feature-level validation (pure intent)
      * -------------------------------------------------- */
-    r = graph_features_validate(g);
-    if (r)
-        return r;   /* config error, nothing to mark yet */
+    for (struct node *n = g->nodes; n; n = n->next) {
+        r = graph_features_validate(g, n);
+        if (r)
+            return r;
+    }   /* config error, nothing to mark yet */
 
     /* --------------------------------------------------
      * Phase 2: feature resolution (IDs → pointers)
      * -------------------------------------------------- */
-    r = graph_features_resolve(g);
-    if (r)
-        return r;   /* missing references, fatal */
+    for (struct node *n = g->nodes; n; n = n->next) {
+        r = graph_features_resolve(g, n);
+        if (r)
+            return r;
+    }   /* missing references, fatal */
 
     /* --------------------------------------------------
      * Phase 3: capability checks (kernel / platform)
      * -------------------------------------------------- */
-    r = graph_features_cap_check(g);
-    if (r)
-        return r;   /* unsupported feature */
+    for (struct node *n = g->nodes; n; n = n->next) {
+        r = graph_features_cap_check(g, n);
+        if (r)
+            return r;
+    }   /* unsupported feature */
 
     /* --------------------------------------------------
      * Phase 4: build derived topology
@@ -996,6 +1048,7 @@ int graph_prepare(struct graph *g)
         return r;
     }
 
+    g->prepared = true;
     return 0;
 }
 

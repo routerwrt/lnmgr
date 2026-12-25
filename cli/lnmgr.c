@@ -8,6 +8,8 @@
 #include <errno.h>
 #include <ctype.h>
 
+#include "protocol.h"
+
 #define LNMGR_SOCKET_PATH "/run/lnmgr.sock"
 
 static int connect_socket(void)
@@ -80,7 +82,7 @@ static void read_one_message(int fd, bool print)
 }
 
 /* WAIT has a single, fixed success reply. EOF is never success. */
-static int read_wait_reply(int fd)
+static int read_result(int fd, const char *expected, bool print)
 {
     char buf[128];
     size_t i = 0;
@@ -92,14 +94,17 @@ static int read_wait_reply(int fd)
             break;
         if (buf[i++] == '\n') {
             buf[i] = '\0';
-            if (!strcmp(buf, "{ \"type\": \"wait\", \"result\": \"ok\" }\n"))
+            if (!strcmp(buf, expected)) {
+                if (print)
+                    fputs(buf, stdout);
                 return 0;
+            }
             fprintf(stderr, "lnmgr: %s", buf);
             return 1;
         }
     }
 
-    fprintf(stderr, "lnmgr: wait ended without success\n");
+    fprintf(stderr, "lnmgr: command ended without success\n");
     return 1;
 }
 
@@ -121,8 +126,10 @@ static void usage(const char *argv0)
         "  %s dump\n"
         "  %s save\n"
         "  %s watch\n"
-        "  %s wait <node> [condition]\n",
-        argv0, argv0, argv0, argv0, argv0);
+        "  %s wait <node> [condition]\n"
+        "  %s add '{JSON node}'\n"
+        "  %s delete <node>\n",
+        argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv)
@@ -131,6 +138,8 @@ int main(int argc, char **argv)
     bool want_wait = false;
     bool show_hello = false;
     char cmd[256];
+    char *large_cmd = NULL;
+    const char *expected = NULL;
 
     if (argc < 2) {
         usage(argv[0]);
@@ -186,6 +195,47 @@ int main(int argc, char **argv)
         }
         want_wait = true;
 
+    } else if (strcmp(argv[1], "add") == 0) {
+        if (argc != 3 || strlen(argv[2]) > LNMGR_COMMAND_MAX - 4) {
+            usage(argv[0]);
+            return 1;
+        }
+        large_cmd = malloc(strlen(argv[2]) + 5);
+        if (!large_cmd) {
+            perror("lnmgr: malloc");
+            return 1;
+        }
+        strcpy(large_cmd, "ADD ");
+        strcpy(large_cmd + 4, argv[2]);
+        /* Accept pretty-printed JSON in a single quoted shell argument. */
+        bool quoted = false, escaped = false;
+        for (char *p = large_cmd + 4; *p; p++) {
+            if (*p == '\n' || *p == '\r') {
+                if (quoted) {
+                    free(large_cmd);
+                    fprintf(stderr, "lnmgr: newline inside JSON string\n");
+                    return 1;
+                }
+                *p = ' ';
+            }
+            if (escaped)
+                escaped = false;
+            else if (*p == '\\' && quoted)
+                escaped = true;
+            else if (*p == '"')
+                quoted = !quoted;
+        }
+        expected = LNMGR_ADD_OK;
+
+    } else if (strcmp(argv[1], "delete") == 0) {
+        if (argc != 3 || !valid_arg(argv[2]) ||
+            strlen(argv[2]) > sizeof(cmd) - 8) {
+            usage(argv[0]);
+            return 1;
+        }
+        snprintf(cmd, sizeof(cmd), "DELETE %s", argv[2]);
+        expected = LNMGR_DELETE_OK;
+
     } else {
         usage(argv[0]);
         return 1;
@@ -196,6 +246,7 @@ int main(int argc, char **argv)
     int fd = connect_socket();
     if (fd < 0) {
         perror("lnmgr: connect");
+        free(large_cmd);
         return 1;
     }
 
@@ -203,6 +254,7 @@ int main(int argc, char **argv)
 
     if (write(fd, "HELLO\n", 6) != 6) {
         perror("lnmgr: write HELLO");
+        free(large_cmd);
         close(fd);
         return 1;
     }
@@ -212,10 +264,13 @@ int main(int argc, char **argv)
 
     /* -------- send command -------- */
 
-    if (!want_wait)
-        fprintf(stderr, "sending command: %s\n", cmd);
-    
-    if (send_command(fd, cmd) < 0) {
+    const char *request = large_cmd ? large_cmd : cmd;
+    if (!want_wait && !expected)
+        fprintf(stderr, "sending command: %s\n", request);
+
+    int sent = send_command(fd, request);
+    free(large_cmd);
+    if (sent < 0) {
         perror("lnmgr: send command");
         close(fd);
         return 1;
@@ -223,8 +278,10 @@ int main(int argc, char **argv)
 
     /* -------- response handling -------- */
 
-    if (want_wait) {
-        int result = read_wait_reply(fd);
+    if (want_wait || expected) {
+        int result = read_result(fd, expected ? expected :
+                                 "{ \"type\": \"wait\", \"result\": \"ok\" }\n",
+                                 expected != NULL);
         close(fd);
         return result;
     }

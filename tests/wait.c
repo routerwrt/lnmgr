@@ -14,6 +14,7 @@
 #include "config.h"
 #include "link_observation.h"
 #include "socket.h"
+#include "protocol.h"
 #include "signal/signal_address.h"
 
 static int epfd;
@@ -525,6 +526,169 @@ static void test_address_observation(void)
     puts("address observation and wait: OK");
 }
 
+static void test_runtime_nodes(void)
+{
+    struct graph *g = graph_create();
+    assert(g && config_load_file(g, "examples/basic_vlan.json") == 0 &&
+           graph_prepare(g) == 0);
+    struct node *wan = graph_find_node(g, "wan");
+    struct node *vlan = graph_find_node(g, "wan.7");
+    assert(wan && vlan);
+    wan->actions = vlan->actions = &count_ops;
+    action_calls = 0;
+    observe_link(g, "wan", 2, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(wan->activated && wan->auto_latched);
+    vlan->state = NODE_FAILED;
+    vlan->fail_reason = FAIL_ACTION;
+    vlan->action_errno = ENOSPC;
+    vlan->action_operation = "vlan_create";
+    unsigned int previous_calls = action_calls;
+
+    int watch = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"type\": \"snapshot\"");
+
+    expect(request(g, "ADD {\"id\":\"wan\",\"type\":\"ethernet\"}\n",
+                   SOCKET_CLOSE), "{ \"error\": \"node exists\" }\n");
+    expect(request(g, "DELETE wan\n", SOCKET_CLOSE),
+           "{ \"error\": \"node is referenced\" }\n");
+    expect(request(g, "DELETE missing\n", SOCKET_CLOSE),
+           "{ \"error\": \"unknown node\" }\n");
+
+    const char *invalid[] = {
+        "", "{}", "[]", "{\"id\":\"bad\",\"type\":}",
+        "{\"id\":\"bad\" \"type\":\"ethernet\"}",
+        "{\"id\":\"bad\",\"id\":\"wan\",\"type\":\"ethernet\"}",
+        "{\"id\":\"bad\",\"type\":\"ethernet\"} {}",
+        "{\"id\":\"bad\",\"type\":\"ethernet\",\"requires\":[\"bad\"]}",
+        "{\"id\":\"bad\",\"type\":\"ethernet\",\"master\":\"missing\"}",
+        "{\"id\":\"bad\",\"type\":\"vlan\",\"parent\":\"bad\",\"vid\":7}",
+        "{\"id\":\"bad\",\"type\":\"vlan\",\"parent\":\"wan\"}",
+        "{\"id\":\"bad\",\"type\":\"ethernet\",\"signals\":[\"ipv4\"]}",
+        "{\"id\":\"bad\",\"type\":\"ethernet\",\"addresses\":[\"bad\"]}",
+        "{\"id\":\"bad\",\"type\":\"ethernet\",\"addresses\":[\"192.0.2.1/24\",]}",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); i++) {
+        assert(config_add_node_json(g, invalid[i]) < 0);
+        assert(!graph_find_node(g, "bad"));
+        assert(g->nodes == vlan && vlan->next == wan && !wan->next);
+    }
+
+    expect(request(g, "ADD {\"id\":\"trunc\",\"type\":\"link\"}", SOCKET_CLOSE),
+           "{ \"error\": \"invalid request\" }\n");
+    assert(!graph_find_node(g, "trunc"));
+    char *large = malloc(LNMGR_COMMAND_MAX + 3);
+    assert(large);
+    memset(large, ' ', LNMGR_COMMAND_MAX + 1);
+    large[LNMGR_COMMAND_MAX + 1] = '\n';
+    large[LNMGR_COMMAND_MAX + 2] = 0;
+    int oversized = request(g, large, SOCKET_CLOSE);
+    expect_line_contains(oversized, "command too long");
+    close(oversized);
+    free(large);
+    expect_pending(watch);
+
+    /* A valid ADD longer than the old 256-byte command limit. */
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd),
+             "ADD %300s{\"id\":\"br-test\",\"type\":\"bridge\","
+             "\"enabled\":true,\"bridge\":{\"vlan_filtering\":true,"
+             "\"vlans\":[{\"vid\":100}]}}\n", "");
+    expect(request(g, cmd, SOCKET_ADDED), LNMGR_ADD_OK);
+    struct node *br = graph_find_node(g, "br-test");
+    assert(br && br->topo.is_bridge && br->topo.vlan_filtering &&
+           br->topo.vlans->vid == 100);
+    br->actions = &count_ops;
+    observe_link(g, br->id, 10, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"change\": \"add\", \"id\": \"br-test\"");
+    assert(br->state == NODE_ACTIVE && !br->activated);
+    assert(action_calls == previous_calls);
+
+    const char port_add[] =
+        "ADD {\"id\":\"port\",\"type\":\"ethernet\",\"enabled\":true,"
+        "\"auto\":true,\"master\":\"br-test\","
+        "\"bridge-port\":{\"vlans\":[{\"vid\":100,\"pvid\":true,"
+        "\"untagged\":true}]},\"requires\":[\"wan\"]}\n";
+    expect(request(g, port_add, SOCKET_ADDED), LNMGR_ADD_OK);
+    struct node *port = graph_find_node(g, "port");
+    assert(port && br->topo.slaves == port && port->topo.master == br);
+    port->actions = &count_ops;
+    observe_link(g, port->id, 11, 10, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"change\": \"add\", \"id\": \"port\"");
+    assert(port->activated);
+    previous_calls = action_calls;
+    expect(request(g, "DELETE br-test\n", SOCKET_CLOSE),
+           "{ \"error\": \"node is referenced\" }\n");
+    int waiting = request(g, "WAIT port carrier\n", SOCKET_KEEP);
+    expect_pending(waiting);
+    expect(request(g, "DELETE port\n", SOCKET_CLOSE), LNMGR_DELETE_OK);
+    expect(waiting, "{ \"error\": \"unknown node\" }\n");
+    expect_line_contains(watch, "\"change\": \"delete\", \"id\": \"port\"");
+    assert(!graph_find_node(g, "port") && !br->topo.slaves);
+    assert(action_calls == previous_calls);
+    assert(wan->activated && wan->auto_latched && vlan->action_errno == ENOSPC);
+
+    /* ADD uses the same VLAN and address feature parsing as startup. */
+    const char vlan_add[] =
+        "ADD {\"id\":\"br-test.100\",\"type\":\"vlan\","
+        "\"enabled\":true,\"parent\":\"br-test\",\"vid\":100,"
+        "\"addresses\":[\"192.0.2.100/24\",\"fd00:100::1/64\"]}\n";
+    expect(request(g, vlan_add, SOCKET_ADDED), LNMGR_ADD_OK);
+    struct node *child = graph_find_node(g, "br-test.100");
+    assert(child && child->topo.parent == br && child->topo.vid == 100);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"change\": \"add\", \"id\": \"br-test.100\"");
+    expect(request(g, "DELETE br-test\n", SOCKET_CLOSE),
+           "{ \"error\": \"node is referenced\" }\n");
+    int intent = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_contains(intent, "\"addresses\": [\"192.0.2.100/24\",\"fd00:100::1/64\"]");
+    close(intent);
+    expect(request(g, "DELETE br-test.100\n", SOCKET_CLOSE), LNMGR_DELETE_OK);
+    expect_line_contains(watch, "\"change\": \"delete\", \"id\": \"br-test.100\"");
+
+    /* A new passive monitor of the same kernel device reports fresh
+     * state; old WATCH bookkeeping and waiters must not be reused. */
+    expect(request(g, "ADD {\"id\":\"port\",\"type\":\"ethernet\","
+                   "\"enabled\":true}\n", SOCKET_ADDED), LNMGR_ADD_OK);
+    port = graph_find_node(g, "port");
+    assert(port);
+    port->actions = &count_ops;
+    observe_link(g, port->id, 11, 10, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    assert(observe_address(g, 11, RTM_NEWADDR, AF_INET, "192.0.2.1", 24,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"change\": \"add\", \"id\": \"port\"");
+    assert(port->state == NODE_ACTIVE && !port->activated);
+    assert(port->kernel_master_ifindex == 10);
+    expect(request(g, "WAIT port ipv4\n", SOCKET_CLOSE), ok);
+
+    expect(request(g, "DELETE br-test\n", SOCKET_CLOSE), LNMGR_DELETE_OK);
+    expect_line_contains(watch, "\"change\": \"delete\", \"id\": \"br-test\"");
+    assert(port->kernel_master_ifindex == 10 && action_calls == previous_calls);
+    expect(request(g, "DELETE port\n", SOCKET_CLOSE), LNMGR_DELETE_OK);
+    expect_line_contains(watch, "\"change\": \"delete\", \"id\": \"port\"");
+    int saved = request(g, "SAVE\n", SOCKET_MUTATE);
+    char buf[1024];
+    ssize_t len = read(saved, buf, sizeof(buf)-1);
+    assert(len > 0);
+    buf[len] = 0;
+    assert(!strstr(buf, "br-test") && !strstr(buf, "port"));
+    close(saved);
+    close(watch);
+    socket_close(-1, NULL);
+    graph_destroy(g);
+    puts("runtime add/delete: OK");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -681,6 +845,8 @@ int main(void)
     test_passive_virtual();
     test_listener_limit();
     test_address_observation();
+    reap_disconnected();
+    test_runtime_nodes();
     close(epfd);
     return 0;
 }
