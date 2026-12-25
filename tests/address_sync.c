@@ -11,12 +11,14 @@
 #include "graph.h"
 #include "signal/signal_netlink.h"
 #include "signal/signal_address.h"
+#include "signal/signal_route.h"
 
 static union { struct nlmsghdr align; char bytes[2048]; } queue;
 static size_t queued;
 static int pair[2];
-static bool lost, missing, interrupt_once;
-static unsigned int getlinks, getaddrs;
+static bool lost, missing, interrupt_once, interleaved_delete;
+static unsigned int getlinks, getaddrs, getroutes;
+static const char *gateway = "192.0.2.254";
 static const char *name = "wan";
 static const char *v4 = "192.0.2.1";
 
@@ -44,7 +46,8 @@ int __wrap_bind(int fd, const struct sockaddr *addr, socklen_t len)
 {
     const struct sockaddr_nl *nl = (const struct sockaddr_nl *)addr;
     assert(fd == pair[0] && len == sizeof(*nl));
-    assert(nl->nl_groups == (RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR));
+    assert(nl->nl_groups == (RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR |
+                            RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE));
     return 0;
 }
 
@@ -100,6 +103,25 @@ static void addr(unsigned int type, uint32_t seq, int family, const char *ip,
     finish(nh);
 }
 
+static void route(unsigned int type, uint32_t seq, int family,
+                  const char *via, uint32_t table, uint32_t metric)
+{
+    struct nlmsghdr *nh = message(type, seq, sizeof(struct rtmsg));
+    struct rtmsg *m = NLMSG_DATA(nh);
+    m->rtm_family = family;
+    m->rtm_type = RTN_UNICAST;
+    m->rtm_protocol = RTPROT_STATIC;
+    m->rtm_table = table <= 255 ? table : RT_TABLE_UNSPEC;
+    uint32_t index = 2;
+    uint8_t bytes[16] = {0};
+    assert(inet_pton(family, via, bytes) == 1);
+    attr(nh, RTA_GATEWAY, bytes, family == AF_INET ? 4 : 16);
+    attr(nh, RTA_OIF, &index, sizeof(index));
+    attr(nh, RTA_PRIORITY, &metric, sizeof(metric));
+    attr(nh, RTA_TABLE, &table, sizeof(table));
+    finish(nh);
+}
+
 ssize_t __wrap_send(int fd, const void *buf, size_t len, int flags)
 {
     (void)flags;
@@ -109,13 +131,25 @@ ssize_t __wrap_send(int fd, const void *buf, size_t len, int flags)
         getlinks++;
         if (!missing)
             queue_link(nh->nlmsg_seq);
-    } else {
-        assert(nh->nlmsg_type == RTM_GETADDR);
+    } else if (nh->nlmsg_type == RTM_GETADDR) {
         getaddrs++;
         if (!missing) {
             addr(RTM_NEWADDR, nh->nlmsg_seq, AF_INET, v4, RT_SCOPE_UNIVERSE, 0);
             addr(RTM_NEWADDR, nh->nlmsg_seq, AF_INET6, "fd00::1",
                  RT_SCOPE_UNIVERSE, IFA_F_TENTATIVE);
+        }
+    } else {
+        assert(nh->nlmsg_type == RTM_GETROUTE);
+        getroutes++;
+        if (!missing) {
+            if (interleaved_delete) {
+                /* Delete arrives before a stale row in the same dump. */
+                route(RTM_DELROUTE, 0, AF_INET, "192.0.2.200", RT_TABLE_MAIN, 900);
+                route(RTM_NEWROUTE, nh->nlmsg_seq, AF_INET, "192.0.2.200", RT_TABLE_MAIN, 900);
+                interleaved_delete = false;
+            }
+            route(RTM_NEWROUTE, nh->nlmsg_seq, AF_INET, gateway, RT_TABLE_MAIN, 100);
+            route(RTM_NEWROUTE, nh->nlmsg_seq, AF_INET6, "fe80::1", RT_TABLE_MAIN, 1024);
         }
     }
     struct nlmsghdr *done = message(NLMSG_DONE, nh->nlmsg_seq, sizeof(int));
@@ -180,11 +214,34 @@ int main(void)
     assert(usb->link_known && usb->address_known && !usb->kernel_present);
     expect_v4(wan, "192.0.2.1/24");
     assert(signal_address_ready(wan, AF_INET6));
+    assert(getroutes == 1 && wan->route_known && usb->route_known);
+    assert(signal_route_default(wan, AF_INET) && signal_route_default(wan, AF_INET6));
+    assert(!signal_route_default(usb, AF_INET));
+    /* Duplicate notifications do not trigger another snapshot or revision. */
+    bool link_activity = true;
+    uint32_t revision = wan->route_revision;
+    route(RTM_NEWROUTE, 0, AF_INET, gateway, RT_TABLE_MAIN, 100);
+    assert(!signal_netlink_handle(g, &link_activity) && !link_activity);
+    assert(getroutes == 1 && wan->route_revision == revision);
+    /* Route replace can change the gateway without a DELROUTE. */
+    gateway = "192.0.2.253";
+    route(RTM_NEWROUTE, 0, AF_INET, gateway, RT_TABLE_MAIN, 100);
+    assert(signal_netlink_handle(g, &link_activity) && !link_activity);
+    assert(getroutes == 2 && wan->route_revision != revision);
+    const struct observed_route *r = wan->observed_routes;
+    char via[INET_ADDRSTRLEN];
+    assert(r && r->next && !r->next->next);
+    assert(inet_ntop(AF_INET, r->route.via, via, sizeof(via)) && !strcmp(via, gateway));
+    /* Ordinary route additions/deletions neither dump nor query Wi-Fi. */
+    route(RTM_NEWROUTE, 0, AF_INET, gateway, 1234, 200);
+    assert(signal_netlink_handle(g, &link_activity) && !link_activity);
+    route(RTM_DELROUTE, 0, AF_INET, gateway, 1234, 200);
+    assert(signal_netlink_handle(g, &link_activity) && !link_activity);
+    assert(getroutes == 2);
 
     /* Address-only events need neither another dump nor Wi-Fi sync. */
     addr(RTM_NEWADDR, 0, AF_INET, "192.0.2.2", RT_SCOPE_UNIVERSE, 0);
     addr(RTM_DELADDR, 0, AF_INET, "192.0.2.1", RT_SCOPE_UNIVERSE, 0);
-    bool link_activity = true;
     assert(signal_netlink_handle(g, &link_activity) && !link_activity);
     expect_v4(wan, "192.0.2.2/24");
     assert(getlinks == 1 && getaddrs == 2);
@@ -197,7 +254,7 @@ int main(void)
     expect_v4(wan, "192.0.2.3/24");
     assert(wan->link_known && wan->address_known &&
            wan->link_epoch != link_epoch && wan->address_epoch != address_epoch);
-    assert(getlinks == 2 && getaddrs == 3);
+    assert(getlinks == 2 && getaddrs == 3 && getroutes == 3);
 
     /* Rename transfers observations to the configured new name, not the
      * existing address list of the old name. */
@@ -207,7 +264,8 @@ int main(void)
     assert(!wan->kernel_present && !wan->observed_addresses);
     assert(wan->link_known && wan->address_known && usb->link_known && usb->address_known);
     expect_v4(usb, "192.0.2.3/24");
-    assert(getlinks == 2 && getaddrs == 4);
+    assert(getlinks == 2 && getaddrs == 4 && getroutes == 4);
+    assert(!wan->observed_routes && signal_route_default(usb, AF_INET));
 
     /* A missed link deletion also invalidates its address readiness. */
     lost = missing = true;
@@ -215,6 +273,18 @@ int main(void)
     assert(!usb->kernel_present && !usb->observed_addresses &&
            !signal_address_ready(usb, AF_INET6));
     assert(usb->link_known && usb->address_known);
+    assert(usb->route_known && !usb->observed_routes);
+
+    /* A deletion for a not-yet-seen route must not be resurrected by
+     * an interleaved stale dump record. The second snapshot settles it. */
+    unsigned int before = getroutes;
+    missing = false;
+    interleaved_delete = true;
+    queue_link(0);
+    assert(signal_netlink_handle(g, &link_activity) && link_activity);
+    assert(getroutes == before + 2 && usb->route_known);
+    assert(usb->observed_routes && usb->observed_routes->next &&
+           !usb->observed_routes->next->next);
     signal_netlink_close();
     close(pair[1]);
     graph_destroy(g);

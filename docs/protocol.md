@@ -111,6 +111,8 @@ It does not activate or alter the node.
 | `carrier` / `no_carrier` | Observed carrier flag is set / clear |
 | `ipv4` / `no_ipv4` | At least one / no usable global-scope IPv4 address |
 | `ipv6` / `no_ipv6` | At least one / no usable global-scope IPv6 address |
+| `default4` / `no_default4` | At least one / no observed ordinary IPv4 default route in the main table on this node |
+| `default6` / `no_default6` | At least one / no observed ordinary IPv6 default route in the main table on this node |
 | any other signal name | Corresponding observed node signal is true (e.g. running, ap_mode, associated) |
 
 Level conditions return immediately if already satisfied. Unknown observations
@@ -128,6 +130,9 @@ Address readiness and its negation require a complete address view.
 | `master_changed` | Actual kernel master ifindex changed on an existing netdevice |
 | `ipv4_changed` | Observed IPv4 address/prefix set changed |
 | `ipv6_changed` | Observed IPv6 address/prefix set changed |
+| `default4_changed` | Observed main-table IPv4 default-route set changed |
+| `default6_changed` | Observed main-table IPv6 default-route set changed |
+| `routes_changed` | Observed route set on the node changed (both families, all observed tables) |
 | `state_changed` | Reported graph state (e.g. waiting/up/failed) changed |
 
 Change conditions never complete from the current observation alone.
@@ -606,5 +611,67 @@ reachability.
 Passive nodes never install routes. Graph-only DELETE and omitted
 routes in REPLACE leave kernel routes untouched. An explicit active
 REPLACE, fresh daemon startup or new device lifecycle can apply intent
-again; there is no continuous reconciliation. No route observation or
-route-readiness signals are introduced in this feature.
+again; there is no continuous reconciliation. Route observation is
+independent of static intent (see section 20).
+
+---
+
+## 20. Route observation
+
+The daemon subscribes to IPv4 and IPv6 RTM_NEWROUTE / RTM_DELROUTE
+notifications on the existing rtnetlink socket. An initial RTM_GETROUTE
+snapshot discovers routes installed before daemon startup, including
+kernel-connected routes. Only routes on configured netdevices are
+stored. A newly discovered device, runtime ADD/REPLACE, or lost
+notifications refresh the snapshot. Potentially ambiguous route
+replacements are resolved by a read-only dump. Ordinary additions and
+deletions do not require a dump. There is no polling.
+
+STATUS and WATCH include an observed `routes` array, for example:
+
+```json
+"routes": [
+    {"dst": "0.0.0.0/0", "via": "192.0.2.1", "metric": 100, "table": 254, "proto": 4, "scope": 0},
+    {"dst": "192.0.2.0/24", "src": "192.0.2.2", "metric": 0, "table": 254, "proto": 2, "scope": 253},
+    {"dst": "::/0", "via": "fe80::1", "metric": 1024, "table": 254, "proto": 9, "scope": 0}
+]
+```
+
+Fields follow iproute2 terminology. Destinations use explicit CIDR
+prefixes; `via` and preferred `src` appear only when present. Table,
+protocol and scope use numeric kernel values, e.g. table 254 is main,
+protocol 2 is kernel and 4 is static. Output order is deterministic.
+The node identifies the output interface. Observations are limited to
+ordinary IPv4/IPv6 single-nexthop unicast routes with an explicit output
+interface, in any routing table. Policy rules, source-specific and
+TOS-specific routes, multipath, nexthop objects, encapsulation, special
+route types (local, blackhole, etc.) and cloned routes are not observed
+in this version. Route lifetimes, offload flags and MTU are not tracked.
+
+The read-only signals `default4` and `default6` reflect the presence
+of at least one such default route on the node in table main only.
+They do not require admin-up, carrier, an address or successful
+activation, and do not test gateway reachability or predict the FIB
+lookup result. They cannot be supplied as configured or custom signals.
+
+An incomplete snapshot is unknown (`routes: null`, both default
+signals null), not an empty set. Once presence and the route snapshot
+are both known, an absent device has an empty route set. Lost
+notifications invalidate change-wait baselines; an interrupted dump is
+retried once, with failed snapshots retried on later kernel activity.
+Repeated interleaved changes are bounded to three snapshot passes per
+observation cycle; sustained churn leaves the view unknown until a
+later kernel event permits a complete snapshot.
+
+`WAIT default4/default6` and their negative `no_default4/no_default6`
+forms require a known route observation. `default4_changed` and
+`default6_changed` compare the respective observed main-table default
+sets, including gateway, metric, table, protocol, scope and preferred
+source. `routes_changed` wakes on changes in any supported route on
+that node, regardless of origin or address family. Identical route
+renewals do not emit changes. A first complete observation establishes
+a baseline; changes are evaluated at event-batch boundaries, not replayed.
+
+SAVE continues to serialize only configured route intent, and none of
+these observations or derived signals. Removing an observed route does
+not trigger automatic restoration or change the node's activation latch.

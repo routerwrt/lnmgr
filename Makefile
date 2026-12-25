@@ -49,6 +49,7 @@ SRC = \
     src/enum_str.c \
     src/signal/signal_netlink.c \
     src/signal/signal_address.c \
+    src/signal/signal_route.c \
     src/signal/signal_nl80211.c \
     src/kernel/kernel_link.c \
     src/kernel/kernel_address.c \

@@ -16,6 +16,7 @@
 #include "socket.h"
 #include "protocol.h"
 #include "signal/signal_address.h"
+#include "signal/signal_route.h"
 
 static int epfd;
 
@@ -706,6 +707,160 @@ static void test_address_observation(void)
     puts("address observation and wait: OK");
 }
 
+static bool observe_route(struct graph *g, unsigned int type, int family,
+                          unsigned int index, const char *dst, const char *via,
+                          uint32_t table, uint32_t metric, bool snapshot)
+{
+    struct {
+        struct nlmsghdr nh;
+        struct rtmsg rtm;
+        char attrs[128];
+    } msg = {0};
+    struct ip_address ip;
+    assert(ip_address_parse(dst, &ip, true) == 0 && ip.family == family);
+    msg.nh.nlmsg_len = NLMSG_LENGTH(sizeof(msg.rtm));
+    msg.nh.nlmsg_type = type;
+    msg.rtm.rtm_family = family;
+    msg.rtm.rtm_dst_len = ip.prefixlen;
+    msg.rtm.rtm_type = RTN_UNICAST;
+    msg.rtm.rtm_scope = via ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
+    msg.rtm.rtm_protocol = RTPROT_STATIC;
+    size_t size = family == AF_INET ? 4 : 16;
+    uint8_t gw[16];
+    if (via)
+        assert(inet_pton(family, via, gw) == 1);
+    struct {
+        unsigned int type;
+        const void *value;
+        size_t len;
+    } attrs[] = {
+        { RTA_DST, ip.bytes, ip.prefixlen ? size : 0 },
+        { RTA_GATEWAY, gw, via ? size : 0 },
+        { RTA_OIF, &index, sizeof(index) },
+        { RTA_TABLE, &table, sizeof(table) },
+        { RTA_PRIORITY, &metric, sizeof(metric) },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(attrs); i++) {
+        if (!attrs[i].len)
+            continue;
+        struct rtattr *a = (void *)((char *)&msg + NLMSG_ALIGN(msg.nh.nlmsg_len));
+        a->rta_type = attrs[i].type;
+        a->rta_len = RTA_LENGTH(attrs[i].len);
+        memcpy(RTA_DATA(a), attrs[i].value, attrs[i].len);
+        msg.nh.nlmsg_len = NLMSG_ALIGN(msg.nh.nlmsg_len) + RTA_ALIGN(a->rta_len);
+    }
+    return signal_route_apply(g, &msg.nh, snapshot);
+}
+
+static void test_route_observation(void)
+{
+    struct graph *g = graph_create();
+    struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
+    assert(wan);
+    wan->enabled = true;
+    observe_link(g, "wan", 2, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    int d4 = request(g, "WAIT wan default4\n", SOCKET_KEEP);
+    int d6 = request(g, "WAIT wan default6\n", SOCKET_KEEP);
+    int no4 = request(g, "WAIT wan no_default4\n", SOCKET_KEEP);
+    int no6 = request(g, "WAIT wan no_default6\n", SOCKET_KEEP);
+    int c4 = request(g, "WAIT wan default4_changed\n", SOCKET_KEEP);
+    int c6 = request(g, "WAIT wan default6_changed\n", SOCKET_KEEP);
+    int rc = request(g, "WAIT wan routes_changed\n", SOCKET_KEEP);
+    int watch = request(g, "SUBSCRIBE wan\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"routes\": null");
+    socket_notify_subscribers(g, true);
+    expect_pending(d4); expect_pending(d6); expect_pending(no4); expect_pending(no6);
+    expect_pending(c4); expect_pending(c6); expect_pending(rc);
+
+    /* Initial nonempty snapshot is the baseline, not a change. */
+    signal_route_dump_begin(g);
+    assert(observe_route(g, RTM_NEWROUTE, AF_INET, 2, "0.0.0.0/0", "192.0.2.1",
+                         RT_TABLE_MAIN, 100, true));
+    assert(signal_route_dump_end(g, true));
+    socket_notify_subscribers(g, true);
+    expect(d4, ok); expect(no6, ok);
+    expect_pending(no4); expect_pending(d6);
+    expect_pending(c4); expect_pending(c6); expect_pending(rc);
+    expect_line_contains(watch, "\"default4\": true, \"default6\": false");
+    assert(!observe_route(g, RTM_NEWROUTE, AF_INET, 2, "0.0.0.0/0", "192.0.2.1",
+                          RT_TABLE_MAIN, 100, false));
+    socket_notify_subscribers(g, true);
+    expect_pending(watch); expect_pending(rc);
+
+    /* All tables are observed, but only main-table defaults satisfy WAIT. */
+    assert(observe_route(g, RTM_NEWROUTE, AF_INET6, 2, "::/0", "fe80::1",
+                         1000, 100, false));
+    socket_notify_subscribers(g, true);
+    expect(rc, ok);
+    expect_pending(d6); expect_pending(c4); expect_pending(c6);
+    expect_line_contains(watch, "\"table\": 1000");
+    rc = request(g, "WAIT wan routes_changed\n", SOCKET_KEEP);
+
+    /* A second route changes default set even with continuous availability. */
+    assert(observe_route(g, RTM_NEWROUTE, AF_INET, 2, "0.0.0.0/0", "192.0.2.2",
+                         RT_TABLE_MAIN, 200, false));
+    socket_notify_subscribers(g, true);
+    expect(rc, ok); expect(c4, ok);
+    expect_pending(no4); expect_pending(c6);
+    expect_line_contains(watch, "\"via\": \"192.0.2.2\"");
+    c4 = request(g, "WAIT wan default4_changed\n", SOCKET_KEEP);
+    assert(observe_route(g, RTM_NEWROUTE, AF_INET6, 2, "::/0", "fe80::1",
+                         RT_TABLE_MAIN, 100, false));
+    socket_notify_subscribers(g, true);
+    expect(d6, ok); expect(c6, ok); expect_pending(c4);
+    expect_line_contains(watch, "\"default6\": true");
+
+    /* Removing the last default wakes the negative predicate. */
+    assert(observe_route(g, RTM_DELROUTE, AF_INET, 2, "0.0.0.0/0", "192.0.2.1",
+                         RT_TABLE_MAIN, 100, false));
+    assert(observe_route(g, RTM_DELROUTE, AF_INET, 2, "0.0.0.0/0", "192.0.2.2",
+                         RT_TABLE_MAIN, 200, false));
+    socket_notify_subscribers(g, true);
+    expect(no4, ok); expect(c4, ok);
+    expect_line_contains(watch, "\"default4\": false");
+
+    /* Lost observation does not fabricate a change or an absent default. */
+    c6 = request(g, "WAIT wan default6_changed\n", SOCKET_KEEP);
+    rc = request(g, "WAIT wan routes_changed\n", SOCKET_KEEP);
+    signal_route_dump_begin(g);
+    assert(!signal_route_dump_end(g, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"routes\": null");
+    no6 = request(g, "WAIT wan no_default6\n", SOCKET_KEEP);
+    expect_pending(no6); expect_pending(c6); expect_pending(rc);
+    signal_route_dump_begin(g);
+    assert(signal_route_dump_end(g, true));
+    socket_notify_subscribers(g, true);
+    expect(no6, ok); expect_pending(c6); expect_pending(rc);
+    expect_line_contains(watch, "\"routes\": []");
+    assert(observe_route(g, RTM_NEWROUTE, AF_INET6, 2, "::/0", "fe80::2",
+                         RT_TABLE_MAIN, 1024, false));
+    socket_notify_subscribers(g, true);
+    expect(c6, ok); expect(rc, ok);
+    expect_line_contains(watch, "\"via\": \"fe80::2\"");
+
+    /* Passive observation never mutates intent or permits spoofing signals. */
+    assert(!graph_set_signal(g, "wan", "default4", true));
+    assert(graph_add_signal(g, "wan", "default6") < 0);
+    int fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    char saved[1024] = {0};
+    assert(read(fd, saved, sizeof(saved) - 1) > 0);
+    assert(!strstr(saved, "routes") && !strstr(saved, "default4") && !strstr(saved, "fe80"));
+    close(fd);
+    assert(!wan->activated);
+    observe_link(g, "wan", 2, 0, 0, AF_UNSPEC, RTM_DELLINK);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"routes\": []");
+    assert(!wan->observed_routes);
+    expect(request(g, "WAIT wan no_default6\n", SOCKET_CLOSE), ok);
+    close(watch);
+    assert(reap_disconnected() == 1);
+    graph_destroy(g);
+    puts("route observation and wait: OK");
+}
+
 static void test_runtime_nodes(void)
 {
     struct graph *g = graph_create();
@@ -1229,7 +1384,7 @@ int main(void)
     int up = request(g, "WAIT wan\n", SOCKET_KEEP);
     expect_pending(up);
     expect(request(g, "STATUS\n", SOCKET_CLOSE),
-           "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"waiting\", \"code\": \"signal\", \"present\": false, \"activated\": false, \"signals\": {\"ipv4\": false, \"ipv6\": false}, \"addresses\": [] }] }\n");
+           "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"waiting\", \"code\": \"signal\", \"present\": false, \"activated\": false, \"signals\": {\"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null }] }\n");
 
     wan->present = true;
     int present = request(g, "WAIT wan present\n", SOCKET_KEEP);
@@ -1278,7 +1433,7 @@ int main(void)
     wan->fail_reason = FAIL_ACTION;
     socket_notify_subscribers(g, true);
     expect(failed, "{ \"error\": \"node failed\" }\n");
-    char diagnostic[256], reply[512];
+    char diagnostic[256], reply[1024];
     snprintf(diagnostic, sizeof(diagnostic),
              ", \"errno\": %d, \"operation\": \"vlan_add\", \"vid\": 200, \"message\": \"%s\"",
              ENOSPC, strerror(ENOSPC));
@@ -1288,11 +1443,11 @@ int main(void)
     expect_line_contains(watch, diagnostic);
     close(watch);
     snprintf(reply, sizeof(reply),
-             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false}, \"addresses\": [] }] }\n",
+             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null }] }\n",
              diagnostic);
     expect(request(g, "STATUS\n", SOCKET_CLOSE), reply);
     snprintf(reply, sizeof(reply),
-             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false}, \"addresses\": [] }\n",
+             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null }\n",
              diagnostic);
     expect(request(g, "STATUS wan\n", SOCKET_CLOSE), reply);
 
@@ -1370,6 +1525,7 @@ int main(void)
     test_listener_limit();
     test_wait_conditions();
     test_address_observation();
+    test_route_observation();
     reap_disconnected();
     test_runtime_nodes();
     test_runtime_replace();

@@ -17,6 +17,7 @@
 #include "features/features_address.h"
 #include "features/features_route.h"
 #include "signal/signal_address.h"
+#include "signal/signal_route.h"
 
 static struct signal *find_signal(struct node *n, const char *name)
 {
@@ -95,6 +96,7 @@ static void node_destroy(struct node *n)
 {
     node_free_intent(n);
     signal_address_clear(n);
+    signal_route_clear(n);
     free(n->id);
     free(n);
 }
@@ -212,7 +214,7 @@ static int node_add_signal(struct node *n, const char *signal)
     if (!n || !signal)
         return -1;
 
-    if (signal_address_family(signal) != AF_UNSPEC ||
+    if (signal_address_family(signal) != AF_UNSPEC || signal_route_family(signal) != AF_UNSPEC ||
         find_signal(n, signal))
         return -1;  /* duplicate */
 
@@ -254,7 +256,7 @@ bool graph_set_signal(struct graph *g,
     if (!n || !signal)
         return false;
 
-    if (signal_address_family(signal) != AF_UNSPEC)
+    if (signal_address_family(signal) != AF_UNSPEC || signal_route_family(signal) != AF_UNSPEC)
         return false;
 
     struct signal *s = find_signal(n, signal);

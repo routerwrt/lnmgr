@@ -20,6 +20,7 @@
 #include "kernel/kernel_address.h"
 #include "kernel/kernel_route.h"
 #include "signal/signal_address.h"
+#include "signal/signal_route.h"
 
 /* Both long-lived client types share a limit, with no preallocated slots.
  * The intrusive links allow O(1) removal on an epoll disconnect.
@@ -46,6 +47,8 @@ struct node_state {
     bool present;
     bool activated;
     uint32_t address_revision;
+    uint32_t route_revision;
+    bool route_known;
     uint32_t intent_revision;
     struct signal_state *signals;
     struct node_state *next;
@@ -237,7 +240,24 @@ static int wait_condition(struct graph *g, const char *id,
     } else if (!strcmp(condition, "no_ipv6") || !strcmp(condition, "ipv6_changed")) {
         family = AF_INET6;
     }
-    if (family != AF_UNSPEC) {
+    int route_family = signal_route_family(condition);
+    if (!strcmp(condition, "no_default4") || !strcmp(condition, "default4_changed"))
+        route_family = AF_INET;
+    else if (!strcmp(condition, "no_default6") || !strcmp(condition, "default6_changed"))
+        route_family = AF_INET6;
+    if (route_family != AF_UNSPEC || !strcmp(condition, "routes_changed")) {
+        now.known = n->route_known;
+        now.epoch = n->route_epoch;
+        change = !strcmp(condition, "default4_changed") ||
+                 !strcmp(condition, "default6_changed") ||
+                 !strcmp(condition, "routes_changed");
+        invert = !strcmp(condition, "no_default4") || !strcmp(condition, "no_default6");
+        if (change)
+            now.value = route_family == AF_INET ? n->default4_revision :
+                        route_family == AF_INET6 ? n->default6_revision : n->route_revision;
+        else
+            now.value = signal_route_default(n, route_family);
+    } else if (family != AF_UNSPEC) {
         now.known = n->address_known;
         now.epoch = n->address_epoch;
         change = !strcmp(condition, "ipv4_changed") ||
@@ -469,8 +489,12 @@ static bool readiness_changed(struct node_state *ns, const struct node *n)
 {
     bool changed = ns->present != n->kernel_present ||
                    ns->activated != n->activated ||
-                   ns->address_revision != n->address_revision;
+                   ns->address_revision != n->address_revision ||
+                   ns->route_revision != n->route_revision ||
+                   ns->route_known != n->route_known;
     ns->address_revision = n->address_revision;
+    ns->route_revision = n->route_revision;
+    ns->route_known = n->route_known;
     ns->present = n->kernel_present;
     ns->activated = n->activated;
     return changed;
@@ -503,10 +527,12 @@ static bool json_emit_signals_nb(int fd, struct node *n)
             return false;
     }
 
-    return fd_printf_nb(fd, "%s\"ipv4\": %s, \"ipv6\": %s}",
+    return fd_printf_nb(fd, "%s\"ipv4\": %s, \"ipv6\": %s, \"default4\": %s, \"default6\": %s}",
                       first ? "" : ", ",
                       signal_address_ready(n, AF_INET) ? "true" : "false",
-                      signal_address_ready(n, AF_INET6) ? "true" : "false");
+                      signal_address_ready(n, AF_INET6) ? "true" : "false",
+                      !n->route_known ? "null" : signal_route_default(n, AF_INET) ? "true" : "false",
+                      !n->route_known ? "null" : signal_route_default(n, AF_INET6) ? "true" : "false");
 }
 
 static bool json_emit_addresses(int fd, const struct node *n)
@@ -517,6 +543,32 @@ static bool json_emit_addresses(int fd, const struct node *n)
         char text[IP_ADDRESS_TEXT_SIZE];
         if (ip_address_format(&a->local, text, sizeof(text)) < 0 ||
             !fd_printf_nb(fd, "%s\"%s\"", a == n->observed_addresses ? "" : ",", text))
+            return false;
+    }
+    return write_all(fd, "]", 1);
+}
+
+static bool json_emit_routes(int fd, const struct node *n)
+{
+    if (!n->route_known)
+        return fd_printf_nb(fd, ", \"routes\": null");
+    if (!fd_printf_nb(fd, ", \"routes\": ["))
+        return false;
+    for (const struct observed_route *r = n->observed_routes; r; r = r->next) {
+        char dst[IP_ADDRESS_TEXT_SIZE], via[INET6_ADDRSTRLEN], src[INET6_ADDRSTRLEN];
+        if (ip_address_format(&r->route.dst, dst, sizeof(dst)) < 0 ||
+            !fd_printf_nb(fd, "%s{ \"dst\": \"%s\"", r == n->observed_routes ? "" : ",", dst))
+            return false;
+        if (r->route.has_via &&
+            (!inet_ntop(r->route.dst.family, r->route.via, via, sizeof(via)) ||
+             !fd_printf_nb(fd, ", \"via\": \"%s\"", via)))
+            return false;
+        if (r->has_src &&
+            (!inet_ntop(r->route.dst.family, r->src, src, sizeof(src)) ||
+             !fd_printf_nb(fd, ", \"src\": \"%s\"", src)))
+            return false;
+        if (!fd_printf_nb(fd, ", \"metric\": %u, \"table\": %u, \"proto\": %u, \"scope\": %u }",
+                          r->route.metric, r->table, r->proto, r->scope))
             return false;
     }
     return write_all(fd, "]", 1);
@@ -620,7 +672,8 @@ static bool json_emit_node_status(int fd, struct node *n,
         return false;
 
     return json_emit_action_error(fd, n) && json_emit_master(fd, n) &&
-           json_emit_signals_nb(fd, n) && json_emit_addresses(fd, n);
+           json_emit_signals_nb(fd, n) && json_emit_addresses(fd, n) &&
+           json_emit_routes(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,
@@ -1000,7 +1053,7 @@ static bool handle_signal_cmd(int fd, struct graph *g, char *args)
         return true;
     }
 
-    if (signal_address_family(sig) != AF_UNSPEC)
+    if (signal_address_family(sig) != AF_UNSPEC || signal_route_family(sig) != AF_UNSPEC)
         return fd_printf_nb(fd, "{ \"error\": \"read-only signal\" }\n");
 
     bool changed = graph_set_signal(g, node, sig, val);

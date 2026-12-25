@@ -16,12 +16,15 @@
 #include "graph.h"
 #include "node.h"
 #include "signal_address.h"
+#include "signal_route.h"
 
 /* private netlink socket */
 static int nl_fd = -1;
 static uint32_t dump_seq;
 static bool address_sync_needed;
+static bool route_sync_needed;
 static bool full_sync_needed;
+static bool dump_link_activity;
 
 /* ------------------------------------------------------------ */
 
@@ -49,7 +52,8 @@ static int open_rtnetlink(void)
 
     struct sockaddr_nl sa = {
         .nl_family = AF_NETLINK,
-        .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR,
+        .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR |
+                     RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE,
     };
 
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
@@ -67,17 +71,19 @@ static int request_dump(unsigned int type, uint32_t seq)
         union {
             struct ifinfomsg link;
             struct ifaddrmsg addr;
+            struct rtmsg route;
         } msg;
     } req = {
         .nh = {
             .nlmsg_len = NLMSG_LENGTH(type == RTM_GETLINK ?
-                         sizeof(struct ifinfomsg) : sizeof(struct ifaddrmsg)),
+                         sizeof(struct ifinfomsg) : type == RTM_GETADDR ?
+                         sizeof(struct ifaddrmsg) : sizeof(struct rtmsg)),
             .nlmsg_type = type,
             .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
             .nlmsg_seq = seq,
         },
     };
-    /* Both family fields are zero (AF_UNSPEC). */
+    /* All family fields are zero (AF_UNSPEC). */
     return send(nl_fd, &req, req.nh.nlmsg_len, 0) < 0 ? -1 : 0;
 }
 
@@ -94,6 +100,10 @@ static bool clear_link_state(struct graph *g, const char *ifname)
 
     changed |= !n->link_known || !n->address_known;
     n->link_known = n->address_known = true;
+    if (!n->route_known) {
+        n->route_known = true;
+        changed = true;
+    }
     if (n->kernel_present) {
         n->link_lifecycle++;
         n->kernel_present = false;
@@ -107,6 +117,7 @@ static bool clear_link_state(struct graph *g, const char *ifname)
     }
 
     changed |= signal_address_clear(n);
+    changed |= signal_route_clear(n);
     n->link_seen = false;
     changed |= graph_observe_link(n, 0, 0);
 
@@ -150,7 +161,8 @@ static bool apply_link_state(struct graph *g,
         n->link_lifecycle++;
         n->address_known = false;
         n->kernel_present = true;
-        address_sync_needed = true;
+        address_sync_needed = route_sync_needed = true;
+        n->route_known = false;
         changed = true;
     }
     n->link_seen = true;
@@ -185,6 +197,8 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
 {
     if (nh->nlmsg_type == RTM_NEWADDR || nh->nlmsg_type == RTM_DELADDR)
         return signal_address_apply(g, nh);
+    if (nh->nlmsg_type == RTM_NEWROUTE || nh->nlmsg_type == RTM_DELROUTE)
+        return signal_route_apply(g, nh, false);
     if (nh->nlmsg_type != RTM_NEWLINK && nh->nlmsg_type != RTM_DELLINK)
         return false;
     if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
@@ -307,8 +321,19 @@ static int receive_dump(struct graph *g, unsigned int type)
                 errno = ENOBUFS;
                 return -1;
             }
-            if (nh->nlmsg_seq == seq || !(nh->nlmsg_flags & NLM_F_MULTI))
-                signal_netlink_apply(g, nh);
+            if (nh->nlmsg_seq == seq && type == RTM_GETROUTE)
+                signal_route_apply(g, nh, true);
+            else if (nh->nlmsg_seq == seq || !(nh->nlmsg_flags & NLM_F_MULTI)) {
+                if (nh->nlmsg_type == RTM_NEWLINK || nh->nlmsg_type == RTM_DELLINK)
+                    dump_link_activity = true;
+                bool applied = signal_netlink_apply(g, nh);
+                /* A multicast change interleaved with a route dump can
+                 * precede a stale dump row for that same route. Recheck
+                 * before publishing the snapshot, not after waking WAIT. */
+                if (type == RTM_GETROUTE && !done && applied &&
+                    (nh->nlmsg_type == RTM_NEWROUTE || nh->nlmsg_type == RTM_DELROUTE))
+                    g->route_resync = true;
+            }
         }
         if (len) {
             errno = EPROTO;
@@ -355,6 +380,58 @@ static int sync_addresses(struct graph *g)
     return 0;
 }
 
+static int sync_routes(struct graph *g)
+{
+    route_sync_needed = false;
+    g->route_resync = false;
+    signal_route_dump_begin(g);
+    int ret = receive_dump(g, RTM_GETROUTE);
+    if (ret < 0 && errno == EINTR) {
+        for (struct node *n = g->nodes; n; n = n->next)
+            n->route_epoch++;
+        signal_route_dump_begin(g);
+        ret = receive_dump(g, RTM_GETROUTE);
+    }
+    if (!signal_route_dump_end(g, ret == 0) && ret == 0) {
+        errno = EPROTO;
+        ret = -1;
+    }
+    if (ret < 0) {
+        if (errno == ENOBUFS || errno == EPROTO) {
+            signal_netlink_invalidate(g);
+            full_sync_needed = true;
+        }
+        perror("RTM_GETROUTE");
+        route_sync_needed = true;
+    }
+    return ret;
+}
+
+/* A link can appear during either dump. Repeat only the needed snapshots,
+ * so newly discovered devices receive both address and route baselines. */
+static int sync_observations(struct graph *g)
+{
+    unsigned int route_passes = 0;
+    do {
+        if (address_sync_needed || g->address_incomplete)
+            if (sync_addresses(g) < 0)
+                return -1;
+        if (route_sync_needed || g->route_resync || g->route_incomplete) {
+            /* Bound work under continuous route churn. An uncertain view
+             * remains unknown and retries on subsequent kernel activity. */
+            if (route_passes++ == 3) {
+                signal_route_dump_end(g, false);
+                route_sync_needed = true;
+                errno = EAGAIN;
+                return -1;
+            }
+            if (sync_routes(g) < 0)
+                return -1;
+        }
+    } while (address_sync_needed || route_sync_needed || g->route_resync);
+    return 0;
+}
+
 /* Observations across lost notifications cannot establish a change. */
 void signal_netlink_invalidate(struct graph *g)
 {
@@ -362,6 +439,8 @@ void signal_netlink_invalidate(struct graph *g)
         n->link_known = n->address_known = false;
         n->link_epoch++;
         n->address_epoch++;
+        n->route_known = false;
+        n->route_epoch++;
         for (struct signal *s = n->signals; s; s = s->next)
             if (!strcmp(s->name, "ap_mode"))
                 s->observed = false;
@@ -384,6 +463,7 @@ int signal_netlink_sync(struct graph *g)
         perror("RTM_GETLINK");
         signal_netlink_invalidate(g);
         signal_address_dump_end(g, false);
+        signal_route_dump_end(g, false);
         full_sync_needed = true;
         return -1;
     }
@@ -393,7 +473,8 @@ int signal_netlink_sync(struct graph *g)
             clear_link_state(g, n->id);
         n->link_known = true;
     }
-    return sync_addresses(g);
+    address_sync_needed = route_sync_needed = true;
+    return sync_observations(g);
 }
 
 bool signal_netlink_handle(struct graph *g, bool *link_activity)
@@ -439,9 +520,13 @@ bool signal_netlink_handle(struct graph *g, bool *link_activity)
         signal_netlink_sync(g);
         *link_activity = true;
         changed = true;
-    } else if (address_sync_needed || g->address_incomplete) {
-        sync_addresses(g);
-        *link_activity = true;
+    } else if (address_sync_needed || g->address_incomplete ||
+               route_sync_needed || g->route_resync || g->route_incomplete) {
+        if (address_sync_needed || g->address_incomplete)
+            *link_activity = true;
+        dump_link_activity = false;
+        sync_observations(g);
+        *link_activity |= dump_link_activity || full_sync_needed;
         changed = true;
     }
     return changed;
@@ -455,6 +540,6 @@ void signal_netlink_close(void)
         close(nl_fd);
         nl_fd = -1;
     }
-    address_sync_needed = false;
-    full_sync_needed = false;
+    address_sync_needed = route_sync_needed = false;
+    full_sync_needed = dump_link_activity = false;
 }

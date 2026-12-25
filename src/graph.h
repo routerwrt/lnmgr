@@ -54,6 +54,7 @@ struct node;
 struct ip_address;
 struct ip_route;
 struct observed_address;
+struct observed_route;
 
 /*
  * Dependency edge
@@ -88,6 +89,10 @@ struct node {
     struct observed_address *observed_addresses;
     uint32_t ipv4_revision, ipv6_revision; /* address-set changes only */
     uint32_t address_revision; /* WATCH change detection */
+    struct observed_route *observed_routes;
+    bool route_known;
+    uint32_t route_epoch, route_revision;
+    uint32_t default4_revision, default6_revision;
     uint32_t intent_revision; /* successful runtime REPLACE */
     bool auto_latched;   /* auto-up already attempted this lifecycle */
     bool                activated;
@@ -118,6 +123,7 @@ struct node {
  */
 struct graph {
     struct node *nodes;
+    bool route_incomplete, route_resync, route_dumping;
     bool address_incomplete; /* allocation failure during address observation */
     bool prepared; /* startup graph passed structural validation */
 };
