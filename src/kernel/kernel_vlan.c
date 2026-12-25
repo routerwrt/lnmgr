@@ -74,7 +74,14 @@ static int vlan_matches(int index, uint32_t parent, uint16_t vid)
         return ret;
 
     struct nlmsghdr *nh = (struct nlmsghdr *)reply.buf;
-    if (!NLMSG_OK(nh, len) || nh->nlmsg_type != RTM_NEWLINK ||
+    if (!NLMSG_OK(nh, len))
+        return -EPROTO;
+    if (nh->nlmsg_type == NLMSG_ERROR &&
+        nh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+        const struct nlmsgerr *err = NLMSG_DATA(nh);
+        return err->error < 0 ? err->error : -EPROTO;
+    }
+    if (nh->nlmsg_type != RTM_NEWLINK ||
         nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
         return -EPROTO;
 

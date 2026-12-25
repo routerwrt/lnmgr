@@ -162,7 +162,8 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t len, int flags,
     }
     assert(count < ARRAY_SIZE(ops));
     ops[count++] = op;
-    ack_error = (int)op == fail_op ? -EPERM : 0;
+    ack_error = (int)op == fail_op ?
+        (op == LAN1_200 ? -ENOSPC : -EPERM) : 0;
     if (op == CREATE && !ack_error)
         bridge_index = 10;
     return (ssize_t)len;
@@ -317,6 +318,8 @@ int main(void)
     assert(count == 1);
     br = graph_find_node(g, "br-lan");
     assert(br->state == NODE_FAILED && br->fail_reason == FAIL_ACTION);
+    assert(br->action_errno == EPERM && !br->action_vid);
+    assert(!strcmp(br->action_operation, "bridge_create"));
     assert(graph_find_node(g, "lan1")->state == NODE_WAITING);
     graph_evaluate(g);
     assert(count == 1);
@@ -402,18 +405,26 @@ int main(void)
 
     /* Failed membership must not be followed by admin up. */
     bridge_index = 0;
-    fail_op = LAN1_100;
+    fail_op = LAN1_200;
     g = load_bridge_vlan();
     graph_evaluate(g);
-    assert(count == 9 && ops[count - 1] == LAN1_100);
-    assert(graph_find_node(g, "lan1")->state == NODE_FAILED);
+    assert(count == 10 && ops[count - 2] == LAN1_100 &&
+           ops[count - 1] == LAN1_200);
+    struct node *lan1 = graph_find_node(g, "lan1");
+    assert(lan1->state == NODE_FAILED && lan1->action_errno == ENOSPC);
+    assert(lan1->action_vid == 200 && !strcmp(lan1->action_operation, "vlan_add"));
+    graph_evaluate(g);
+    assert(count == 10 && lan1->action_errno == ENOSPC);
+    assert(graph_find_node(g, "lan2")->activated);
     graph_destroy(g);
     fail_op = SELF_100;
     bridge_index = 0;
     g = load_bridge_vlan();
     graph_evaluate(g);
     assert(count == 2 && ops[1] == SELF_100);
-    assert(graph_find_node(g, "br-lan")->state == NODE_FAILED);
+    br = graph_find_node(g, "br-lan");
+    assert(br->state == NODE_FAILED && br->action_errno == EPERM);
+    assert(br->action_vid == 100 && !strcmp(br->action_operation, "vlan_add"));
     graph_destroy(g);
     fail_op = -1;
 

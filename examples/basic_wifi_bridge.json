@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "br-lan",
+      "type": "bridge",
+      "enabled": true,
+      "auto": true
+    },
+    {
+      "id": "wlan0",
+      "type": "wifi",
+      "enabled": true,
+      "auto": true,
+      "master": "br-lan"
+    }
+  ]
+}

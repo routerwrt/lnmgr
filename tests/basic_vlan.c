@@ -253,7 +253,9 @@ int main(void)
     g = load_vlan();
     graph_evaluate(g);
     assert(count == 2 && ops[1] == CREATE_VLAN);
-    assert(graph_find_node(g, "wan.7")->state == NODE_FAILED);
+    vlan = graph_find_node(g, "wan.7");
+    assert(vlan->state == NODE_FAILED && vlan->action_errno == EPERM);
+    assert(vlan->action_vid == 7 && !strcmp(vlan->action_operation, "vlan_create"));
     graph_evaluate(g);
     assert(count == 2);
     graph_destroy(g);

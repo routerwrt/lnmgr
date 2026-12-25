@@ -1,12 +1,25 @@
 #include <stddef.h>
 
 #include "actions.h"
+#include "graph.h"
 
 #include "actions/actions_device.h"
 #include "actions/actions_vlan.h"
 #include "actions/actions_bridge.h"
 #include "actions/actions_bridge_port.h"
 
+
+action_result_t action_result(struct node *n, int ret,
+                             const char *operation, uint16_t vid)
+{
+    if (ret >= 0)
+        return ACTION_OK;
+
+    n->action_errno = -ret;
+    n->action_operation = operation;
+    n->action_vid = vid;
+    return ACTION_FAIL;
+}
 
 /* src/actions/actions.c */
 

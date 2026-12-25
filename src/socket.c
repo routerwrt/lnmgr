@@ -203,6 +203,41 @@ static bool fd_printf_nb(int fd, const char *fmt, ...)
     return true;
 }
 
+/* Runtime diagnostics only; never included in SAVE. */
+static bool json_emit_action_error(int fd, const struct node *n)
+{
+    if (!n || !n->enabled || n->state != NODE_FAILED || !n->action_errno)
+        return true;
+
+    if (!fd_printf_nb(fd, ", \"errno\": %d, \"operation\": \"%s\"",
+                      n->action_errno, n->action_operation))
+        return false;
+    if (n->action_vid && !fd_printf_nb(fd, ", \"vid\": %u", n->action_vid))
+        return false;
+
+    /* strerror() gives the libc message, not a netlink extended ACK. */
+    const char *msg = strerror(n->action_errno);
+    if (!fd_printf_nb(fd, ", \"message\": \""))
+        return false;
+    const char *start = msg;
+    for (; *msg; msg++) {
+        unsigned char c = (unsigned char)*msg;
+        if (c >= 0x20 && c != '"' && c != '\\')
+            continue;
+        if (!write_all(fd, start, (size_t)(msg - start)))
+            return false;
+        if (c < 0x20) {
+            if (!fd_printf_nb(fd, "\\u%04x", (unsigned int)c))
+                return false;
+        } else if (!fd_printf_nb(fd, "\\%c", c)) {
+            return false;
+        }
+        start = msg + 1;
+    }
+    return write_all(fd, start, (size_t)(msg - start)) &&
+           write_all(fd, "\"", 1);
+}
+
 static bool json_emit_signals_nb(int fd, struct node *n)
 {
     if (!n->signals)
@@ -332,6 +367,8 @@ static bool socket_send_event(int fd,
     
     struct node *n = graph_find_node(g, id);
     if (n) {
+        if (!json_emit_action_error(fd, n))
+            return false;
         if (!json_emit_signals_nb(fd, n))
             return false;
     } else {
@@ -469,8 +506,10 @@ static bool send_snapshot(int fd, struct subscriber *s, struct graph *g)
                 return false;
         }
 
-        /* signals */
+        /* signals and failure details */
         if (n) {
+            if (!json_emit_action_error(fd, n))
+                return false;
             if (!json_emit_signals_nb(fd, n))
                 return false;
         }
@@ -598,13 +637,15 @@ static bool reply_status_one(int fd, struct graph *g, const char *id)
     struct explain e = graph_explain_node(g, id);
 
     if (!fd_printf_nb(fd, "{ \"type\": \"status\", \"id\": \"%s\", "
-        "\"state\": %d, \"explain\": %d }\n",
+        "\"state\": %d, \"explain\": %d",
         id,
-        e.type == EXPLAIN_NONE ? NODE_ACTIVE : NODE_WAITING,
+        e.type == EXPLAIN_NONE ? NODE_ACTIVE :
+        e.type == EXPLAIN_FAILED ? NODE_FAILED : NODE_WAITING,
         e.type))
         return false;
 
-    return true;
+    return json_emit_action_error(fd, graph_find_node(g, id)) &&
+           fd_printf_nb(fd, " }\n");
 }
 
 static bool reply_status_all(int fd, struct graph *g)
@@ -628,14 +669,16 @@ static bool reply_status_all(int fd, struct graph *g)
         const char *code = lnmgr_code_to_str(lex.code);
 
         if (!fd_printf_nb(fd,
-            "{ \"id\": \"%s\", \"state\": \"%s\"%s%s%s }",
+            "{ \"id\": \"%s\", \"state\": \"%s\"%s%s%s",
             n->id,
             lnmgr_status_to_str(lex.status),
             code ? ", \"code\": \"" : "",
             code ? code : "",
             code ? "\"" : ""))
             return false;
- 
+        if (!json_emit_action_error(fd, n) || !fd_printf_nb(fd, " }"))
+            return false;
+
         n = n->next;
     }
 

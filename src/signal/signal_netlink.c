@@ -102,6 +102,8 @@ static bool clear_link_state(struct graph *g, const char *ifname)
     changed |= graph_set_signal(g, ifname, "carrier",  false);
     changed |= graph_set_signal(g, ifname, "admin_up", false);
     changed |= graph_set_signal(g, ifname, "running",  false);
+    if (n->kind == KIND_LINK_WIFI && n->topo.is_bridge_port)
+        changed |= graph_set_signal(g, ifname, "ap_mode", false);
 
     return changed;
 }

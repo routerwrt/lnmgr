@@ -115,3 +115,41 @@ default PVID 0 for aware bridges). This milestone adds requested memberships;
 it does not remove stale memberships on existing devices or reconcile
 live configuration changes. Test changed VLAN configurations on a clean
 bridge or after reboot.
+
+## Action errors
+
+A failed action retains its positive errno, operation name and, for VLAN
+creation or membership, VID. Negative RTNL ACKs are preserved; errors from
+local checks and system calls use the same errno convention. STATUS (all
+or one node) and SUBSCRIBE (snapshot and events) expose these details on
+failed nodes. The message is the libc strerror text, not an extended
+netlink ACK. SAVE remains configuration intent only.
+
+Failure policy is unchanged: no automatic retry, rollback or hardware
+fallback is introduced. A partial kernel configuration may remain after
+a failed operation. WAIT keeps its existing node-failed response.
+
+## Wi-Fi AP bridge ports
+
+An existing wireless netdevice can be configured with type `wifi` and
+`master` pointing to a bridge. The normal bridge-port VLAN feature applies
+unchanged. See `examples/basic_wifi_bridge.json` and
+`examples/bridge_wifi.json`.
+
+A Wi-Fi bridge port has an implicit `ap_mode` activation gate. nl80211
+config multicast notifications and asynchronous GET_INTERFACE requests
+determine the interface type, without invoking iw. Existing APs are
+discovered at startup; later mode changes and RTNL link events cause
+re-evaluation. A station-mode or unknown interface waits for AP mode,
+rather than failing an attempted bridge attachment. A bridge must have
+activated, but need not have carrier before its AP port can join.
+
+hostapd owns AP configuration and admin UP/DOWN. lnmgr only attaches the
+AP port and applies its explicit VLAN membership. No hostapd process
+control, SSID configuration or credentials belong in the link graph.
+
+This milestone observes AP eligibility for configured Wi-Fi bridge ports;
+station connection/authorization signals, additional wireless modes
+(including four-address STA bridging), virtual interface creation and
+live mode-change detachment/reconciliation are future work. The nl80211
+family must be available to establish AP eligibility.

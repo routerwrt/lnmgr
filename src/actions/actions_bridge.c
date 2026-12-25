@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stddef.h>
 #include <stdio.h>
 
@@ -17,10 +18,8 @@ bridge_materialize(struct node *n)
         return ACTION_OK;
 
     /* Idempotent: create if missing */
-    if (kernel_bridge_create(n->id, n->topo.vlan_filtering) < 0)
-        return ACTION_FAIL;
-
-    return ACTION_OK;
+    return action_result(n, kernel_bridge_create(n->id, n->topo.vlan_filtering),
+                         "bridge_create", 0);
 }
 
 static action_result_t
@@ -31,20 +30,19 @@ bridge_activate(struct node *n)
 
     if (!kernel_link_exists(n->id)) {
         DPRINTF("bridge %s not materialized yet\n", n->id);
-        return ACTION_FAIL;
+        return action_result(n, -ENODEV, "link_up", 0);
     }
     /* Bridge-local (self) membership, before bringing the bridge up. */
     for (struct l2_vlan *v = n->topo.vlans; v; v = v->next) {
-        if (kernel_bridge_vlan_add(n->id, v->vid, v->untagged,
-                                   v->pvid, true) < 0)
-            return ACTION_FAIL;
+        int ret = kernel_bridge_vlan_add(n->id, v->vid, v->untagged,
+                                         v->pvid, true);
+        if (ret < 0)
+            return action_result(n, ret, "vlan_add", v->vid);
     }
 
     /* Admin UP */
-    if (kernel_link_set_updown(n->id, true) < 0)
-        return ACTION_FAIL;
-
-    return ACTION_OK;
+    return action_result(n, kernel_link_set_updown(n->id, true),
+                         "link_up", 0);
 }
 
 const struct action_ops action_bridge_ops = {

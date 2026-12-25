@@ -4,19 +4,10 @@
 #include "graph.h"
 
 /*
- * nl80211 signal producer
- *
- * Produces graph signals (per ifname):
- *   - "associated"
- *   - "authenticated"
- *   - "connected"
- *
- * Lifecycle:
- *   - signal_nl80211_fd() opens socket and subscribes
- *   - signal_nl80211_handle() processes readable events
- *   - signal_nl80211_close() releases resources
+ * Observe AP mode for configured Wi-Fi bridge ports.
+ * fd() subscribes to config events; sync() requests interface snapshots.
+ * handle() drains notifications and async replies.
  */
-
 int  signal_nl80211_fd(void);
 int signal_nl80211_sync(struct graph *g);
 bool signal_nl80211_handle(struct graph *g);

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "br-lan",
+      "type": "bridge",
+      "enabled": true,
+      "auto": true,
+      "bridge": {
+        "vlan_filtering": true,
+        "vlans": [
+          { "vid": 100, "pvid": true, "untagged": true }
+        ]
+      }
+    },
+    {
+      "id": "wlan0",
+      "type": "wifi",
+      "enabled": true,
+      "auto": true,
+      "master": "br-lan",
+      "bridge-port": {
+        "vlans": [
+          { "vid": 100, "pvid": true, "untagged": true }
+        ]
+      }
+    }
+  ]
+}

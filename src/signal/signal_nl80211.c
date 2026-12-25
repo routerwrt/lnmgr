@@ -14,93 +14,120 @@
 #include "signal_nl80211.h"
 #include "graph.h"
 
-/* ------------------------------------------------------------ */
-/* globals */
-
 static int nl_fd = -1;
-static int nl80211_family = -1;
+static uint16_t nl80211_family;
+static uint32_t seq;
 
-/* ------------------------------------------------------------ */
-/* minimal NLA helpers (kernel ABI compatible) */
-
-static inline bool nla_ok(const struct nlattr *nla, int rem)
+static bool nla_ok(const struct nlattr *nla, int rem)
 {
     return rem >= (int)sizeof(*nla) &&
            nla->nla_len >= sizeof(*nla) &&
            nla->nla_len <= rem;
 }
 
-static inline struct nlattr *nla_next(const struct nlattr *nla, int *rem)
+static struct nlattr *nla_next(const struct nlattr *nla, int *rem)
 {
     int len = NLA_ALIGN(nla->nla_len);
     *rem -= len;
     return (struct nlattr *)((char *)nla + len);
 }
 
-static inline uint32_t nla_get_u32(const struct nlattr *nla)
+static bool nla_read(const struct nlattr *nla, void *out, size_t size)
 {
-    return *(uint32_t *)((char *)nla + NLA_HDRLEN);
+    if (nla->nla_len != NLA_HDRLEN + size)
+        return false;
+    memcpy(out, (const char *)nla + NLA_HDRLEN, size);
+    return true;
 }
 
-/* ------------------------------------------------------------ */
-/* resolve generic netlink family ID */
-
-static int genl_resolve_family(int fd, const char *name)
+static uint32_t config_group(const struct nlattr *groups)
 {
-    char buf[512];
+    int rem = groups->nla_len - NLA_HDRLEN;
+    for (struct nlattr *group = (void *)((char *)groups + NLA_HDRLEN);
+         nla_ok(group, rem); group = nla_next(group, &rem)) {
+        uint32_t id = 0;
+        bool config = false;
+        int left = group->nla_len - NLA_HDRLEN;
+        for (struct nlattr *a = (void *)((char *)group + NLA_HDRLEN);
+             nla_ok(a, left); a = nla_next(a, &left)) {
+            switch (a->nla_type & NLA_TYPE_MASK) {
+            case CTRL_ATTR_MCAST_GRP_ID:
+                nla_read(a, &id, sizeof(id));
+                break;
+            case CTRL_ATTR_MCAST_GRP_NAME:
+                config = a->nla_len == NLA_HDRLEN + sizeof("config") &&
+                         !memcmp((char *)a + NLA_HDRLEN, "config", sizeof("config"));
+                break;
+            }
+        }
+        if (config)
+            return id;
+    }
+    return 0;
+}
 
+/* Resolve both the family (u16) and the config multicast group (u32). */
+static int genl_resolve_family(int fd, uint32_t *group)
+{
     struct {
-        struct nlmsghdr     nlh;
-        struct genlmsghdr   genl;
-        struct nlattr       attr;
-        char                name[32];
+        struct nlmsghdr nlh;
+        struct genlmsghdr genl;
+        struct nlattr attr;
+        char name[NLMSG_ALIGN(sizeof("nl80211"))];
     } req = {
         .nlh = {
-            .nlmsg_len   = NLMSG_LENGTH(GENL_HDRLEN),
-            .nlmsg_type  = GENL_ID_CTRL,
+            .nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN) +
+                         NLA_ALIGN(NLA_HDRLEN + sizeof("nl80211")),
+            .nlmsg_type = GENL_ID_CTRL,
             .nlmsg_flags = NLM_F_REQUEST,
+            .nlmsg_seq = ++seq,
         },
-        .genl = {
-            .cmd     = CTRL_CMD_GETFAMILY,
-            .version = 1,
-        },
+        .genl = { .cmd = CTRL_CMD_GETFAMILY, .version = 1 },
         .attr = {
             .nla_type = CTRL_ATTR_FAMILY_NAME,
+            .nla_len = NLA_HDRLEN + sizeof("nl80211"),
         },
+        .name = "nl80211",
     };
 
-    size_t nlen = strlen(name) + 1;
-    req.attr.nla_len = NLA_HDRLEN + nlen;
-    memcpy(req.name, name, nlen);
-
-    req.nlh.nlmsg_len += NLA_ALIGN(req.attr.nla_len);
-
     if (send(fd, &req, req.nlh.nlmsg_len, 0) < 0)
-        return -1;
+        return -errno;
 
-    ssize_t len = recv(fd, buf, sizeof(buf), 0);
+    union { struct nlmsghdr align; char buf[8192]; } reply;
+    ssize_t len;
+    do {
+        len = recv(fd, reply.buf, sizeof(reply.buf), MSG_TRUNC);
+    } while (len < 0 && errno == EINTR);
     if (len < 0)
-        return -1;
+        return -errno;
+    if ((size_t)len > sizeof(reply.buf))
+        return -EMSGSIZE;
 
-    for (struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
-         NLMSG_OK(nlh, len);
-         nlh = NLMSG_NEXT(nlh, len)) {
+    for (struct nlmsghdr *nh = (void *)reply.buf; NLMSG_OK(nh, len);
+         nh = NLMSG_NEXT(nh, len)) {
+        if (nh->nlmsg_type != GENL_ID_CTRL ||
+            nh->nlmsg_seq != req.nlh.nlmsg_seq ||
+            nh->nlmsg_len < NLMSG_LENGTH(GENL_HDRLEN))
+            continue;
 
-        struct genlmsghdr *genl = NLMSG_DATA(nlh);
-        struct nlattr *na = (struct nlattr *)((char *)genl + GENL_HDRLEN);
-        int rem = nlh->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN);
-
-        for (; nla_ok(na, rem); na = nla_next(na, &rem)) {
-            if (na->nla_type == CTRL_ATTR_FAMILY_ID)
-                return *(int *)((char *)na + NLA_HDRLEN);
+        struct genlmsghdr *genl = NLMSG_DATA(nh);
+        uint16_t family = 0;
+        int rem = nh->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN);
+        for (struct nlattr *a = (void *)((char *)genl + GENL_HDRLEN);
+             nla_ok(a, rem); a = nla_next(a, &rem)) {
+            switch (a->nla_type & NLA_TYPE_MASK) {
+            case CTRL_ATTR_FAMILY_ID:
+                nla_read(a, &family, sizeof(family));
+                break;
+            case CTRL_ATTR_MCAST_GROUPS:
+                *group = config_group(a);
+                break;
+            }
         }
+        return family && *group ? family : -ENOENT;
     }
-
-    return -1;
+    return -ENOENT;
 }
-
-/* ------------------------------------------------------------ */
-/* socket init */
 
 int signal_nl80211_fd(void)
 {
@@ -111,17 +138,18 @@ int signal_nl80211_fd(void)
     if (nl_fd < 0)
         return -1;
 
-    struct sockaddr_nl sa = {
-        .nl_family = AF_NETLINK,
-    };
-
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
     if (bind(nl_fd, (struct sockaddr *)&sa, sizeof(sa)) < 0)
         goto fail;
 
-    nl80211_family = genl_resolve_family(nl_fd, "nl80211");
-    if (nl80211_family < 0)
+    uint32_t group = 0;
+    int family = genl_resolve_family(nl_fd, &group);
+    if (family < 0 ||
+        setsockopt(nl_fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                   &group, sizeof(group)) < 0)
         goto fail;
 
+    nl80211_family = (uint16_t)family;
     return nl_fd;
 
 fail:
@@ -130,90 +158,119 @@ fail:
     return -1;
 }
 
+/* Snapshot requests are asynchronous; replies use NEW_INTERFACE. */
 int signal_nl80211_sync(struct graph *g)
 {
-    (void)g;
-    return 0;
+    if (nl_fd < 0)
+        return -ENODEV;
+
+    int ret = 0;
+    for (struct node *n = g->nodes; n; n = n->next) {
+        if (n->kind != KIND_LINK_WIFI || !n->enabled ||
+            !n->kernel_present || !n->topo.is_bridge_port)
+            continue;
+
+        uint32_t ifindex = if_nametoindex(n->id);
+        if (!ifindex)
+            continue;
+
+        struct {
+            struct nlmsghdr nlh;
+            struct genlmsghdr genl;
+            struct nlattr attr;
+            uint32_t ifindex;
+        } req = {
+            .nlh = {
+                .nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN) +
+                             NLA_ALIGN(NLA_HDRLEN + sizeof(ifindex)),
+                .nlmsg_type = nl80211_family,
+                .nlmsg_flags = NLM_F_REQUEST,
+                .nlmsg_seq = ++seq,
+            },
+            .genl = { .cmd = NL80211_CMD_GET_INTERFACE },
+            .attr = {
+                .nla_type = NL80211_ATTR_IFINDEX,
+                .nla_len = NLA_HDRLEN + sizeof(ifindex),
+            },
+            .ifindex = ifindex,
+        };
+        if (send(nl_fd, &req, req.nlh.nlmsg_len, MSG_DONTWAIT) < 0)
+            ret = -errno;
+    }
+    return ret;
 }
 
-/* ------------------------------------------------------------ */
-/* event handler */
+/* Mode change notifications use SET_INTERFACE, creation/snapshot NEW_INTERFACE. */
+static bool handle_interface(struct graph *g, struct nlmsghdr *nh)
+{
+    if (nh->nlmsg_type != nl80211_family ||
+        nh->nlmsg_len < NLMSG_LENGTH(GENL_HDRLEN))
+        return false;
+
+    struct genlmsghdr *genl = NLMSG_DATA(nh);
+    if (genl->cmd != NL80211_CMD_NEW_INTERFACE &&
+        genl->cmd != NL80211_CMD_SET_INTERFACE &&
+        genl->cmd != NL80211_CMD_DEL_INTERFACE)
+        return false;
+
+    uint32_t ifindex = 0, mode = NL80211_IFTYPE_UNSPECIFIED;
+    bool have_mode = false;
+    int rem = nh->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN);
+    for (struct nlattr *a = (void *)((char *)genl + GENL_HDRLEN);
+         nla_ok(a, rem); a = nla_next(a, &rem)) {
+        switch (a->nla_type & NLA_TYPE_MASK) {
+        case NL80211_ATTR_IFINDEX:
+            nla_read(a, &ifindex, sizeof(ifindex));
+            break;
+        case NL80211_ATTR_IFTYPE:
+            have_mode = nla_read(a, &mode, sizeof(mode));
+            break;
+        }
+    }
+
+    char ifname[IF_NAMESIZE];
+    if (!ifindex || !if_indextoname(ifindex, ifname))
+        return false;
+
+    struct node *n = graph_find_node(g, ifname);
+    if (!n || n->kind != KIND_LINK_WIFI || !n->kernel_present ||
+        !n->topo.is_bridge_port)
+        return false;
+
+    if (genl->cmd == NL80211_CMD_DEL_INTERFACE)
+        return graph_set_signal(g, ifname, "ap_mode", false);
+    if (!have_mode)
+        return false;
+
+    return graph_set_signal(g, ifname, "ap_mode", mode == NL80211_IFTYPE_AP);
+}
 
 bool signal_nl80211_handle(struct graph *g)
 {
-    char buf[8192];
     bool changed = false;
-
-    ssize_t len = recv(nl_fd, buf, sizeof(buf), 0);
-    if (len < 0) {
-        if (errno == EINTR)
-            return false;
-        return false;
+    for (;;) {
+        union { struct nlmsghdr align; char buf[8192]; } reply;
+        ssize_t len = recv(nl_fd, reply.buf, sizeof(reply.buf),
+                           MSG_DONTWAIT | MSG_TRUNC);
+        if (len < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == ENOBUFS)
+                signal_nl80211_sync(g);
+            break;
+        }
+        if (!len)
+            break;
+        if ((size_t)len > sizeof(reply.buf)) {
+            signal_nl80211_sync(g);
+            continue;
+        }
+        for (struct nlmsghdr *nh = (void *)reply.buf; NLMSG_OK(nh, len);
+             nh = NLMSG_NEXT(nh, len))
+            changed |= handle_interface(g, nh);
     }
-
-    for (struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
-         NLMSG_OK(nlh, len);
-         nlh = NLMSG_NEXT(nlh, len)) {
-
-        if (nlh->nlmsg_type != nl80211_family)
-            continue;
-
-        struct genlmsghdr *genl = NLMSG_DATA(nlh);
-
-        /* --- extract ifname --- */
-        char ifname[IF_NAMESIZE];
-        bool have_ifname = false;
-
-        struct nlattr *na =
-            (struct nlattr *)((char *)genl + GENL_HDRLEN);
-        int rem = nlh->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN);
-
-        for (; nla_ok(na, rem); na = nla_next(na, &rem)) {
-            if (na->nla_type == NL80211_ATTR_IFINDEX) {
-                int ifindex = nla_get_u32(na);
-                if (if_indextoname(ifindex, ifname))
-                    have_ifname = true;
-            }
-        }
-
-        if (!have_ifname)
-            continue;
-
-        struct node *n = graph_find_node(g, ifname);
-        if (!n || !n->present)
-            continue;
-
-        switch (genl->cmd) {
-
-        /* --- AP events --- */
-        case NL80211_CMD_START_AP:
-        case NL80211_CMD_STOP_AP: {
-            bool up = (genl->cmd == NL80211_CMD_START_AP);
-
-            changed |= graph_set_signal(g, ifname, "beaconing", up);
-            break;
-        }
-
-        /* --- STA events --- */
-        case NL80211_CMD_CONNECT:
-        case NL80211_CMD_DISCONNECT: {
-            bool assoc = (genl->cmd == NL80211_CMD_CONNECT);
-            bool conn  = assoc;
-
-            changed |= graph_set_signal(g, ifname, "associated", assoc);
-            changed |= graph_set_signal(g, ifname, "connected",  conn);
-            break;
-        }
-
-        default:
-            break;
-        }    
-    }
-
     return changed;
 }
-
-/* ------------------------------------------------------------ */
 
 void signal_nl80211_close(void)
 {

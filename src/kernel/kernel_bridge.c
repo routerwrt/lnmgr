@@ -130,12 +130,13 @@ static int bridge_matches(const char *br, bool vlan_filtering)
     struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
     int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
     if (fd < 0)
-        return -1;
+        return -errno;
 
     if (sendto(fd, &req, req.nh.nlmsg_len, 0,
                (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        int ret = -errno;
         close(fd);
-        return -1;
+        return ret;
     }
 
     char buf[4096];
@@ -147,7 +148,14 @@ static int bridge_matches(const char *br, bool vlan_filtering)
         return ret;
 
     struct nlmsghdr *nh = (struct nlmsghdr *)buf;
-    if (!NLMSG_OK(nh, len) || nh->nlmsg_type != RTM_NEWLINK ||
+    if (!NLMSG_OK(nh, len))
+        return -EPROTO;
+    if (nh->nlmsg_type == NLMSG_ERROR &&
+        nh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+        const struct nlmsgerr *err = NLMSG_DATA(nh);
+        return err->error < 0 ? err->error : -EPROTO;
+    }
+    if (nh->nlmsg_type != RTM_NEWLINK ||
         nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
         return -EPROTO;
 

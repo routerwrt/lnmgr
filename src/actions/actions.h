@@ -7,6 +7,12 @@ typedef enum {
     ACTION_FAIL,
 } action_result_t;
 
+/* Preserve a negative kernel/helper return without changing action policy.
+ * operation must be a static string; vid 0 means no VLAN involved.
+ */
+action_result_t action_result(struct node *n, int ret,
+                             const char *operation, uint16_t vid);
+
 struct action_ops {
     node_kind_t kind;   /* authoritative discriminator */
 

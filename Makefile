@@ -87,7 +87,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi
 
 .PHONY: all clean test-protocol
 
@@ -115,3 +115,14 @@ test-basic-vlan: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-basic-vlan
 
 .PHONY: test-basic-vlan
+
+test-basic-wifi: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-wifi tests/basic_wifi.c $^ \
+	    -Wl,--wrap=socket,--wrap=bind,--wrap=setsockopt,--wrap=send,--wrap=recv,--wrap=close \
+	    -Wl,--wrap=if_nametoindex,--wrap=if_indextoname,--wrap=kernel_link_exists \
+	    -Wl,--wrap=kernel_bridge_create,--wrap=kernel_bridge_add_port \
+	    -Wl,--wrap=kernel_link_set_updown,--wrap=kernel_bridge_vlan_add
+	./build-test-basic-wifi
+	rm -f build-test-basic-wifi
+
+.PHONY: test-basic-wifi

@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stddef.h>
 
 #include "graph.h"
@@ -10,29 +11,28 @@
 static action_result_t bridge_port_activate(struct node *n)
 {
     struct node *br = n->topo.master;
-    if (!br)
-        return ACTION_FAIL;
-
-    /* Bridge must be a bridge */
-    if (!br->topo.is_bridge)
-        return ACTION_FAIL;
+    if (!br || !br->topo.is_bridge)
+        return action_result(n, -EINVAL, "bridge_add_port", 0);
 
     /* 1. Enslave port to bridge (idempotent) */
-    if (kernel_bridge_add_port(br->id, n->id) < 0)
-        return ACTION_FAIL;
+    int ret = kernel_bridge_add_port(br->id, n->id);
+    if (ret < 0)
+        return action_result(n, ret, "bridge_add_port", 0);
 
     /* 2. Program explicit membership before bringing the port up. */
     for (struct l2_vlan *v = n->topo.vlans; v; v = v->next) {
-        if (kernel_bridge_vlan_add(n->id, v->vid, v->untagged,
-                                   v->pvid, false) < 0)
-            return ACTION_FAIL;
+        ret = kernel_bridge_vlan_add(n->id, v->vid, v->untagged,
+                                     v->pvid, false);
+        if (ret < 0)
+            return action_result(n, ret, "vlan_add", v->vid);
     }
 
-    /* 3. Ensure port admin UP */
-    if (kernel_link_set_up(n->id) < 0)
-        return ACTION_FAIL;
+    /* hostapd owns administrative state for AP interfaces. */
+    if (n->kind == KIND_LINK_WIFI)
+        return ACTION_OK;
 
-    return ACTION_OK;
+    /* 3. Ensure port admin UP */
+    return action_result(n, kernel_link_set_up(n->id), "link_up", 0);
 }
 
 const struct action_ops action_bridge_port_ops = {

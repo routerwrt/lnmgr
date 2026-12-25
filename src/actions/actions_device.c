@@ -8,10 +8,8 @@
 
 static action_result_t device_activate(struct node *n)
 {
-    if (kernel_link_set_updown(n->id, true) < 0)
-        return ACTION_FAIL;
-
-    return ACTION_OK;
+    return action_result(n, kernel_link_set_updown(n->id, true),
+                         "link_up", 0);
 }
 
 static void device_deactivate(struct node *n)

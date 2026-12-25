@@ -82,6 +82,11 @@ struct node {
     const struct action_ops *actions;
     fail_reason_t       fail_reason;
 
+    /* Diagnostic for the failed action (positive errno; 0 = none). */
+    int                 action_errno;
+    const char         *action_operation;
+    uint16_t            action_vid;
+
     /* ---- derived topology (single source of truth) ---- */
     struct node_topology topo;
 

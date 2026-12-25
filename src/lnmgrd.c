@@ -162,7 +162,8 @@ int main(int argc, char **argv)
 
     /* establish initial facts */
     signal_netlink_sync(g);
-    // signal_nl80211_sync(g); /* optional later */
+    if (wifi_fd >= 0)
+        signal_nl80211_sync(g);
 
     /* ---------- initial evaluation (AUTO + config) ---------- */
 
@@ -240,6 +241,12 @@ int main(int argc, char **argv)
             signal_netlink_sync(g);
             changed = true;
         }
+        /* Re-query present AP candidates on RTNL changes (including a
+         * newly discovered wlan interface and driver/admin state changes).
+         * Config notifications cover type-only changes.
+         */
+        if (wifi_fd >= 0 && (pfds[i].revents & (POLLIN | POLLERR | POLLHUP)))
+            signal_nl80211_sync(g);
         i++;
 
         /* ---------- nl80211 ---------- */

@@ -1,4 +1,6 @@
 #include <assert.h>
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -43,8 +45,21 @@ static void expect_pending(int fd)
     assert(poll(&pfd, 1, 0) == 0);
 }
 
+static void expect_line_contains(int fd, const char *part)
+{
+    char buf[1024];
+    size_t i = 0;
+    do {
+        assert(i < sizeof(buf) - 1);
+        assert(read(fd, &buf[i], 1) == 1);
+    } while (buf[i++] != '\n');
+    buf[i] = 0;
+    assert(strstr(buf, part));
+}
+
 int main(void)
 {
+    signal(SIGPIPE, SIG_IGN);
     struct graph *g = graph_create();
     assert(g);
     struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
@@ -97,11 +112,33 @@ int main(void)
 
     wan->state = NODE_WAITING;
     int failed = request(g, "WAIT wan up\n", SOCKET_KEEP);
+    int watch = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"type\": \"snapshot\"");
+    assert(action_result(wan, -ENOSPC, "vlan_add", 200) == ACTION_FAIL);
     wan->state = NODE_FAILED;
+    wan->fail_reason = FAIL_ACTION;
     socket_notify_subscribers(g, true);
     expect(failed, "{ \"error\": \"node failed\" }\n");
+    char diagnostic[256], reply[512];
+    snprintf(diagnostic, sizeof(diagnostic),
+             ", \"errno\": %d, \"operation\": \"vlan_add\", \"vid\": 200, \"message\": \"%s\"",
+             ENOSPC, strerror(ENOSPC));
+    expect_line_contains(watch, diagnostic);
+    close(watch);
+    watch = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    expect_line_contains(watch, diagnostic);
+    close(watch);
+    snprintf(reply, sizeof(reply),
+             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\"%s }] }\n",
+             diagnostic);
+    expect(request(g, "STATUS\n", SOCKET_CLOSE), reply);
+    snprintf(reply, sizeof(reply),
+             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": %d, \"explain\": %d%s }\n",
+             NODE_FAILED, EXPLAIN_FAILED, diagnostic);
+    expect(request(g, "STATUS wan\n", SOCKET_CLOSE), reply);
 
     wan->enabled = false;
+    socket_notify_subscribers(g, true);
     expect(request(g, "WAIT wan up\n", SOCKET_CLOSE),
            "{ \"error\": \"node disabled\" }\n");
     expect(request(g, "WAIT wan carrier\n", SOCKET_CLOSE), ok);

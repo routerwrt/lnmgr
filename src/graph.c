@@ -410,6 +410,15 @@ static bool requirements_met(struct node *n)
     return true;
 }
 
+/* Wi-Fi bridge ports require AP mode before attachment, not carrier. */
+static bool activation_ready(struct node *n)
+{
+    if (n->kind != KIND_LINK_WIFI || !n->topo.is_bridge_port)
+        return true;
+    struct signal *mode = find_signal(n, "ap_mode");
+    return mode && mode->value;
+}
+
 static bool signals_met(struct node *n)
 {
     /* A newly-created VLAN must wait for its first RTNL observation. */
@@ -423,6 +432,13 @@ static bool signals_met(struct node *n)
     return true;
 }
 
+static void clear_action_error(struct node *n)
+{
+    n->action_errno = 0;
+    n->action_operation = NULL;
+    n->action_vid = 0;
+}
+
 static bool graph_activate_node(struct graph *g, struct node *n)
 {
     (void)g;
@@ -430,6 +446,7 @@ static bool graph_activate_node(struct graph *g, struct node *n)
     if (!n->actions)
         return true;
 
+    clear_action_error(n);
     if ((n->actions->materialize &&
          n->actions->materialize(n) != ACTION_OK) ||
         (n->actions->activate &&
@@ -469,6 +486,7 @@ bool graph_state_machine(struct graph *g)
                 requirements_met(n) &&
                 (!n->topo.master || n->topo.master->activated) &&
                 (!n->topo.parent || n->topo.parent->activated) &&
+                activation_ready(n) &&
                 !n->activated) {
 
                 if (!graph_activate_node(g, n)) {
@@ -508,6 +526,7 @@ void graph_materialize_topology(struct graph *g)
         if (!n->actions || !n->actions->materialize)
             continue;
 
+        clear_action_error(n);
         if (n->actions->materialize(n) != ACTION_OK) {
             n->state = NODE_FAILED;
             n->fail_reason = FAIL_ACTION;
@@ -759,6 +778,10 @@ static int graph_build_topology(struct graph *g)
         if (master->topo.is_bridge) {
             n->topo.is_bridge_port = true;
             n->actions = &action_bridge_port_ops;
+            if (n->kind == KIND_LINK_WIFI &&
+                !find_signal(n, "ap_mode") &&
+                graph_add_signal(g, n->id, "ap_mode") < 0)
+                return -ENOMEM;
         }
 
         /* master → slave (push front) */
@@ -884,6 +907,7 @@ int graph_prepare(struct graph *g)
      * -------------------------------------------------- */
     for (struct node *n = g->nodes; n; n = n->next) {
         n->fail_reason = FAIL_NONE;
+        clear_action_error(n);
         node_topology_reset(n);
     }
 
