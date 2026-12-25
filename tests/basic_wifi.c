@@ -9,13 +9,15 @@
 #include <linux/netlink.h>
 #include <linux/genetlink.h>
 #include <linux/nl80211.h>
-#include <net/if.h>
+#include <linux/if.h>
+
 
 #include "config.h"
 #include "graph.h"
 #include "kernel/kernel_bridge.h"
 #include "kernel/kernel_link.h"
 #include "signal/signal_nl80211.h"
+#include "link_observation.h"
 
 #define FAMILY 37
 #define GROUP 123
@@ -242,11 +244,8 @@ static struct graph *load(bool present, bool filtering)
     assert(g && config_load_file(g, filtering ? "examples/bridge_wifi.json" :
                                                   "examples/basic_wifi_bridge.json") == 0);
     assert(graph_prepare(g) == 0);
-    if (present) {
-        struct node *wlan = graph_find_node(g, "wlan0");
-        node_on_present(wlan);
-        wlan->kernel_present = true;
-    }
+    if (present)
+        observe_link(g, "wlan0", WLAN_INDEX, 0, 0, AF_UNSPEC, RTM_NEWLINK);
     return g;
 }
 
@@ -266,12 +265,48 @@ int main(void)
     /* hostapd started first: query AP mode on startup. */
     struct graph *g = load(true, true);
     struct node *wlan = graph_find_node(g, "wlan0");
+    observe_link(g, "wlan0", WLAN_INDEX, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
     assert(signal_nl80211_sync(g) == 0 && queries == 1);
     graph_evaluate(g);
     assert(wlan->state == NODE_WAITING && !wlan->activated && !port_add);
     mode_reply(NL80211_CMD_NEW_INTERFACE, query_seq, NL80211_IFTYPE_AP, true);
     assert(signal_nl80211_handle(g));
     expect_attached(g);
+    /* Observe membership and a hostapd restart on the same interface. */
+    observe_link(g, "br-lan", 10, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    observe_link(g, "wlan0", WLAN_INDEX, 10, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(wlan->kernel_master_ifindex == 10 && wlan->activated && port_add == 1);
+
+    observe_link(g, "wlan0", WLAN_INDEX, 0, 0, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(wlan->activated && wlan->state == NODE_WAITING && port_add == 1);
+    mode_reply(NL80211_CMD_SET_INTERFACE, 0, NL80211_IFTYPE_STATION, true);
+    assert(signal_nl80211_handle(g));
+    observe_link(g, "wlan0", WLAN_INDEX, 0, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    mode_reply(NL80211_CMD_SET_INTERFACE, 0, NL80211_IFTYPE_AP, true);
+    assert(signal_nl80211_handle(g));
+    graph_evaluate(g);
+    assert(wlan->activated && wlan->kernel_master_ifindex == 0 &&
+           port_add == 1 && port_vlan == 1);
+
+    /* A real netdevice disappearance and reappearance permits auto-up. */
+    observe_link(g, "wlan0", WLAN_INDEX, 0, 0, AF_UNSPEC, RTM_DELLINK);
+    graph_evaluate(g);
+    assert(!wlan->present && !wlan->activated && port_add == 1);
+    observe_link(g, "wlan0", WLAN_INDEX, 0, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(!wlan->activated && port_add == 1);
+    mode_reply(NL80211_CMD_SET_INTERFACE, 0, NL80211_IFTYPE_AP, true);
+    assert(signal_nl80211_handle(g));
+    graph_evaluate(g);
+    assert(wlan->activated && port_add == 2 && port_vlan == 2);
+    graph_evaluate(g);
+    assert(port_add == 2 && port_vlan == 2);
     graph_destroy(g);
 
     /* lnmgrd started first: station is not a failure, just not eligible. */
@@ -288,6 +323,9 @@ int main(void)
     assert(!port_add);
     mode_reply(NL80211_CMD_SET_INTERFACE, 0, NL80211_IFTYPE_AP, true);
     assert(signal_nl80211_handle(g));
+    graph_evaluate(g);
+    assert(!wlan->activated && !port_add);
+    observe_link(g, "wlan0", WLAN_INDEX, 0, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
     expect_attached(g);
     graph_destroy(g);
 
@@ -297,8 +335,7 @@ int main(void)
     graph_evaluate(g);
     assert(!port_add);
     wlan = graph_find_node(g, "wlan0");
-    node_on_present(wlan);
-    wlan->kernel_present = true;
+    observe_link(g, "wlan0", WLAN_INDEX, 0, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
     assert(signal_nl80211_sync(g) == 0 && queries == 1);
     mode_reply(NL80211_CMD_NEW_INTERFACE, query_seq, NL80211_IFTYPE_AP, true);
     assert(signal_nl80211_handle(g));
@@ -307,6 +344,7 @@ int main(void)
 
     /* VLAN-unaware bridge: no VLAN command at all. */
     g = load(true, false);
+    observe_link(g, "wlan0", WLAN_INDEX, 0, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
     assert(signal_nl80211_sync(g) == 0 && queries == 1);
     mode_reply(NL80211_CMD_SET_INTERFACE, 0, NL80211_IFTYPE_AP, true);
     assert(signal_nl80211_handle(g));

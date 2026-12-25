@@ -410,13 +410,27 @@ static bool requirements_met(struct node *n)
     return true;
 }
 
-/* Wi-Fi bridge ports require AP mode before attachment, not carrier. */
+/* Kernel topology observations never re-arm activation. */
+bool graph_observe_link(struct node *n, unsigned int ifindex,
+                        unsigned int master_ifindex)
+{
+    bool changed = n->kernel_ifindex != ifindex ||
+                   n->kernel_master_ifindex != master_ifindex;
+    n->kernel_ifindex = ifindex;
+    n->kernel_master_ifindex = master_ifindex;
+    return changed;
+}
+
+/* An Ethernet port can be attached without carrier; lnmgr owns admin UP.
+ * For an externally managed AP, wait for AP mode AND hostapd's admin UP.
+ */
 static bool activation_ready(struct node *n)
 {
     if (n->kind != KIND_LINK_WIFI || !n->topo.is_bridge_port)
         return true;
     struct signal *mode = find_signal(n, "ap_mode");
-    return mode && mode->value;
+    struct signal *admin = find_signal(n, "admin_up");
+    return mode && mode->value && admin && admin->value;
 }
 
 static bool signals_met(struct node *n)

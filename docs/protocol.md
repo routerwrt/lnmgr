@@ -124,3 +124,31 @@ without success returns nonzero.
 
 Examples: `lnmgr wait wan`, `lnmgr wait wan carrier`,
 `lnmgr wait br-lan activated`.
+
+---
+
+## 10. Observed master membership
+
+STATUS (single node or all nodes), DUMP, SUBSCRIBE snapshots and
+SUBSCRIBE events may include runtime-only fields:
+
+- `master_ifindex`: actual kernel master interface index, or `0` for
+  an observed link with no master. `null` means the link has not been
+  observed or is absent (for a node with a configured master). Omitted
+  for unobserved nodes without a configured master.
+- `master_matches`: for a node with a configured master, whether the
+  observed master equals the configured master's observed ifindex.
+  `null` means the comparison is not yet possible because one of the
+  interfaces has not been observed. Omitted without a configured master.
+
+For example, after a manual detach with carrier still present:
+
+```json
+{ "type": "event", "id": "lan2", "state": "up", "master_ifindex": 0, "master_matches": false }
+```
+
+The existing graph state and WAIT conditions retain their meanings;
+master observations are not activation triggers or implicit readiness
+signals. Subscribers receive changed snapshots at graph evaluation
+boundaries (multiple kernel notifications in one batch can coalesce).
+The fields are never written to SAVE.

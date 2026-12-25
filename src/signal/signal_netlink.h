@@ -20,7 +20,11 @@ int  signal_netlink_fd(void);
 
 int signal_netlink_sync(struct graph *g);
 
-/* Handle one readable netlink event */
+/* Shared parser for complete RTM_NEWLINK / RTM_DELLINK observations. */
+struct nlmsghdr;
+bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh);
+
+/* Handle readable netlink events */
 bool signal_netlink_handle(struct graph *g);
 
 /* Close netlink socket */

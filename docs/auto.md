@@ -72,10 +72,12 @@ Manual actions such as:
 
 - `ip link set down`
 - `ip link set up`
+- `ip link set lan2 nomaster`
 
 do **not** reset auto-up state.
 
-lnmgr observes the new reality but does not re-assert intent.
+lnmgr observes the new reality but does not re-assert intent. Carrier
+changes and Wi-Fi mode changes also do not start a new device lifecycle.
 
 ---
 

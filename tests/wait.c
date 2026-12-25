@@ -156,6 +156,57 @@ int main(void)
     socket_close(-1, NULL);
     expect(pending, "");
     graph_destroy(g);
+    /* Topology changes can be observed independently of link readiness. */
+    g = graph_create();
+    assert(g);
+    struct node *br = graph_add_node(g, "br-lan", KIND_L2_BRIDGE);
+    struct node *port = graph_add_node(g, "lan2", KIND_LINK_ETHERNET);
+    assert(br && port);
+    br->enabled = port->enabled = true;
+    br->activated = port->activated = true;
+    br->state = port->state = NODE_ACTIVE;
+    br->present = port->present = true;
+    br->kernel_present = port->kernel_present = true;
+    port->topo.master = br;
+    assert(graph_observe_link(br, 10, 0));
+    assert(graph_observe_link(port, 3, 10));
+    assert(graph_set_signal(g, "lan2", "carrier", true));
+
+    watch = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"master_ifindex\": 10, \"master_matches\": true");
+    socket_notify_subscribers(g, true);
+    expect_pending(watch);
+
+    assert(graph_observe_link(port, 3, 0));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch,
+        "\"id\": \"lan2\", \"state\": \"up\", \"master_ifindex\": 0, \"master_matches\": false");
+    assert(port->activated && port->state == NODE_ACTIVE);
+    expect(request(g, "WAIT lan2 activated\n", SOCKET_CLOSE), ok);
+    assert(!graph_observe_link(port, 3, 0));
+    socket_notify_subscribers(g, true);
+    expect_pending(watch);
+
+    const char *commands[] = { "STATUS lan2\n", "STATUS\n", "DUMP\n" };
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        int fd = request(g, commands[i], SOCKET_CLOSE);
+        expect_line_contains(fd, "\"master_ifindex\": 0, \"master_matches\": false");
+        close(fd);
+    }
+
+    assert(graph_observe_link(port, 3, 77));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"master_ifindex\": 77, \"master_matches\": false");
+    assert(graph_observe_link(port, 3, 10));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"master_ifindex\": 10, \"master_matches\": true");
+
+    /* Removing the expected master invalidates the comparison. */
+    assert(graph_observe_link(br, 0, 0));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"master_ifindex\": 10, \"master_matches\": null");
+    close(watch);
+    graph_destroy(g);
     puts("wait protocol: OK");
     return 0;
 }

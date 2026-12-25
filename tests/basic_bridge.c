@@ -16,6 +16,7 @@
 
 #include "config.h"
 #include "graph.h"
+#include "link_observation.h"
 
 enum op { CREATE, BR_UP, LAN1_MASTER, LAN1_UP, LAN2_MASTER, LAN2_UP, SELF_100, LAN1_100, LAN1_200, LAN2_100, LAN2_200 };
 static enum op ops[16];
@@ -234,6 +235,8 @@ static struct graph *load_bridge(void)
 {
     count = 0;
     bridge_index = 0;
+    want_filtering = false;
+    existing_filtering = false;
     struct graph *g = graph_create();
     assert(g);
     assert(config_load_file(g, "examples/basic_bridge.json") == 0);
@@ -427,6 +430,56 @@ int main(void)
     assert(br->action_vid == 100 && !strcmp(br->action_operation, "vlan_add"));
     graph_destroy(g);
     fail_op = -1;
+
+    /* Master loss, replacement and reinstatement are observations only. */
+    g = load_bridge();
+    graph_evaluate(g);
+    lan1 = graph_find_node(g, "lan1");
+    assert(count == 6);
+    observe_link(g, "br-lan", 10, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    observe_link(g, "lan1", 2, 10, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(lan1->kernel_master_ifindex == 10 && lan1->activated && count == 6);
+
+    /* Ignore AF_BRIDGE VLAN notifications lacking IFLA_MASTER. */
+    assert(!observe_link(g, "lan1", 2, 0, IFF_UP, AF_BRIDGE, RTM_NEWLINK));
+    graph_evaluate(g);
+    assert(lan1->kernel_master_ifindex == 10 && count == 6);
+
+    /* Manual nomaster while otherwise up: no reattachment or demotion. */
+    assert(observe_link(g, "lan1", 2, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                        AF_UNSPEC, RTM_NEWLINK));
+    graph_evaluate(g);
+    assert(lan1->kernel_master_ifindex == 0 && lan1->activated &&
+           lan1->state == NODE_ACTIVE && count == 6);
+
+    /* Admin and carrier down/up do not reset activation even after nomaster. */
+    observe_link(g, "lan1", 2, 0, 0, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(lan1->activated && lan1->state == NODE_WAITING && count == 6);
+    observe_link(g, "lan1", 2, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(lan1->activated && lan1->state == NODE_ACTIVE && count == 6);
+
+    observe_link(g, "lan1", 2, 99, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(lan1->kernel_master_ifindex == 99 && count == 6);
+
+    /* Only a genuinely new device lifecycle re-arms auto-up. */
+    observe_link(g, "lan1", 2, 0, 0, AF_UNSPEC, RTM_DELLINK);
+    graph_evaluate(g);
+    assert(!lan1->activated && !lan1->present && count == 6);
+    observe_link(g, "lan1", 2, 0, 0, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(lan1->activated && count == 8 &&
+           ops[6] == LAN1_MASTER && ops[7] == LAN1_UP);
+    graph_evaluate(g);
+    assert(count == 8);
+    graph_destroy(g);
 
     reject_config("{\"id\":\"br-lan\",\"type\":\"bridge\","
                   "\"bridge\":{\"vlans\":[{\"vid\":100}]}}");

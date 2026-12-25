@@ -98,6 +98,8 @@ static bool clear_link_state(struct graph *g, const char *ifname)
         changed = true;
     }
 
+    changed |= graph_observe_link(n, 0, 0);
+
     /* ---- signals ---- */
     changed |= graph_set_signal(g, ifname, "carrier",  false);
     changed |= graph_set_signal(g, ifname, "admin_up", false);
@@ -110,13 +112,19 @@ static bool clear_link_state(struct graph *g, const char *ifname)
 
 static bool apply_link_state(struct graph *g,
                              const char *ifname,
-                             unsigned int flags)
+                             unsigned int flags,
+                             unsigned int ifindex,
+                             unsigned int master_ifindex)
 {
     bool changed = false;
 
     struct node *n = graph_find_node(g, ifname);
     if (!n)
         return false;
+
+    /* Same name, new ifindex: end the old physical lifecycle. */
+    if (n->kernel_ifindex && n->kernel_ifindex != ifindex)
+        changed |= clear_link_state(g, ifname);
 
     if (!n->kernel_present) {
         n->kernel_present = true;
@@ -128,6 +136,8 @@ static bool apply_link_state(struct graph *g,
         node_on_present(n);
         changed = true;
     }
+
+    changed |= graph_observe_link(n, ifindex, master_ifindex);
 
     /* ---- signals ---- */
     changed |= graph_set_signal(g, ifname, "carrier",
@@ -144,6 +154,50 @@ static bool apply_link_state(struct graph *g,
             !!(flags & IFF_RUNNING));
 
     return changed;
+}
+
+/* AF_BRIDGE VLAN notifications are not complete link observations. */
+bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
+{
+    if (nh->nlmsg_type != RTM_NEWLINK && nh->nlmsg_type != RTM_DELLINK)
+        return false;
+    if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
+        return false;
+
+    const struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    if (ifi->ifi_family != AF_UNSPEC || ifi->ifi_index <= 0)
+        return false;
+
+    const char *ifname = NULL;
+    unsigned int master = 0;
+    int attrlen = IFLA_PAYLOAD(nh);
+    for (struct rtattr *rta = IFLA_RTA(ifi); RTA_OK(rta, attrlen);
+         rta = RTA_NEXT(rta, attrlen)) {
+        switch (rta->rta_type & NLA_TYPE_MASK) {
+        case IFLA_IFNAME:
+            if (RTA_PAYLOAD(rta) && memchr(RTA_DATA(rta), 0, RTA_PAYLOAD(rta)))
+                ifname = RTA_DATA(rta);
+            break;
+        case IFLA_MASTER:
+            if (RTA_PAYLOAD(rta) != sizeof(master))
+                return false;
+            memcpy(&master, RTA_DATA(rta), sizeof(master));
+            break;
+        }
+    }
+
+    if (!ifname || attrlen)
+        return false;
+    if (nh->nlmsg_type == RTM_DELLINK) {
+        struct node *n = graph_find_node(g, ifname);
+        if (!n || (n->kernel_ifindex &&
+                   n->kernel_ifindex != (unsigned int)ifi->ifi_index))
+            return false;
+        return clear_link_state(g, ifname);
+    }
+
+    return apply_link_state(g, ifname, ifi->ifi_flags,
+                            (unsigned int)ifi->ifi_index, master);
 }
 
 /* ------------------------------------------------------------ */
@@ -231,24 +285,7 @@ int signal_netlink_sync(struct graph *g)
                 break;
             }
 
-            if (nh->nlmsg_type != RTM_NEWLINK)
-                continue;
-
-            struct ifinfomsg *ifi = NLMSG_DATA(nh);
-            int attrlen = nh->nlmsg_len - NLMSG_LENGTH(sizeof(*ifi));
-
-            const char *ifname = NULL;
-            for (struct rtattr *rta = IFLA_RTA(ifi);
-                 RTA_OK(rta, attrlen);
-                 rta = RTA_NEXT(rta, attrlen)) {
-                if (rta->rta_type == IFLA_IFNAME) {
-                    ifname = RTA_DATA(rta);
-                    break;
-                }
-            }
-
-            if (ifname)
-                apply_link_state(g, ifname, ifi->ifi_flags);
+            signal_netlink_apply(g, nh);
         }
     }
 
@@ -294,34 +331,7 @@ bool signal_netlink_handle(struct graph *g)
              NLMSG_OK(nh, len);
              nh = NLMSG_NEXT(nh, len)) {
 
-            if (nh->nlmsg_type != RTM_NEWLINK &&
-                nh->nlmsg_type != RTM_DELLINK)
-                continue;
-
-            struct ifinfomsg *ifi = NLMSG_DATA(nh);
-            int attrlen = nh->nlmsg_len - NLMSG_LENGTH(sizeof(*ifi));
-
-            const char *ifname = NULL;
-
-            for (struct rtattr *rta = IFLA_RTA(ifi);
-                 RTA_OK(rta, attrlen);
-                 rta = RTA_NEXT(rta, attrlen)) {
-
-                if (rta->rta_type == IFLA_IFNAME) {
-                    ifname = RTA_DATA(rta);
-                    break;
-                }
-            }
-
-            if (!ifname)
-                continue;
-
-            if (nh->nlmsg_type == RTM_DELLINK) {
-                changed |= clear_link_state(g, ifname);
-                continue;
-            }
-
-            changed |= apply_link_state(g, ifname, ifi->ifi_flags);
+            changed |= signal_netlink_apply(g, nh);
         }
     }
 

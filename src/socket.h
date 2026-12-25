@@ -25,6 +25,10 @@ struct node_state {
     char *id;                      /* node id */
     struct lnmgr_explain last;     /* last state/code seen */
 
+    unsigned int ifindex;
+    unsigned int master_ifindex;
+    unsigned int configured_master_ifindex;
+
     struct signal_state *signals;  /* NEW: per-subscriber signal snapshot */
 
     struct node_state *next;

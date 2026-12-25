@@ -71,6 +71,8 @@ struct node {
     bool                auto_up;
     bool present;        /* eligible for activation/materialization */
     bool kernel_present; /* observed RTNL interface presence */
+    unsigned int kernel_ifindex;
+    unsigned int kernel_master_ifindex; /* 0 = no master */
     bool auto_latched;   /* auto-up already attempted this lifecycle */
     bool                activated;
 
@@ -131,6 +133,10 @@ int graph_prepare(struct graph *g);
 bool graph_state_machine(struct graph *g);
 
 bool graph_evaluate(struct graph *g);
+
+/* Update observed topology from a full RTNL link observation. */
+bool graph_observe_link(struct node *n, unsigned int ifindex,
+                        unsigned int master_ifindex);
 
 struct explain graph_explain_node(struct graph *g, const char *id);
 

@@ -136,12 +136,13 @@ An existing wireless netdevice can be configured with type `wifi` and
 unchanged. See `examples/basic_wifi_bridge.json` and
 `examples/bridge_wifi.json`.
 
-A Wi-Fi bridge port has an implicit `ap_mode` activation gate. nl80211
-config multicast notifications and asynchronous GET_INTERFACE requests
-determine the interface type, without invoking iw. Existing APs are
+A Wi-Fi bridge port requires both `ap_mode` and `admin_up` before
+attachment. nl80211 config multicast notifications and asynchronous
+GET_INTERFACE requests determine the interface type, without invoking iw. Existing APs are
 discovered at startup; later mode changes and RTNL link events cause
-re-evaluation. A station-mode or unknown interface waits for AP mode,
-rather than failing an attempted bridge attachment. A bridge must have
+re-evaluation. A station-mode or unknown interface waits for AP mode;
+an AP that is administratively down waits for hostapd, rather than
+failing an attempted bridge attachment. A bridge must have
 activated, but need not have carrier before its AP port can join.
 
 hostapd owns AP configuration and admin UP/DOWN. lnmgr only attaches the
@@ -151,5 +152,30 @@ control, SSID configuration or credentials belong in the link graph.
 This milestone observes AP eligibility for configured Wi-Fi bridge ports;
 station connection/authorization signals, additional wireless modes
 (including four-address STA bridging), virtual interface creation and
-live mode-change detachment/reconciliation are future work. The nl80211
+proactive detachment when the mode changes are future work. The nl80211
 family must be available to establish AP eligibility.
+
+## Master membership observation
+
+RTNL link observations track the kernel ifindex and IFLA_MASTER
+independently of the configured topology. An absent IFLA_MASTER on a
+complete AF_UNSPEC link notification means no master. AF_BRIDGE VLAN
+notifications are not link observations.
+
+A master change is an observation, not an activation trigger. STATUS,
+DUMP and SUBSCRIBE expose the observed master and whether it matches the
+configured master, independently of operational readiness. SAVE continues
+to contain configuration only. A manually detached or moved port is left
+as the user configured it.
+
+Auto-up retains its one-shot-per-device-lifecycle semantics. Neither
+master loss, carrier loss, administrative down/up nor an AP mode change
+resets activation. A real device disappearance and subsequent reappearance
+(or a replacement with a different ifindex) follows the existing physical
+device lifecycle rules and can activate again. For Wi-Fi, that new
+activation still waits for AP mode and administrative UP.
+
+A hostapd restart that retains the same netdevice does not by itself
+establish a new lifecycle. If hostapd removes bridge membership, lnmgr
+reports it but does not restore it. Any future enforcement policy must be
+explicitly opted into and separate from the existing auto flag.

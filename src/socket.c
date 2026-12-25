@@ -238,6 +238,40 @@ static bool json_emit_action_error(int fd, const struct node *n)
            write_all(fd, "\"", 1);
 }
 
+/* Observed topology is independent of readiness, activation and SAVE. */
+static bool json_emit_master(int fd, const struct node *n)
+{
+    if (!n || (!n->kernel_ifindex && !n->topo.master))
+        return true;
+
+    if (n->kernel_ifindex) {
+        if (!fd_printf_nb(fd, ", \"master_ifindex\": %u", n->kernel_master_ifindex))
+            return false;
+    } else if (!fd_printf_nb(fd, ", \"master_ifindex\": null")) {
+        return false;
+    }
+
+    if (n->topo.master) {
+        unsigned int expected = n->topo.master->kernel_ifindex;
+        const char *matches = !n->kernel_ifindex || !expected ? "null" :
+            n->kernel_master_ifindex == expected ? "true" : "false";
+        return fd_printf_nb(fd, ", \"master_matches\": %s", matches);
+    }
+    return true;
+}
+
+static bool master_changed(struct node_state *ns, const struct node *n)
+{
+    unsigned int expected = n->topo.master ? n->topo.master->kernel_ifindex : 0;
+    bool changed = ns->ifindex != n->kernel_ifindex ||
+                   ns->master_ifindex != n->kernel_master_ifindex ||
+                   ns->configured_master_ifindex != expected;
+    ns->ifindex = n->kernel_ifindex;
+    ns->master_ifindex = n->kernel_master_ifindex;
+    ns->configured_master_ifindex = expected;
+    return changed;
+}
+
 static bool json_emit_signals_nb(int fd, struct node *n)
 {
     if (!n->signals)
@@ -367,7 +401,7 @@ static bool socket_send_event(int fd,
     
     struct node *n = graph_find_node(g, id);
     if (n) {
-        if (!json_emit_action_error(fd, n))
+        if (!json_emit_action_error(fd, n) || !json_emit_master(fd, n))
             return false;
         if (!json_emit_signals_nb(fd, n))
             return false;
@@ -418,6 +452,7 @@ static void notify_subscribers(struct graph *g, bool admin_up)
             }
 
             changed |= signals_changed(ns, n);
+            changed |= master_changed(ns, n);
 
             if (!changed)
                 continue;
@@ -508,7 +543,7 @@ static bool send_snapshot(int fd, struct subscriber *s, struct graph *g)
 
         /* signals and failure details */
         if (n) {
-            if (!json_emit_action_error(fd, n))
+            if (!json_emit_action_error(fd, n) || !json_emit_master(fd, n))
                 return false;
             if (!json_emit_signals_nb(fd, n))
                 return false;
@@ -536,6 +571,8 @@ static void subscriber_init_states(struct subscriber *s, struct graph *g)
 
         ns->id = strdup(n->id);
         ns->last = lnmgr_status_for_node(g, n, true /* admin_up placeholder */);
+        master_changed(ns, n);
+        signals_changed(ns, n);
 
         if (!tail)
             s->states = ns;
@@ -644,7 +681,8 @@ static bool reply_status_one(int fd, struct graph *g, const char *id)
         e.type))
         return false;
 
-    return json_emit_action_error(fd, graph_find_node(g, id)) &&
+    struct node *n = graph_find_node(g, id);
+    return json_emit_action_error(fd, n) && json_emit_master(fd, n) &&
            fd_printf_nb(fd, " }\n");
 }
 
@@ -676,7 +714,8 @@ static bool reply_status_all(int fd, struct graph *g)
             code ? code : "",
             code ? "\"" : ""))
             return false;
-        if (!json_emit_action_error(fd, n) || !fd_printf_nb(fd, " }"))
+        if (!json_emit_action_error(fd, n) || !json_emit_master(fd, n) ||
+            !fd_printf_nb(fd, " }"))
             return false;
 
         n = n->next;
@@ -743,7 +782,7 @@ static bool reply_dump(int fd, struct graph *g)
             (n->actions && n->actions->deactivate) ? "true" : "false"))
             return false;
 
-        if (!fd_printf_nb(fd, " }"))
+        if (!json_emit_master(fd, n) || !fd_printf_nb(fd, " }"))
             return false;
 
         n = n->next;
