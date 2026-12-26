@@ -57,6 +57,7 @@ struct ip_address;
 struct ip_route;
 struct observed_address;
 struct observed_route;
+struct observed_vrf;
 struct bond_observation;
 struct macipvlan_observation;
 
@@ -105,6 +106,9 @@ struct node {
     bool route_known;
     uint32_t route_epoch, route_revision;
     uint32_t default4_revision, default6_revision;
+    uint32_t default_epoch; /* VRF context observation gaps */
+    uint32_t vrf_ifindex, vrf_table; /* actual VRF, zero if none/unknown */
+    bool vrf_context_unknown, vrf_member_hint, vrf_self_hint;
     uint32_t intent_revision; /* successful runtime REPLACE */
     bool bond_prepared;  /* configured bond pending bridge attachment */
     bool auto_latched;   /* auto-up already attempted this lifecycle */
@@ -137,6 +141,8 @@ struct node {
 struct graph {
     struct node *nodes;
     bool route_incomplete, route_resync, route_dumping;
+    struct observed_vrf *observed_vrfs;
+    bool vrf_cache_complete, vrf_cache_incomplete;
     bool address_incomplete; /* allocation failure during address observation */
     bool prepared; /* startup graph passed structural validation */
 };

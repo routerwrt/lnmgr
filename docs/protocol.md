@@ -118,8 +118,8 @@ names, not implicit requirements or discovered observations.
 | `carrier` / `no_carrier` | Observed carrier flag is set / clear |
 | `ipv4` / `no_ipv4` | At least one / no usable global-scope IPv4 address |
 | `ipv6` / `no_ipv6` | At least one / no usable global-scope IPv6 address |
-| `default4` / `no_default4` | At least one / no observed ordinary IPv4 default route in the main table on this node |
-| `default6` / `no_default6` | At least one / no observed ordinary IPv6 default route in the main table on this node |
+| `default4` / `no_default4` | At least one / no observed ordinary IPv4 default route in the selected routing table on this node |
+| `default6` / `no_default6` | At least one / no observed ordinary IPv6 default route in the selected routing table on this node |
 | any other signal name | Corresponding observed node signal is true (e.g. running, ap_mode, associated) |
 
 Level conditions return immediately if already satisfied. Unknown observations
@@ -137,8 +137,8 @@ Address readiness and its negation require a complete address view.
 | `master_changed` | Actual kernel master ifindex changed on an existing netdevice |
 | `ipv4_changed` | Observed IPv4 address/prefix set changed |
 | `ipv6_changed` | Observed IPv6 address/prefix set changed |
-| `default4_changed` | Observed main-table IPv4 default-route set changed |
-| `default6_changed` | Observed main-table IPv6 default-route set changed |
+| `default4_changed` | Observed selected-table IPv4 default-route set changed |
+| `default6_changed` | Observed selected-table IPv6 default-route set changed |
 | `routes_changed` | Observed route set on the node changed (both families, all observed tables) |
 | `state_changed` | Reported graph state (e.g. waiting/up/failed) changed |
 
@@ -678,7 +678,20 @@ route types (local, blackhole, etc.) and cloned routes are not observed
 in this version. Route lifetimes, offload flags and MTU are not tracked.
 
 The read-only signals `default4` and `default6` reflect the presence
-of at least one such default route on the node in table main only.
+of at least one such default route on the node in its selected table:
+the observed VRF's table for a VRF or its direct member, otherwise main.
+These predicates remain per-output-interface, not per routing domain.
+For instance, a default via a VRF member satisfies that member's predicate,
+not the VRF master's predicate. All observed tables remain in `routes`.
+
+STATUS and WATCH include `"vrf": {"table": 1000}` for an actual VRF and
+`"vrf": {"table": 1000, "master_ifindex": 15}` for a direct member;
+the master need not belong to the configured graph. A known VRF with
+an unknown table reports `table: null`; configured VRF nodes and
+members without observed attachment report `vrf: null`. A passive
+non-VRF node with no VRF attachment omits the field. An unresolved
+routing context makes the default signals unknown, without hiding
+the observed route list.
 They do not require admin-up, carrier, an address or successful
 activation, and do not test gateway reachability or predict the FIB
 lookup result. They cannot be supplied as configured or custom signals.
@@ -693,10 +706,12 @@ observation cycle; sustained churn leaves the view unknown until a
 later kernel event permits a complete snapshot.
 
 `WAIT default4/default6` and their negative `no_default4/no_default6`
-forms require a known route observation. `default4_changed` and
-`default6_changed` compare the respective observed main-table default
+forms require known route and VRF context observations. `default4_changed` and
+`default6_changed` compare the respective observed selected-table default
 sets, including gateway, metric, table, protocol, scope, preferred
-source and onlink. `routes_changed` wakes on changes in any supported route on
+source and onlink. A known change of selected table changes the default
+set if either table has a default for that family. Unknown intervals
+establish a fresh baseline. `routes_changed` wakes on changes in any supported route on
 that node, regardless of origin or address family. Identical route
 renewals do not emit changes. A first complete observation establishes
 a baseline; changes are evaluated at event-batch boundaries, not replayed.

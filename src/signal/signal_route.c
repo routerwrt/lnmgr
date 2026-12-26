@@ -14,17 +14,62 @@ int signal_route_family(const char *name)
     return AF_UNSPEC;
 }
 
-static bool is_default(const struct observed_route *r)
+static uint32_t default_table(const struct node *n)
 {
-    return r->route.table == RT_TABLE_MAIN && !r->route.dst.prefixlen;
+    return n->vrf_context_unknown ? 0 : n->vrf_table ? n->vrf_table : RT_TABLE_MAIN;
+}
+
+static bool is_default(const struct node *n, const struct observed_route *r)
+{
+    uint32_t table = default_table(n);
+    return table && r->route.table == table && !r->route.dst.prefixlen;
+}
+
+bool signal_route_default_known(const struct node *n)
+{
+    return n->route_known && !n->vrf_context_unknown;
+}
+
+/* On known table changes, a default set may change without a route
+ * notification. The selected table is part of each route's identity.
+ * Unknown intervals establish a new baseline, never a false change. */
+bool signal_route_set_vrf(struct node *n, uint32_t ifindex,
+                          uint32_t table, bool unknown)
+{
+    if (n->vrf_ifindex == ifindex && n->vrf_table == table &&
+        n->vrf_context_unknown == unknown)
+        return false;
+    uint32_t previous = default_table(n);
+    bool old_unknown = n->vrf_context_unknown;
+    n->vrf_ifindex = ifindex;
+    n->vrf_table = table;
+    n->vrf_context_unknown = unknown;
+    uint32_t next = default_table(n);
+    if (unknown != old_unknown) {
+        n->default_epoch++;
+    } else if (previous != next && !unknown) {
+        bool v4 = false, v6 = false;
+        for (const struct observed_route *r = n->observed_routes; r; r = r->next)
+            if (!r->route.dst.prefixlen &&
+                (r->route.table == previous || r->route.table == next)) {
+                if (r->route.dst.family == AF_INET)
+                    v4 = true;
+                else if (r->route.dst.family == AF_INET6)
+                    v6 = true;
+            }
+        n->default4_revision += v4;
+        n->default6_revision += v6;
+    }
+    n->link_attr_revision++;
+    return true;
 }
 
 bool signal_route_default(const struct node *n, int family)
 {
-    if (!n->route_known || !n->kernel_present)
+    if (!signal_route_default_known(n) || !n->kernel_present)
         return false;
     for (const struct observed_route *r = n->observed_routes; r; r = r->next)
-        if (is_default(r) && r->route.dst.family == family)
+        if (is_default(n, r) && r->route.dst.family == family)
             return true;
     return false;
 }
@@ -32,7 +77,7 @@ bool signal_route_default(const struct node *n, int family)
 static void route_changed(struct node *n, const struct observed_route *r)
 {
     n->route_revision++;
-    if (is_default(r)) {
+    if (is_default(n, r)) {
         if (r->route.dst.family == AF_INET)
             n->default4_revision++;
         else

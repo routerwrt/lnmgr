@@ -15,6 +15,7 @@
 #include "kernel/kernel_bond.h"
 #include "bond_message.h"
 #include "macipvlan_message.h"
+#include "vrf_message.h"
 #include "kernel/kernel_macipvlan.h"
 
 static union { struct nlmsghdr align; char bytes[2048]; } queue;
@@ -81,7 +82,17 @@ static void finish(struct nlmsghdr *nh)
     assert(queued <= sizeof(queue.bytes));
 }
 
-static bool bond_dump, bond_query_error, ipvlan_dump;
+static bool bond_dump, bond_query_error, ipvlan_dump, vrf_dump;
+static uint32_t vrf_table = 1000;
+
+static void queue_vrf(uint32_t seq, const char *ifname, uint32_t index,
+                      uint32_t master, const char *kind, const char *slave,
+                      uint32_t table)
+{
+    struct nlmsghdr *nh = message(RTM_NEWLINK, seq, sizeof(struct ifinfomsg));
+    vrf_test_message(nh, ifname, index, master, kind, slave, table);
+    finish(nh);
+}
 static uint16_t ipvlan_mode = IPVLAN_MODE_L2, ipvlan_flags;
 
 static void queue_ipvlan(uint32_t seq, const char *ifname, unsigned int index)
@@ -126,6 +137,11 @@ static uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
 
 static void queue_link(uint32_t seq)
 {
+    if (vrf_dump) {
+        queue_vrf(seq, name, 2, 99, NULL, "vrf", 0);
+        queue_vrf(seq, "external-vrf", 99, 0, "vrf", NULL, vrf_table);
+        return;
+    }
     if (ipvlan_dump) {
         queue_ipvlan(seq, name, 2);
         return;
@@ -208,8 +224,8 @@ ssize_t __wrap_send(int fd, const void *buf, size_t len, int flags)
                 route(RTM_NEWROUTE, nh->nlmsg_seq, AF_INET, "192.0.2.200", RT_TABLE_MAIN, 900);
                 interleaved_delete = false;
             }
-            route(RTM_NEWROUTE, nh->nlmsg_seq, AF_INET, gateway, RT_TABLE_MAIN, 100);
-            route(RTM_NEWROUTE, nh->nlmsg_seq, AF_INET6, "fe80::1", RT_TABLE_MAIN, 1024);
+            route(RTM_NEWROUTE, nh->nlmsg_seq, AF_INET, gateway, vrf_dump ? vrf_table : RT_TABLE_MAIN, 100);
+            route(RTM_NEWROUTE, nh->nlmsg_seq, AF_INET6, "fe80::1", vrf_dump ? vrf_table : RT_TABLE_MAIN, 1024);
         }
     }
     struct nlmsghdr *done = message(NLMSG_DONE, nh->nlmsg_seq, sizeof(int));
@@ -473,5 +489,45 @@ int main(void)
     close(pair[1]);
     graph_destroy(g);
     puts("RTNL macvlan/ipvlan snapshot and shared port observation: OK");
+    /* Untracked VRFs resolve even when their member precedes them in
+     * the link dump. No extra targeted read or full dump on live updates. */
+    g = graph_create();
+    assert(g);
+    name = "vrf-port";
+    struct node *port = graph_add_node(g, name, KIND_LINK_ETHERNET);
+    assert(port);
+    port->enabled = true;
+    missing = ipvlan_dump = false;
+    vrf_dump = true;
+    assert(signal_netlink_fd() >= 0);
+    assert(!signal_netlink_sync(g));
+    assert(g->vrf_cache_complete && port->vrf_ifindex == 99 &&
+           port->vrf_table == 1000 && signal_route_default(port, AF_INET) &&
+           signal_route_default(port, AF_INET6));
+    full_gets = getlinks;
+    address_gets = getaddrs;
+    route_gets = getroutes;
+    /* A detached member selects main, not the configured or previous VRF. */
+    queue_vrf(0, name, 2, 0, NULL, NULL, 0);
+    assert(signal_netlink_handle(g, &link_activity));
+    assert(!port->vrf_ifindex && !signal_route_default(port, AF_INET));
+    queue_vrf(0, name, 2, 99, NULL, "vrf", 0);
+    assert(signal_netlink_handle(g, &link_activity));
+    assert(port->vrf_table == 1000 && signal_route_default(port, AF_INET));
+    queue_vrf(0, "external-vrf", 99, 0, "vrf", NULL, 1000);
+    assert(!signal_netlink_handle(g, &link_activity));
+    assert(getlinks == full_gets && getaddrs == address_gets && getroutes == route_gets);
+    lost = true;
+    vrf_table = 2000;
+    assert(signal_netlink_handle(g, &link_activity));
+    assert(port->vrf_table == 2000 && signal_route_default(port, AF_INET) &&
+           signal_route_default(port, AF_INET6));
+    missing = true;
+    assert(!signal_netlink_sync(g));
+    assert(!g->observed_vrfs && !port->kernel_present && !port->vrf_ifindex);
+    signal_netlink_close();
+    close(pair[1]);
+    graph_destroy(g);
+    puts("RTNL VRF snapshot and recovery: OK");
     return 0;
 }

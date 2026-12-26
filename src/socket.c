@@ -254,8 +254,11 @@ static int wait_condition(struct graph *g, const char *id,
     else if (!strcmp(condition, "no_default6") || !strcmp(condition, "default6_changed"))
         route_family = AF_INET6;
     if (route_family != AF_UNSPEC || !strcmp(condition, "routes_changed")) {
-        now.known = n->route_known;
+        now.known = route_family == AF_UNSPEC ? n->route_known :
+                    signal_route_default_known(n);
         now.epoch = n->route_epoch;
+        if (route_family != AF_UNSPEC)
+            now.lifecycle = n->default_epoch;
         change = !strcmp(condition, "default4_changed") ||
                  !strcmp(condition, "default6_changed") ||
                  !strcmp(condition, "routes_changed");
@@ -666,6 +669,28 @@ static bool json_emit_macipvlan(int fd, const struct node *n)
     return write_all(fd, " }", 2);
 }
 
+static bool json_emit_vrf(int fd, const struct node *n)
+{
+    bool relevant = n->vrf_ifindex || n->kind == KIND_L3_VRF ||
+                    (n->topo.master && n->topo.master->kind == KIND_L3_VRF);
+    if (!relevant)
+        return true;
+    if (!link_attrs_visible(n) || !n->vrf_ifindex)
+        return fd_printf_nb(fd, ", \"vrf\": null");
+    if (!fd_printf_nb(fd, ", \"vrf\": { \"table\": "))
+        return false;
+    if (n->vrf_context_unknown || !n->vrf_table) {
+        if (!write_all(fd, "null", 4))
+            return false;
+    } else if (!fd_printf_nb(fd, "%u", n->vrf_table)) {
+        return false;
+    }
+    if (n->vrf_ifindex != n->kernel_ifindex &&
+        !fd_printf_nb(fd, ", \"master_ifindex\": %u", n->vrf_ifindex))
+        return false;
+    return write_all(fd, " }", 2);
+}
+
 static bool readiness_changed(struct node_state *ns, const struct node *n)
 {
     bool visible = link_attrs_visible(n);
@@ -717,8 +742,8 @@ static bool json_emit_signals_nb(int fd, struct node *n)
                       first ? "" : ", ",
                       signal_address_ready(n, AF_INET) ? "true" : "false",
                       signal_address_ready(n, AF_INET6) ? "true" : "false",
-                      !n->route_known ? "null" : signal_route_default(n, AF_INET) ? "true" : "false",
-                      !n->route_known ? "null" : signal_route_default(n, AF_INET6) ? "true" : "false");
+                      !signal_route_default_known(n) ? "null" : signal_route_default(n, AF_INET) ? "true" : "false",
+                      !signal_route_default_known(n) ? "null" : signal_route_default(n, AF_INET6) ? "true" : "false");
 }
 
 static bool json_emit_addresses(int fd, const struct node *n)
@@ -880,7 +905,7 @@ static bool json_emit_node_status(int fd, struct node *n,
     return json_emit_action_error(fd, n) && json_emit_master(fd, n) &&
            json_emit_signals_nb(fd, n) && json_emit_addresses(fd, n) &&
            json_emit_routes(fd, n) && json_emit_link_attrs(fd, n) &&
-           json_emit_bond(fd, n) && json_emit_macipvlan(fd, n);
+           json_emit_bond(fd, n) && json_emit_macipvlan(fd, n) && json_emit_vrf(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,

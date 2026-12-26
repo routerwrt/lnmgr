@@ -38,6 +38,42 @@ static struct rtattr *find_attr(struct rtattr *a, int len, unsigned int type)
     return NULL;
 }
 
+int kernel_vrf_parse_linkinfo(const struct rtattr *info,
+                              struct vrf_link_info *obs)
+{
+    *obs = (struct vrf_link_info){0};
+    const struct rtattr *data = NULL;
+    int len = RTA_PAYLOAD(info);
+    for (struct rtattr *a = RTA_DATA(info); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+        switch (a->rta_type & NLA_TYPE_MASK) {
+        case IFLA_INFO_KIND:
+            obs->is_vrf = RTA_PAYLOAD(a) == sizeof("vrf") &&
+                          !memcmp(RTA_DATA(a), "vrf", sizeof("vrf"));
+            break;
+        case IFLA_INFO_SLAVE_KIND:
+            obs->slave_kind_known = true;
+            obs->vrf_slave = RTA_PAYLOAD(a) == sizeof("vrf") &&
+                             !memcmp(RTA_DATA(a), "vrf", sizeof("vrf"));
+            break;
+        case IFLA_INFO_DATA:
+            data = a;
+            break;
+        }
+    }
+    if (len)
+        return -EPROTO;
+    if (!obs->is_vrf || !data)
+        return 0;
+    len = RTA_PAYLOAD(data);
+    for (struct rtattr *a = RTA_DATA(data); RTA_OK(a, len); a = RTA_NEXT(a, len))
+        if ((a->rta_type & NLA_TYPE_MASK) == IFLA_VRF_TABLE) {
+            if (RTA_PAYLOAD(a) != sizeof(obs->table))
+                return -EPROTO;
+            memcpy(&obs->table, RTA_DATA(a), sizeof(obs->table));
+        }
+    return len ? -EPROTO : 0;
+}
+
 static int vrf_matches(int index, uint32_t table)
 {
     union { struct nlmsghdr align; char buf[8192]; } reply;
@@ -47,22 +83,15 @@ static int vrf_matches(int index, uint32_t table)
     struct nlmsghdr *nh = (void *)reply.buf;
     struct ifinfomsg *ifi = NLMSG_DATA(nh);
     struct rtattr *info = find_attr(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINKINFO);
+    struct vrf_link_info obs;
     if (!info)
         return -EINVAL;
-    struct rtattr *kind = find_attr(RTA_DATA(info), RTA_PAYLOAD(info), IFLA_INFO_KIND);
-    if (!kind || RTA_PAYLOAD(kind) != sizeof("vrf") ||
-        memcmp(RTA_DATA(kind), "vrf", sizeof("vrf")))
+    ret = kernel_vrf_parse_linkinfo(info, &obs);
+    if (ret)
+        return ret;
+    if (!obs.is_vrf)
         return -EINVAL;
-    struct rtattr *data = find_attr(RTA_DATA(info), RTA_PAYLOAD(info), IFLA_INFO_DATA);
-    struct rtattr *attr = data ?
-        find_attr(RTA_DATA(data), RTA_PAYLOAD(data), IFLA_VRF_TABLE) : NULL;
-    if (!attr)
-        return -EOPNOTSUPP;
-    uint32_t current;
-    if (RTA_PAYLOAD(attr) != sizeof(current))
-        return -EPROTO;
-    memcpy(&current, RTA_DATA(attr), sizeof(current));
-    return current == table ? 0 : -EOPNOTSUPP;
+    return obs.table == table ? 0 : -EOPNOTSUPP;
 }
 
 int kernel_vrf_create(const char *name, uint32_t table)

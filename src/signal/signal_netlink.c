@@ -17,6 +17,8 @@
 #include "node.h"
 #include "signal_address.h"
 #include "signal_route.h"
+#include "signal_vrf.h"
+#include "kernel/kernel_vrf.h"
 #include "kernel/kernel_bond.h"
 #include "kernel/kernel_macipvlan.h"
 
@@ -123,6 +125,7 @@ static bool clear_link_state(struct graph *g, const char *ifname)
     changed |= signal_route_clear(n);
     n->link_seen = false;
     changed |= graph_observe_link(n, 0, 0);
+    changed |= signal_vrf_absent(n);
 
     /* ---- signals ---- */
     changed |= graph_set_signal(g, ifname, "carrier",  false);
@@ -217,7 +220,8 @@ static bool apply_link_state(struct graph *g,
                              unsigned int master_ifindex,
                              const struct link_attrs *attrs,
                              struct bond_observation *bond,
-                             const struct macipvlan_observation *macipvlan)
+                             const struct macipvlan_observation *macipvlan,
+                             const struct vrf_link_info *vrf)
 {
     bool changed = false;
 
@@ -251,7 +255,11 @@ static bool apply_link_state(struct graph *g,
         changed = true;
     }
 
+    bool vrf_hint = vrf->vrf_slave || (!vrf->slave_kind_known &&
+                    master_ifindex && n->kernel_master_ifindex == master_ifindex &&
+                    n->vrf_member_hint);
     changed |= graph_observe_link(n, ifindex, master_ifindex);
+    changed |= signal_vrf_member(g, n, vrf->is_vrf, vrf_hint);
     changed |= graph_observe_link_attrs(n, attrs);
     kernel_bond_resolve_active(bond);
     changed |= graph_observe_bond(n, bond);
@@ -297,6 +305,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     struct link_attrs attrs = {0};
     struct bond_observation bond = {0};
     struct macipvlan_observation macipvlan = {0};
+    struct vrf_link_info vrf = {0};
     int attrlen = IFLA_PAYLOAD(nh);
     for (struct rtattr *rta = IFLA_RTA(ifi); RTA_OK(rta, attrlen);
          rta = RTA_NEXT(rta, attrlen)) {
@@ -323,6 +332,12 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
                 (kernel_bond_parse_linkinfo(rta, &bond) ||
                  kernel_macipvlan_parse_linkinfo(rta, &macipvlan)))
                 return false;
+            if (nh->nlmsg_type == RTM_NEWLINK &&
+                kernel_vrf_parse_linkinfo(rta, &vrf)) {
+                vrf.table = 0;
+                g->vrf_cache_complete = false;
+                g->vrf_cache_incomplete = true;
+            }
             break;
         default:
             if (nh->nlmsg_type == RTM_NEWLINK &&
@@ -344,18 +359,20 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
                           old->kernel_master_ifindex : 0);
     }
     if (nh->nlmsg_type == RTM_DELLINK) {
+        bool changed = signal_vrf_apply(g, (unsigned int)ifi->ifi_index, NULL);
         struct node *n = graph_find_node(g, ifname);
         if (!n || (n->kernel_ifindex &&
                    n->kernel_ifindex != (unsigned int)ifi->ifi_index))
-            return false;
-        return clear_link_state(g, ifname);
+            return changed;
+        return clear_link_state(g, ifname) || changed;
     }
 
     if (!remote_lower)
         macipvlan.parent_ifindex = lower;
-    bool changed = apply_link_state(g, ifname, ifi->ifi_flags,
-                                    (unsigned int)ifi->ifi_index, master,
-                                    &attrs, &bond, &macipvlan);
+    bool changed = signal_vrf_apply(g, (unsigned int)ifi->ifi_index, &vrf);
+    changed |= apply_link_state(g, ifname, ifi->ifi_flags,
+                                (unsigned int)ifi->ifi_index, master,
+                                &attrs, &bond, &macipvlan, &vrf);
     changed |= observe_ipvlan_siblings(g, (unsigned int)ifi->ifi_index, &macipvlan);
     return changed;
 }
@@ -555,6 +572,7 @@ static int sync_observations(struct graph *g)
 /* Observations across lost notifications cannot establish a change. */
 void signal_netlink_invalidate(struct graph *g)
 {
+    signal_vrf_invalidate(g);
     for (struct node *n = g->nodes; n; n = n->next) {
         n->link_known = n->address_known = false;
         n->link_epoch++;
@@ -574,6 +592,7 @@ int signal_netlink_sync(struct graph *g)
     for (unsigned int attempt = 0; ; attempt++) {
         for (struct node *n = g->nodes; n; n = n->next)
             n->link_seen = false;
+        signal_vrf_dump_begin(g);
         ret = receive_dump(g, RTM_GETLINK);
         if (ret == 0 || errno != EINTR || attempt)
             break;
@@ -593,6 +612,7 @@ int signal_netlink_sync(struct graph *g)
             clear_link_state(g, n->id);
         n->link_known = true;
     }
+    signal_vrf_dump_end(g, true);
     address_sync_needed = route_sync_needed = true;
     ret = sync_observations(g);
     refresh_bonds(g);

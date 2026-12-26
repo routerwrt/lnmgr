@@ -21,6 +21,8 @@
 #include "kernel/kernel_bond.h"
 #include "bond_message.h"
 #include "macipvlan_message.h"
+#include "vrf_message.h"
+#include "signal/signal_vrf.h"
 #include "kernel/kernel_macipvlan.h"
 
 /* Deterministically exercise the kernel credential gate, even when the
@@ -1378,6 +1380,120 @@ static void test_route_observation(void)
     puts("route observation and wait: OK");
 }
 
+static bool observe_vrf(struct graph *g, const char *name, uint32_t index,
+                        uint32_t master, const char *kind, const char *slave,
+                        uint32_t table)
+{
+    union { struct nlmsghdr nh; char buf[512]; } msg = {0};
+    vrf_test_message(&msg.nh, name, index, master, kind, slave, table);
+    return signal_netlink_apply(g, &msg.nh);
+}
+
+static void test_vrf_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && graph_prepare(g) == 0);
+    assert(!config_add_node_json(g, "{\"id\":\"blue\",\"type\":\"vrf\","
+           "\"auto\":false,\"enabled\":true,\"vrf\":{\"table\":1000}}"));
+    assert(!config_add_node_json(g, "{\"id\":\"port\",\"type\":\"ethernet\","
+           "\"auto\":false,\"enabled\":true,\"master\":\"blue\"}"));
+    struct node *n = graph_find_node(g, "port");
+    assert(n);
+    /* Member arrives before its VRF, with routes in several tables. */
+    assert(observe_vrf(g, "port", 2, 15, NULL, "vrf", 0));
+    signal_route_dump_begin(g);
+    assert(observe_route(g, RTM_NEWROUTE, AF_INET, 2, "0.0.0.0/0", NULL, 254, 100, true));
+    assert(observe_route(g, RTM_NEWROUTE, AF_INET, 2, "0.0.0.0/0", NULL, 1000, 100, true));
+    assert(observe_route(g, RTM_NEWROUTE, AF_INET6, 2, "::/0", NULL, 2000, 100, true));
+    assert(signal_route_dump_end(g, true));
+    int watch = request(g, "SUBSCRIBE port\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"vrf\": { \"table\": null, \"master_ifindex\": 15 }");
+    int d4 = request(g, "WAIT port default4\n", SOCKET_KEEP);
+    int no6 = request(g, "WAIT port no_default6\n", SOCKET_KEEP);
+    int c4 = request(g, "WAIT port default4_changed\n", SOCKET_KEEP);
+    int c6 = request(g, "WAIT port default6_changed\n", SOCKET_KEEP);
+    socket_notify_subscribers(g, true);
+    expect_pending(d4); expect_pending(no6); expect_pending(c4); expect_pending(c6);
+    assert(observe_vrf(g, "blue", 15, 0, "vrf", NULL, 1000));
+    socket_notify_subscribers(g, true);
+    expect(d4, ok); expect(no6, ok);
+    expect_pending(c4); expect_pending(c6);
+    expect_line_contains(watch, "\"vrf\": { \"table\": 1000, \"master_ifindex\": 15 }");
+    int status = request(g, "STATUS blue\n", SOCKET_CLOSE);
+    expect_line_contains(status, "\"vrf\": { \"table\": 1000 }");
+    close(status);
+    assert(!observe_vrf(g, "blue", 15, 0, "vrf", NULL, 1000));
+    socket_notify_subscribers(g, true);
+    expect_pending(watch);
+
+    assert(observe_route(g, RTM_NEWROUTE, AF_INET6, 2, "::/0", NULL, 1000, 100, false));
+    socket_notify_subscribers(g, true);
+    expect(c6, ok); expect_pending(c4);
+    expect_line_contains(watch, "\"default6\": true");
+    assert(observe_route(g, RTM_NEWROUTE, AF_INET, 2, "0.0.0.0/0", NULL, 254, 200, false));
+    socket_notify_subscribers(g, true);
+    expect_pending(c4);
+    expect_line_contains(watch, "\"metric\": 200");
+    assert(observe_route(g, RTM_NEWROUTE, AF_INET, 2, "0.0.0.0/0", NULL, 1000, 200, false));
+    socket_notify_subscribers(g, true);
+    expect(c4, ok);
+    expect_line_contains(watch, "\"table\": 1000");
+
+    /* External master's actual table wins over the configured master. */
+    observe_vrf(g, "red", 16, 0, "vrf", NULL, 2000);
+    c4 = request(g, "WAIT port default4_changed\n", SOCKET_KEEP);
+    c6 = request(g, "WAIT port default6_changed\n", SOCKET_KEEP);
+    assert(observe_vrf(g, "port", 2, 16, NULL, "vrf", 0));
+    socket_notify_subscribers(g, true);
+    expect(c4, ok); expect(c6, ok);
+    expect_line_contains(watch, "\"vrf\": { \"table\": 2000, \"master_ifindex\": 16 }");
+    assert(!signal_route_default(n, AF_INET) && signal_route_default(n, AF_INET6));
+    expect(request(g, "WAIT port no_default4\n", SOCKET_CLOSE), ok);
+
+    /* Lost master information is unknown, not an absent default. */
+    c6 = request(g, "WAIT port default6_changed\n", SOCKET_KEEP);
+    assert(observe_link(g, "red", 16, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"default4\": null, \"default6\": null");
+    no6 = request(g, "WAIT port no_default6\n", SOCKET_KEEP);
+    expect_pending(no6); expect_pending(c6);
+    assert(observe_vrf(g, "port", 2, 0, NULL, NULL, 0));
+    socket_notify_subscribers(g, true);
+    expect(no6, ok); expect_pending(c6);
+    expect_line_contains(watch, "\"vrf\": null");
+    assert(signal_route_default(n, AF_INET) && !signal_route_default(n, AF_INET6));
+
+    /* A bridge/bond member does not inherit the L3 domain of its master.
+     * A VRF not configured as such is nevertheless recognized by kind. */
+    signal_vrf_dump_end(g, true);
+    struct node *bridge = graph_add_node(g, "br-test", KIND_L2_BRIDGE);
+    struct node *leaf = graph_add_node(g, "leaf", KIND_LINK_ETHERNET);
+    struct node *generic = graph_add_node(g, "external", KIND_LINK_GENERIC);
+    assert(bridge && leaf && generic);
+    assert(observe_vrf(g, "external", 17, 0, "vrf", NULL, 3000));
+    assert(observe_vrf(g, "br-test", 18, 17, "bridge", "vrf", 0));
+    assert(observe_vrf(g, "leaf", 19, 18, NULL, "bridge", 0));
+    assert(generic->vrf_table == 3000 && bridge->vrf_table == 3000);
+    assert(!leaf->vrf_ifindex && !leaf->vrf_context_unknown);
+    assert(observe_vrf(g, "external", 17, 0, "vrf", NULL, 0));
+    assert(generic->vrf_context_unknown && bridge->vrf_context_unknown);
+    assert(!leaf->vrf_context_unknown);
+
+    /* SAVE records configuration only, even after manual moves. */
+    status = request(g, "SAVE\n", SOCKET_MUTATE);
+    char saved[2048] = {0};
+    assert(read(status, saved, sizeof(saved) - 1) > 0);
+    assert(strstr(saved, "\"master\": \"blue\"") && strstr(saved, "\"table\": 1000"));
+    assert(!strstr(saved, "2000") && !strstr(saved, "default4") && !strstr(saved, "master_ifindex"));
+    close(status);
+    assert(!n->activated);
+    close(c6);
+    close(watch);
+    assert(reap_disconnected() == 2);
+    graph_destroy(g);
+    puts("VRF membership and default-route wait: OK");
+}
+
 static void test_signal_intent(void)
 {
     struct graph *g = graph_create();
@@ -2271,6 +2387,7 @@ int main(void)
     test_bond_observation();
     test_macipvlan_observation();
     test_route_observation();
+    test_vrf_observation();
     test_external_netdevs();
     test_signal_intent();
     test_signal_protocol();

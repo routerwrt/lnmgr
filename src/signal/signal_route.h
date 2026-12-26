@@ -20,4 +20,7 @@ bool signal_route_clear(struct node *n);
 void signal_route_dump_begin(struct graph *g);
 bool signal_route_dump_end(struct graph *g, bool complete);
 bool signal_route_default(const struct node *n, int family);
+bool signal_route_default_known(const struct node *n);
+bool signal_route_set_vrf(struct node *n, uint32_t ifindex,
+                          uint32_t table, bool unknown);
 int signal_route_family(const char *name);

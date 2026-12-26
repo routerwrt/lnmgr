@@ -16,7 +16,7 @@ for external producers: only the kernel observers may update them.
 ## Read-only observations
 
 - `ipv4`, `ipv6`: usable local addresses
-- `default4`, `default6`: ordinary unicast default routes in the main table
+- `default4`, `default6`: ordinary unicast default routes in the actual direct VRF table (main otherwise)
 
 These are independent of node readiness. They cannot be supplied as
 configured requirements or injected through SIGNAL; WAIT can observe them.

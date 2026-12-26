@@ -26,6 +26,7 @@
 #include "features/features_route.h"
 #include "signal/signal_address.h"
 #include "signal/signal_route.h"
+#include "signal/signal_vrf.h"
 
 static struct signal *find_signal(struct node *n, const char *name)
 {
@@ -143,6 +144,7 @@ void graph_destroy(struct graph *g)
         n = n->next;
         node_destroy(tmp);
     }
+    signal_vrf_clear(g);
     free(g);
 }
 

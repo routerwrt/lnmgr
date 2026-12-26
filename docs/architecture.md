@@ -435,10 +435,14 @@ A VRF without a suitable default/fallback route should not be assumed
 to provide strict traffic isolation.
 
 Passive nodes remain passive; manual changes do not trigger corrective
-activation. SAVE stores the original VRF table intent. Generic link,
-address, route and membership observation already applies; VRF-specific
-table observation is a separate milestone. The existing default4/default6
-signals still refer to the main table at this stage.
+activation. SAVE stores the original VRF table intent. STATUS and WATCH report
+the actual VRF table from RTNL, including an externally created VRF
+outside the graph. The existing full link dump and notifications maintain
+a small cache of VRF ifindexes; no additional polling or queries are
+introduced. The default-route predicates select the actual direct VRF's
+table, or main for a non-VRF interface. They remain per-output-interface,
+not an aggregate over all members of a VRF. Bridge ports, bond slaves
+and VLAN lower links do not inherit an indirect VRF membership.
 
 See `examples/basic_vrf.json` for two VRFs, overlapping address prefixes,
 a VLAN-aware bridge, a bond, a VLAN on a separate bond, a dummy and
