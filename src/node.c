@@ -40,7 +40,7 @@ static const struct node_kind_desc kind_table[] = {
     { KIND_L3_IPV4,        "ipv4",       NODE_L3_NETWORK, NKF_HAS_IP },
     { KIND_L3_IPV6,        "ipv6",       NODE_L3_NETWORK, NKF_HAS_IP },
     { KIND_L3_DUALSTACK,   "dualstack",  NODE_L3_NETWORK, NKF_HAS_IP },
-    { KIND_L3_VRF,         "vrf",        NODE_L3_NETWORK, NKF_HAS_IP },
+    { KIND_L3_VRF,         "vrf",        NODE_LINK, NKF_HAS_IP | NKF_HAS_PORTS },
 
     /* ---------------- SERVICES ---------------- */
     { KIND_SVC_DHCP_CLIENT, "dhcp-client", NODE_SERVICE, 0 },

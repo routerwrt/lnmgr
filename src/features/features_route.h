@@ -6,6 +6,7 @@
 struct feat_routes {
     struct node_feature base;
     unsigned int count;
+    bool all_tables_explicit;
     struct ip_route routes[];
 };
 

@@ -396,3 +396,51 @@ intentionally excluded. SAVE continues to serialize intent only.
 
 See `examples/basic_macipvlan.json` for an isolated veth-backed setup covering
 all seven modes. It requires the kernel MACVLAN, IPVLAN and VETH drivers.
+
+### VRF
+
+A VRF is a native kernel netdevice with a Layer 3 routing table. The
+existing `vrf` kind participates in normal netdev presence, readiness and
+one-time activation. Its required intent object is `"vrf": {"table": 1000}`.
+The table is a numeric unsigned 32-bit ID; zero and the reserved
+default/main/local IDs (253–255) are rejected. Use different tables for
+independent routing domains. Table sharing and policy routing are left
+to Linux.
+
+Ethernet, dummy, veth, VLAN, bridge and bond nodes can specify
+`"master": "vrf-blue"`. The ordinary graph master dependency applies.
+A VRF cannot itself have a master. Other member kinds are outside the
+initial scope. The lower-link and L2 master relationships retain their
+existing meaning: a bridge or bond may have its own members while
+joining a VRF; a VLAN on a bridge or bond may join a VRF independently
+of its lower link. Bridge self VLAN configuration is retained.
+
+Creation uses an exclusive RTM_NEWLINK request, with IFLA_VRF_TABLE
+inside IFLA_INFO_DATA. Restart adoption requires the existing device's
+kind and table to match. Enslavement checks the actual master's table
+and does not detach an interface from a different master or force it
+down. Membership is installed before ordinary link activation, static
+addresses and routes, since Linux migrates connected/local routes on
+attachment and may remove other routes. Kernel errors are reported
+as `vrf_create` or `vrf_add_port`.
+
+Use an explicit `table` on every configured route of a VRF or its direct
+members; missing tables are rejected during configuration checking.
+The existing route mechanism sends the specified table, without
+inference or rewriting (normally use the VRF's own table). Existing
+non-VRF route defaults are unchanged. Linux handles the first VRF's
+l3mdev rules and connected routes. No policy rules, unreachable fallback
+routes, service/socket binding or sysctls are implicitly installed.
+A VRF without a suitable default/fallback route should not be assumed
+to provide strict traffic isolation.
+
+Passive nodes remain passive; manual changes do not trigger corrective
+activation. SAVE stores the original VRF table intent. Generic link,
+address, route and membership observation already applies; VRF-specific
+table observation is a separate milestone. The existing default4/default6
+signals still refer to the main table at this stage.
+
+See `examples/basic_vrf.json` for two VRFs, overlapping address prefixes,
+a VLAN-aware bridge, a bond, a VLAN on a separate bond, a dummy and
+veth pairs. Use a disposable VM with kernel VRF, bonding, bridge, VLAN,
+dummy and veth support. The example uses routing tables 1000 and 2000.

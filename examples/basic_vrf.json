@@ -1,0 +1,191 @@
+{
+    "version": 1,
+    "nodes": [
+        {
+            "id": "lmvrfblue",
+            "type": "vrf",
+            "enabled": true,
+            "auto": true,
+            "vrf": {
+                "table": 1000
+            }
+        },
+        {
+            "id": "lmvrfred",
+            "type": "vrf",
+            "enabled": true,
+            "auto": true,
+            "vrf": {
+                "table": 2000
+            }
+        },
+        {
+            "id": "lmvrfbr",
+            "type": "bridge",
+            "enabled": true,
+            "auto": true,
+            "master": "lmvrfblue",
+            "bridge": {
+                "vlan_filtering": true,
+                "vlans": [
+                    {
+                        "vid": 100,
+                        "pvid": true,
+                        "untagged": true
+                    }
+                ]
+            },
+            "addresses": [
+                "192.0.2.10/24",
+                "fd00:100::10/64"
+            ],
+            "routes": [
+                {
+                    "dst": "default",
+                    "via": "192.0.2.254",
+                    "table": 1000,
+                    "metric": 100
+                },
+                {
+                    "dst": "::/0",
+                    "via": "fd00:100::fe",
+                    "table": 1000,
+                    "metric": 100
+                }
+            ]
+        },
+        {
+            "id": "lmvrfb0",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmvrfb0p",
+            "master": "lmvrfbr",
+            "bridge-port": {
+                "vlans": [
+                    {
+                        "vid": 100,
+                        "pvid": true,
+                        "untagged": true
+                    }
+                ]
+            }
+        },
+        {
+            "id": "lmvrfb0p",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmvrfb0"
+        },
+        {
+            "id": "lmvrfd0",
+            "type": "dummy",
+            "enabled": true,
+            "auto": true,
+            "master": "lmvrfblue",
+            "addresses": [
+                "203.0.113.1/32"
+            ]
+        },
+        {
+            "id": "lmvrfbond",
+            "type": "bond",
+            "enabled": true,
+            "auto": true,
+            "master": "lmvrfred",
+            "bond": {
+                "mode": "active-backup",
+                "miimon": 100
+            },
+            "addresses": [
+                "198.51.100.10/24"
+            ]
+        },
+        {
+            "id": "lmvrfb1",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmvrfb1p",
+            "master": "lmvrfbond"
+        },
+        {
+            "id": "lmvrfb1p",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmvrfb1"
+        },
+        {
+            "id": "lmvrftrunk",
+            "type": "bond",
+            "enabled": true,
+            "auto": true,
+            "bond": {
+                "mode": "active-backup",
+                "miimon": 100
+            }
+        },
+        {
+            "id": "lmvrft0",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmvrft0p",
+            "master": "lmvrftrunk"
+        },
+        {
+            "id": "lmvrft0p",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmvrft0"
+        },
+        {
+            "id": "lmvrftrunk.100",
+            "type": "vlan",
+            "enabled": true,
+            "auto": true,
+            "parent": "lmvrftrunk",
+            "vid": 100,
+            "master": "lmvrfred",
+            "addresses": [
+                "192.0.2.10/24",
+                "fd00:100::10/64"
+            ],
+            "routes": [
+                {
+                    "dst": "default",
+                    "via": "192.0.2.254",
+                    "table": 2000,
+                    "metric": 100
+                },
+                {
+                    "dst": "::/0",
+                    "via": "fd00:100::fe",
+                    "table": 2000,
+                    "metric": 100
+                }
+            ]
+        },
+        {
+            "id": "lmvrfv0",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmvrfv0p",
+            "master": "lmvrfblue",
+            "addresses": [
+                "198.18.0.1/24"
+            ]
+        },
+        {
+            "id": "lmvrfv0p",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmvrfv0"
+        }
+    ]
+}

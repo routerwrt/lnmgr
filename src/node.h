@@ -117,6 +117,7 @@ typedef enum {
     FEAT_BOND,
     FEAT_MACVLAN,
     FEAT_IPVLAN,
+    FEAT_VRF,
     FEAT_MAX
 } node_feature_type_t;
 

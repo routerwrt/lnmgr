@@ -8,6 +8,8 @@
 #include "actions/actions.h"
 #include "actions/actions_bridge_port.h"
 #include "actions/actions_bond.h"
+#include "actions/actions_vrf.h"
+#include "features/features_vrf.h"
 #include "features/features_bond.h"
 #include "kernel/kernel_virtual.h"
 #include "enum_str.h"
@@ -679,7 +681,8 @@ static bool activation_ready(struct node *n)
      * addresses or routes. Materializers create their device in the same attempt. */
     const struct action_ops *ops = materialize_ops(n);
     if (!n->kernel_present && (!ops || !ops->materialize)) {
-        if (n->actions == &action_bond_port_ops)
+        if (n->actions == &action_bond_port_ops ||
+            (n->topo.master && n->topo.master->kind == KIND_L3_VRF))
             return false;
         const struct feat_addresses *f =
             (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);
@@ -739,7 +742,8 @@ static bool graph_activate_node(struct graph *g, struct node *n)
     if (!n->bond_prepared && !prepare_link(n))
         return false;
 
-    if ((n->actions && n->actions->activate &&
+    if (action_vrf_attach(n) != ACTION_OK ||
+        (n->actions && n->actions->activate &&
          n->actions->activate(n) != ACTION_OK) ||
         action_addresses_activate(n) != ACTION_OK ||
         action_routes_activate(n) != ACTION_OK) {
@@ -1005,6 +1009,7 @@ int graph_save_json(struct graph *g, int fd)
         }
 
         feature_bond_save(n, fd);
+        feature_vrf_save(n, fd);
         feature_macipvlan_save(n, fd);
         feature_link_attrs_save(n, fd);
 
@@ -1139,15 +1144,16 @@ static int graph_validate_node_topology(struct graph *g, struct node *n)
         return -EINVAL;
     }
 
+    bool vrf_member = n->topo.master && n->topo.master->kind == KIND_L3_VRF;
     if (n->kind == KIND_LINK_VLAN &&
-        (!n->topo.parent || !n->topo.vid || n->topo.master)) {
-        /* Standalone VLANs only for this milestone. */
+        (!n->topo.parent || !n->topo.vid || (n->topo.master && !vrf_member))) {
+        /* VLAN upper links may now join an L3 VRF. */
         n->fail_reason = FAIL_TOPOLOGY;
         return -EINVAL;
     }
 
-    /* A bridge must not have a master */
-    if (n->topo.is_bridge && n->topo.master) {
+    /* A bridge may join a VRF, but not another L2 master. */
+    if (n->topo.is_bridge && n->topo.master && !vrf_member) {
         n->fail_reason = FAIL_TOPOLOGY;
         return -EINVAL;
     }
@@ -1170,9 +1176,34 @@ static int graph_validate_node_topology(struct graph *g, struct node *n)
         return -EINVAL;
     }
 
+    if (n->kind == KIND_L3_VRF &&
+        (!kernel_virtual_name_valid(n->id) || n->topo.master ||
+         !node_feature_find(n, FEAT_VRF))) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        graph_error(g, n, "VRF requires a valid name, table and no master");
+        return -EINVAL;
+    }
+    if (vrf_member &&
+        !(n->kind == KIND_LINK_ETHERNET || n->kind == KIND_LINK_DUMMY ||
+          n->kind == KIND_LINK_VETH || n->kind == KIND_LINK_VLAN ||
+          n->kind == KIND_L2_BRIDGE || n->kind == KIND_L2_BOND)) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        graph_error(g, n, "unsupported VRF member kind");
+        return -EINVAL;
+    }
+    if (vrf_member || n->kind == KIND_L3_VRF) {
+        const struct feat_routes *routes =
+            (const struct feat_routes *)node_feature_find(n, FEAT_ROUTES);
+        if (routes && !routes->all_tables_explicit) {
+            n->fail_reason = FAIL_TOPOLOGY;
+            graph_error(g, n, "VRF routes require an explicit table");
+            return -EINVAL;
+        }
+    }
+
     /* Initial bond members are Ethernet-like links, including veth.
      * Wi-Fi, nested bonds and VLAN members need separate semantics. */
-    if (n->topo.master && !n->topo.is_bridge_port) {
+    if (n->topo.master && !n->topo.is_bridge_port && !vrf_member) {
         if (n->topo.master->kind != KIND_L2_BOND ||
             !(node_kind_lookup(n->kind)->flags & NKF_PRODUCES_L2) ||
             n->kind == KIND_LINK_WIFI || n->kind == KIND_L2_BOND) {

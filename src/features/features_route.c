@@ -53,7 +53,7 @@ static int route_literal(const char *js, const jsmntok_t *v,
 }
 
 static int route_parse(const char *js, const jsmntok_t *toks,
-                       int *idx, struct ip_route *r)
+                       int *idx, struct ip_route *r, bool *all_tables_explicit)
 {
     const jsmntok_t *obj = &toks[*idx];
     if (obj->type != JSMN_OBJECT)
@@ -121,6 +121,7 @@ static int route_parse(const char *js, const jsmntok_t *toks,
     /* Linux treats an IPv6 priority of zero as the user-route default. */
     if (r->dst.family == AF_INET6 && !r->metric)
         r->metric = LNMGR_IPV6_ROUTE_METRIC_DEFAULT;
+    *all_tables_explicit &= have_table;
     *idx = i;
     return 0;
 }
@@ -138,10 +139,11 @@ static int routes_parse(const char *js, const jsmntok_t *toks,
 
     f->base.type = FEAT_ROUTES;
     f->count = a->size;
+    f->all_tables_explicit = true;
     int i = *idx + 1;
     for (unsigned int j = 0; j < f->count; j++) {
         struct ip_route *r = &f->routes[j];
-        if (route_parse(js, toks, &i, r))
+        if (route_parse(js, toks, &i, r, &f->all_tables_explicit))
             goto invalid;
         /* This basic API does not express ECMP. Distinct metrics are
          * allowed, but duplicate destinations at one metric in the same table are not. */
