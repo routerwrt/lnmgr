@@ -33,6 +33,8 @@ typedef enum {
     KIND_LINK_XFRM,
     KIND_LINK_VLAN,
     KIND_LINK_PPP,
+    KIND_LINK_DUMMY,
+    KIND_LINK_VETH,
 
     /* L2 */
     KIND_L2_BRIDGE,
@@ -92,6 +94,7 @@ typedef enum {
 
     /* Topology intent */
     FEAT_MASTER,         /* “this node is enslaved to <master>” */
+    FEAT_PEER,           /* veth peer name (not a dependency) */
     FEAT_PARENT,         /* lower link of a virtual interface */
 
     /* L2 */

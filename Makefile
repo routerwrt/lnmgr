@@ -39,6 +39,7 @@ SRC = \
     src/actions/actions.c \
     src/actions/actions_device.c \
     src/actions/actions_vlan.c \
+    src/actions/actions_virtual.c \
     src/actions/actions_bridge.c \
     src/actions/actions_bridge_port.c \
     src/lnmgr_status.c \
@@ -55,12 +56,14 @@ SRC = \
     src/kernel/kernel_address.c \
     src/kernel/kernel_route.c \
     src/kernel/kernel_vlan.c \
+    src/kernel/kernel_virtual.c \
     src/kernel/kernel_bridge.c \
     src/features/features.c \
     src/features/features_master.c \
     src/features/features_address.c \
     src/features/features_route.c \
     src/features/features_vlan.c \
+    src/features/features_peer.c \
     src/features/features_bridge.c \
     src/features/features_bridge_port.c
 
@@ -93,7 +96,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual
 
 .PHONY: all clean test-protocol
 
@@ -169,3 +172,12 @@ test-basic-routes: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-basic-routes
 
 .PHONY: test-basic-routes
+
+test-basic-virtual: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-virtual tests/basic_virtual.c $^ \
+	    -Wl,--wrap=if_nametoindex,--wrap=socket,--wrap=sendto,--wrap=recv,--wrap=close \
+	    -Wl,--wrap=kernel_bridge_create,--wrap=kernel_bridge_add_port
+	./build-test-basic-virtual
+	rm -f build-test-basic-virtual
+
+.PHONY: test-basic-virtual

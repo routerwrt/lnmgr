@@ -202,3 +202,26 @@ A hostapd restart that retains the same netdevice does not by itself
 establish a new lifecycle. If hostapd removes bridge membership, lnmgr
 reports it but does not restore it. Any future enforcement policy must be
 explicitly opted into and separate from the existing auto flag.
+
+## Dummy and veth interfaces
+
+`dummy` creates a standalone software Ethernet netdevice.
+`veth` creates a pair of Ethernet netdevices in the current network
+namespace; its required `peer` is the other interface name, not a graph
+dependency. The peer need not be a graph node. If both endpoints are
+declared as `veth`, their peer names must be reciprocal. Each endpoint
+can be activated, addressed and monitored independently, and an endpoint
+can be a bridge port. An undeclared or passive peer is created by the
+kernel but not administratively raised by lnmgr.
+
+Creation uses RTNL with exclusive creation flags. Existing dummy devices
+are reused only when their kernel kind matches; existing veths must have
+the expected kind and reciprocal peer ifindexes in the same namespace.
+Conflicts and unsupported kernel kinds are reported as activation errors.
+There is no interface replacement or deletion on conflict. Graph DELETE
+leaves both devices untouched, and external removal does not trigger
+automatic recreation. SAVE retains the declared peer, not observed state.
+
+See `examples/basic_virtual.json`. Kernel support for dummy/veth (built-in
+or available modules) is required. Network namespace placement and
+common link attributes are outside this milestone.

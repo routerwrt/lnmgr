@@ -12,6 +12,7 @@
 #include "features/features.h"
 #include "features/features_master.h"
 #include "features/features_vlan.h"
+#include "features/features_peer.h"
 #include "features/features_bridge.h"
 #include "features/features_bridge_port.h"
 #include "features/features_address.h"
@@ -523,6 +524,15 @@ bool graph_observe_link(struct node *n, unsigned int ifindex,
     return changed;
 }
 
+/* Bridge port activation handles membership; the underlying virtual
+ * device still needs its own materializer before attachment. */
+static const struct action_ops *materialize_ops(struct node *n)
+{
+    if (n->topo.is_bridge_port && n->actions == &action_bridge_port_ops)
+        return action_ops_for_kind(n->kind);
+    return n->actions;
+}
+
 /* An Ethernet port can be attached without carrier; lnmgr owns admin UP.
  * For an externally managed AP, wait for AP mode AND hostapd's admin UP.
  */
@@ -530,7 +540,8 @@ static bool activation_ready(struct node *n)
 {
     /* An existing-only interface must have appeared before assigning
      * addresses or routes. Materializers create their device in the same attempt. */
-    if (!n->kernel_present && (!n->actions || !n->actions->materialize)) {
+    const struct action_ops *ops = materialize_ops(n);
+    if (!n->kernel_present && (!ops || !ops->materialize)) {
         const struct feat_addresses *f =
             (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);
         const struct feat_routes *r =
@@ -574,11 +585,10 @@ static bool graph_activate_node(struct graph *g, struct node *n)
     (void)g;
 
     clear_action_error(n);
-    if ((n->actions &&
-         ((n->actions->materialize &&
-           n->actions->materialize(n) != ACTION_OK) ||
-          (n->actions->activate &&
-           n->actions->activate(n) != ACTION_OK))) ||
+    const struct action_ops *ops = materialize_ops(n);
+    if ((ops && ops->materialize && ops->materialize(n) != ACTION_OK) ||
+        (n->actions && n->actions->activate &&
+         n->actions->activate(n) != ACTION_OK) ||
         action_addresses_activate(n) != ACTION_OK ||
         action_routes_activate(n) != ACTION_OK) {
         n->state = NODE_FAILED;
@@ -657,11 +667,12 @@ void graph_materialize_topology(struct graph *g)
         if (!n->enabled || !n->auto_up)
             continue;
 
-        if (!n->actions || !n->actions->materialize)
+        const struct action_ops *ops = materialize_ops(n);
+        if (!ops || !ops->materialize)
             continue;
 
         clear_action_error(n);
-        if (n->actions->materialize(n) != ACTION_OK) {
+        if (ops->materialize(n) != ACTION_OK) {
             n->state = NODE_FAILED;
             n->fail_reason = FAIL_ACTION;
         }
@@ -798,6 +809,11 @@ int graph_save_json(struct graph *g, int fd)
             dprintf(fd, ", \"parent\": \"%s\", \"vid\": %u",
                     n->topo.parent->id, n->topo.vid);
 
+        const struct feat_peer *peer =
+            (const struct feat_peer *)node_feature_find(n, FEAT_PEER);
+        if (peer)
+            dprintf(fd, ", \"peer\": \"%s\"", peer->name);
+
         if (n->topo.is_bridge && n->topo.vlan_filtering) {
             dprintf(fd, ", \"bridge\": { \"vlan_filtering\": true, \"vlans\": ");
             save_vlans(fd, n->topo.vlans);
@@ -921,9 +937,15 @@ static int graph_build_topology(struct graph *g)
     return 0;
 }
 
-static int graph_validate_node_topology(struct node *n)
+static int graph_validate_node_topology(struct graph *g, struct node *n)
 {
     /* ---------- basic topology sanity ---------- */
+    if (feature_peer_validate_node(g, n)) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        graph_error(g, n, "invalid virtual link name or veth peer");
+        return -EINVAL;
+    }
+
 
     if (n->kind == KIND_LINK_VLAN &&
         (!n->topo.parent || !n->topo.vid || n->topo.master)) {
@@ -992,7 +1014,7 @@ static bool dependency_cycle(struct graph *g, struct node *n)
 static int graph_validate_topology(struct graph *g)
 {
     for (struct node *n = g->nodes; n; n = n->next) {
-        if (graph_validate_node_topology(n)) {
+        if (graph_validate_node_topology(g, n)) {
             graph_error(g, n, "invalid topology");
             return -EINVAL;
         }
@@ -1035,7 +1057,7 @@ static int graph_prepare_candidate(struct graph *g, struct node *n)
         graph_features_resolve(g, n) ||
         graph_features_cap_check(g, n) ||
         graph_build_node_topology(n) ||
-        graph_validate_node_topology(n) ||
+        graph_validate_node_topology(g, n) ||
         graph_validate_node_vlans(n))
         return -EINVAL;
 

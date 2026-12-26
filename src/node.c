@@ -20,6 +20,8 @@ static const struct node_kind_desc kind_table[] = {
     { KIND_LINK_GRE,       "gre",        NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_VTI,       "vti",        NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_XFRM,      "xfrm",       NODE_LINK, NKF_PRODUCES_L3 },
+    { KIND_LINK_DUMMY,     "dummy",      NODE_LINK, NKF_PRODUCES_L2 },
+    { KIND_LINK_VETH,      "veth",       NODE_LINK, NKF_PRODUCES_L2 },
     { KIND_LINK_VLAN,      "vlan",       NODE_LINK, NKF_PRODUCES_L2 },
 
     /* ---------------- L2 ---------------- */

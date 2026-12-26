@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "dummy0",
+      "type": "dummy",
+      "enabled": true,
+      "auto": true,
+      "addresses": ["192.0.2.10/32", "fd00:10::1/128"]
+    },
+    {
+      "id": "veth0",
+      "type": "veth",
+      "peer": "veth1",
+      "enabled": true,
+      "auto": true,
+      "addresses": ["198.51.100.1/24"]
+    },
+    {
+      "id": "veth1",
+      "type": "veth",
+      "peer": "veth0",
+      "enabled": true,
+      "auto": true,
+      "addresses": ["198.51.100.2/24"]
+    }
+  ]
+}
