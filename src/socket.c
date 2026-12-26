@@ -23,6 +23,8 @@
 #include "features/features_macipvlan.h"
 #include "features/features_tunnel.h"
 #include "features/features_overlay.h"
+#include "kernel/kernel_tuntap.h"
+#include <linux/if_tun.h>
 #include <linux/if_link.h>
 #include <linux/ip6_tunnel.h>
 #include "signal/signal_address.h"
@@ -886,6 +888,45 @@ static bool json_emit_overlay(int fd, const struct node *n)
     return write_all(fd, json, used);
 }
 
+/* Keep absent attributes distinct from a reported zero/false. */
+static const char *tuntap_number(char *buf, bool known, uint32_t value)
+{
+    if (!known)
+        return "null";
+    snprintf(buf, 11, "%u", value);
+    return buf;
+}
+
+static const char *tuntap_bool(bool known, bool value)
+{
+    return !known ? "null" : value ? "true" : "false";
+}
+
+static bool json_emit_tuntap(int fd, const struct node *n)
+{
+    const struct tuntap_observation *o = n->tuntap_observed;
+    if (!o && n->kind != KIND_LINK_TUN && n->kind != KIND_LINK_TAP)
+        return true;
+    if (!o || !link_attrs_visible(n))
+        return fd_printf_nb(fd, ", \"tuntap\": null");
+
+    char user[11], group[11], queues[11], disabled[11];
+    const struct tuntap_attrs *a = &o->attrs;
+#define FLAG(f) tuntap_bool(a->fields & TT_FIELD(f), a->flags & TT_FIELD(f))
+    return fd_printf_nb(fd, ", \"tuntap\": { \"type\": \"%s\", \"user\": %s, "
+                        "\"group\": %s, \"pi\": %s, \"vnet_hdr\": %s, "
+                        "\"multi_queue\": %s, \"persist\": %s, "
+                        "\"numqueues\": %s, \"numdisabled\": %s }",
+                        o->type == IFF_TAP ? "tap" : "tun",
+                        tuntap_number(user, a->fields & TT_FIELD(TT_USER), a->user),
+                        tuntap_number(group, a->fields & TT_FIELD(TT_GROUP), a->group),
+                        FLAG(TT_PI), FLAG(TT_VNET_HDR), FLAG(TT_MULTI_QUEUE),
+                        tuntap_bool(o->known & TT_FIELD(TT_PERSIST), o->persist),
+                        tuntap_number(queues, o->known & TT_FIELD(TT_NUMQUEUES), o->numqueues),
+                        tuntap_number(disabled, o->known & TT_FIELD(TT_NUMDISABLED), o->numdisabled));
+#undef FLAG
+}
+
 static bool json_emit_vrf(int fd, const struct node *n)
 {
     bool relevant = n->vrf_ifindex || n->kind == KIND_L3_VRF ||
@@ -1124,7 +1165,7 @@ static bool json_emit_node_status(int fd, struct node *n,
            json_emit_routes(fd, n) && json_emit_link_attrs(fd, n) &&
            json_emit_bond(fd, n) && json_emit_macipvlan(fd, n) &&
            json_emit_vrf(fd, n) && json_emit_tunnel(fd, n) &&
-           json_emit_overlay(fd, n);
+           json_emit_overlay(fd, n) && json_emit_tuntap(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,

@@ -666,4 +666,13 @@ IFB uses the existing simple RTNL virtual-link creator, with no
 type-specific configuration. It is intended for external tc redirection
 and shaping, not bridge/bond membership. All three use ordinary link
 attributes (no Ethernet MAC on TUN). See examples/basic_tuntap.json.
-Device-specific runtime observation is deferred.
+Full RTNL link dumps and notifications populate the runtime `tuntap`
+object in STATUS/WATCH (including generic netdev nodes): actual type,
+numeric user/group, pi, vnet_hdr, multi_queue, persist, numqueues and
+numdisabled. Unset ownership and unreported flags/counts are null;
+zero is a reported count or numeric ID. Linux reports queue counts
+only for multiqueue devices. Observations describe the last received
+kernel snapshot: some ioctl changes may not emit a link notification,
+so per-queue updates are not guaranteed on every kernel. No extra
+polling or queue attachment is performed. SAVE retains only configured
+intent; IFB uses the existing generic runtime link observation.

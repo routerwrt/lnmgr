@@ -27,6 +27,8 @@
 #include "kernel/kernel_macipvlan.h"
 #include "kernel/kernel_tunnel.h"
 #include <linux/if_tunnel.h>
+#include <linux/if_tun.h>
+#include "kernel/kernel_tuntap.h"
 #include <linux/ip6_tunnel.h>
 
 /* Deterministically exercise the kernel credential gate, even when the
@@ -1525,6 +1527,144 @@ static void test_overlay_observation(void)
     reap_disconnected();
     graph_destroy(g);
     puts("VXLAN/GENEVE observation and watch: OK");
+}
+
+static bool observe_tuntap(struct graph *g, const char *name, uint32_t index,
+                            unsigned int flags, const struct tuntap_observation *o,
+                            bool malformed)
+{
+    union { struct nlmsghdr nh; char buf[512]; } msg = {0};
+    struct nlmsghdr *nh = &msg.nh;
+    nh->nlmsg_type = RTM_NEWLINK;
+    nh->nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    ifi->ifi_index = index;
+    ifi->ifi_flags = flags;
+    bond_test_attr(nh, IFLA_IFNAME, name, strlen(name) + 1);
+    struct rtattr *info = bond_test_attr(nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
+    bond_test_attr(nh, IFLA_INFO_KIND, "tun", sizeof("tun"));
+    struct rtattr *data = bond_test_attr(nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
+    bond_test_attr(nh, IFLA_TUN_TYPE, &o->type, sizeof(o->type));
+    if (o->attrs.fields & TT_FIELD(TT_USER))
+        bond_test_attr(nh, IFLA_TUN_OWNER, &o->attrs.user, sizeof(o->attrs.user));
+    if (o->attrs.fields & TT_FIELD(TT_GROUP))
+        bond_test_attr(nh, IFLA_TUN_GROUP, &o->attrs.group, sizeof(o->attrs.group));
+    static const unsigned int ids[] = { IFLA_TUN_PI, IFLA_TUN_VNET_HDR, IFLA_TUN_MULTI_QUEUE };
+    for (unsigned int i = 0; i < ARRAY_SIZE(ids); i++) {
+        unsigned int bit = TT_FIELD(TT_PI + i);
+        uint8_t value = !!(o->attrs.flags & bit);
+        if (o->attrs.fields & bit)
+            bond_test_attr(nh, ids[i], &value, sizeof(value));
+    }
+    uint8_t persist = o->persist;
+    if (o->known & TT_FIELD(TT_PERSIST))
+        bond_test_attr(nh, IFLA_TUN_PERSIST, &persist, sizeof(persist));
+    if (o->known & TT_FIELD(TT_NUMQUEUES))
+        bond_test_attr(nh, IFLA_TUN_NUM_QUEUES, &o->numqueues, sizeof(o->numqueues));
+    if (o->known & TT_FIELD(TT_NUMDISABLED))
+        bond_test_attr(nh, IFLA_TUN_NUM_DISABLED_QUEUES, &o->numdisabled, sizeof(o->numdisabled));
+    if (malformed)
+        bond_test_attr(nh, IFLA_TUN_NUM_QUEUES, &persist, sizeof(persist));
+    bond_test_end(nh, data);
+    bond_test_end(nh, info);
+    assert(nh->nlmsg_len <= sizeof(msg));
+    return signal_netlink_apply(g, nh);
+}
+
+static void test_tuntap_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"id\":\"tt0\",\"type\":\"tap\",\"enabled\":true,"
+           "\"auto\":false,\"tuntap\":{\"user\":1000,\"pi\":false,\"multi_queue\":true}}"));
+    assert(!config_add_node_json(g, "{\"id\":\"tt1\",\"type\":\"netdev\",\"enabled\":true,\"auto\":false}"));
+    struct node *n = graph_find_node(g, "tt0");
+    n->actions = &count_ops;
+    action_calls = 0;
+    int w = request(g, "SUBSCRIBE tt0\n", SOCKET_KEEP);
+    expect_line_contains(w, "\"tuntap\": null");
+    struct tuntap_observation o = {
+        .type = IFF_TAP, .persist = true,
+        .known = TT_FIELD(TT_PERSIST) | TT_FIELD(TT_NUMQUEUES) | TT_FIELD(TT_NUMDISABLED),
+        .attrs = {.user = 1000, .group = 0, .fields = 31,
+                  .flags = TT_FIELD(TT_VNET_HDR) | TT_FIELD(TT_MULTI_QUEUE)}
+    };
+    const char *initial = "\"tuntap\": { \"type\": \"tap\", \"user\": 1000, \"group\": 0, "
+        "\"pi\": false, \"vnet_hdr\": true, \"multi_queue\": true, \"persist\": true, "
+        "\"numqueues\": 0, \"numdisabled\": 0 }";
+    assert(observe_tuntap(g, "tt0", 40, IFF_UP, &o, false));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, initial);
+    int fd = request(g, "STATUS tt0\n", SOCKET_CLOSE);
+    expect_line_contains(fd, initial);
+    close(fd);
+    assert(!observe_tuntap(g, "tt0", 40, IFF_UP, &o, false));
+    socket_notify_subscribers(g, true);
+    expect_pending(w);
+
+    unsigned int up = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
+    o.numqueues = 2;
+    assert(observe_tuntap(g, "tt0", 40, up, &o, false));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"numqueues\": 2, \"numdisabled\": 0");
+    assert(n->state == NODE_ACTIVE && !n->activated);
+    o.numqueues = 1;
+    o.numdisabled = 1;
+    assert(observe_tuntap(g, "tt0", 40, up, &o, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"numqueues\": 1, \"numdisabled\": 1");
+    o.attrs.user = 2000;
+    o.attrs.fields &= ~TT_FIELD(TT_GROUP);
+    o.attrs.flags |= TT_FIELD(TT_PI);
+    o.persist = false;
+    assert(observe_tuntap(g, "tt0", 40, up, &o, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"user\": 2000, \"group\": null, \"pi\": true");
+    fd = request(g, "STATUS\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"persist\": false, \"numqueues\": 1, \"numdisabled\": 1");
+    close(fd);
+    assert(!observe_tuntap(g, "tt0", 40, up, &o, true));
+    socket_notify_subscribers(g, true);
+    expect_pending(w);
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"tuntap\": { \"user\": 1000, \"pi\": false, \"multi_queue\": true }",
+                         "\"numqueues\"");
+    close(fd);
+
+    /* Single-queue device: the kernel does not expose count attributes. */
+    struct tuntap_observation single = {
+        .type = IFF_TUN, .known = TT_FIELD(TT_PERSIST),
+        .attrs = {.fields = TT_FIELD(TT_PI) | TT_FIELD(TT_VNET_HDR) | TT_FIELD(TT_MULTI_QUEUE)}
+    };
+    assert(observe_tuntap(g, "tt1", 41, up, &single, false));
+    fd = request(g, "STATUS tt1\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"tuntap\": { \"type\": \"tun\", \"user\": null, \"group\": null, "
+                         "\"pi\": false, \"vnet_hdr\": false, \"multi_queue\": false, \"persist\": false, "
+                         "\"numqueues\": null, \"numdisabled\": null }");
+    close(fd);
+    signal_netlink_invalidate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"tuntap\": null");
+    assert(observe_tuntap(g, "tt0", 40, up, &o, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"numqueues\": 1, \"numdisabled\": 1");
+    assert(observe_link(g, "tt0", 40, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"tuntap\": null");
+    assert(!n->tuntap_observed);
+    assert(observe_tuntap(g, "tt0", 50, up, &single, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"type\": \"tun\", \"user\": null");
+    assert(observe_link(g, "tt0", 50, 0, up, AF_UNSPEC, RTM_NEWLINK));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"tuntap\": null");
+    assert(!n->tuntap_observed && !action_calls);
+    close(w);
+    reap_disconnected();
+    graph_destroy(g);
+    puts("TUN/TAP observation and watch: OK");
 }
 
 static void test_link_attribute_observation(void)
@@ -3072,6 +3212,7 @@ int main(void)
     test_tunnel6_observation();
     test_overlay_observation();
     test_ipsec_observation();
+    test_tuntap_observation();
     test_route_observation();
     test_vrf_observation();
     test_external_netdevs();

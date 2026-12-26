@@ -699,6 +699,34 @@ bool graph_observe_overlay(struct node *n, const struct overlay_observation *obs
     return true;
 }
 
+bool graph_observe_tuntap(struct node *n, const struct tuntap_observation *obs)
+{
+    struct tuntap_observation *old = n->tuntap_observed;
+    if (!obs || !obs->type) {
+        if (!old)
+            return false;
+        free(old);
+        n->tuntap_observed = NULL;
+    } else {
+        if (old && old->type == obs->type && old->known == obs->known &&
+            old->attrs.fields == obs->attrs.fields &&
+            old->attrs.flags == obs->attrs.flags &&
+            old->attrs.user == obs->attrs.user && old->attrs.group == obs->attrs.group &&
+            old->persist == obs->persist && old->numqueues == obs->numqueues &&
+            old->numdisabled == obs->numdisabled)
+            return false;
+        if (!old) {
+            old = malloc(sizeof(*old));
+            if (!old)
+                return false;
+            n->tuntap_observed = old;
+        }
+        *old = *obs;
+    }
+    n->link_attr_revision++;
+    return true;
+}
+
 bool graph_clear_link_attrs(struct node *n)
 {
     bool changed = n->link_mtu_known || n->link_address_known ||
@@ -715,6 +743,7 @@ bool graph_clear_link_attrs(struct node *n)
     changed |= graph_observe_macipvlan(n, NULL);
     changed |= graph_observe_tunnel(n, NULL);
     changed |= graph_observe_overlay(n, NULL);
+    changed |= graph_observe_tuntap(n, NULL);
     return changed;
 }
 

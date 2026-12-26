@@ -22,6 +22,7 @@
 #include "kernel/kernel_bond.h"
 #include "kernel/kernel_macipvlan.h"
 #include "kernel/kernel_tunnel.h"
+#include "kernel/kernel_tuntap.h"
 
 /* private netlink socket */
 static int nl_fd = -1;
@@ -224,6 +225,7 @@ static bool apply_link_state(struct graph *g,
                              const struct macipvlan_observation *macipvlan,
                              const struct tunnel_observation *tunnel,
                              const struct overlay_observation *overlay,
+                             const struct tuntap_observation *tuntap,
                              const struct vrf_link_info *vrf)
 {
     bool changed = false;
@@ -269,6 +271,7 @@ static bool apply_link_state(struct graph *g,
     changed |= graph_observe_macipvlan(n, macipvlan);
     changed |= graph_observe_tunnel(n, tunnel);
     changed |= graph_observe_overlay(n, overlay);
+    changed |= graph_observe_tuntap(n, tuntap);
 
     /* ---- signals ---- */
     changed |= graph_set_signal(g, ifname, "carrier",
@@ -312,6 +315,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     struct macipvlan_observation macipvlan = {0};
     struct tunnel_observation tunnel = {0};
     struct overlay_observation overlay = {0};
+    struct tuntap_observation tuntap = {0};
     struct vrf_link_info vrf = {0};
     int attrlen = IFLA_PAYLOAD(nh);
     for (struct rtattr *rta = IFLA_RTA(ifi); RTA_OK(rta, attrlen);
@@ -339,7 +343,8 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
                 (kernel_bond_parse_linkinfo(rta, &bond) ||
                  kernel_macipvlan_parse_linkinfo(rta, &macipvlan) ||
                  kernel_tunnel_parse_linkinfo(rta, &tunnel) ||
-                 kernel_overlay_parse_linkinfo(rta, &overlay)))
+                 kernel_overlay_parse_linkinfo(rta, &overlay) ||
+                 kernel_tuntap_parse_linkinfo(rta, &tuntap)))
                 return false;
             if (nh->nlmsg_type == RTM_NEWLINK &&
                 kernel_vrf_parse_linkinfo(rta, &vrf)) {
@@ -387,7 +392,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     bool changed = signal_vrf_apply(g, (unsigned int)ifi->ifi_index, &vrf);
     changed |= apply_link_state(g, ifname, ifi->ifi_flags,
                                 (unsigned int)ifi->ifi_index, master,
-                                &attrs, &bond, &macipvlan, &tunnel, &overlay, &vrf);
+                                &attrs, &bond, &macipvlan, &tunnel, &overlay, &tuntap, &vrf);
     changed |= observe_ipvlan_siblings(g, (unsigned int)ifi->ifi_index, &macipvlan);
     return changed;
 }

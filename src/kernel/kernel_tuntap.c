@@ -27,8 +27,78 @@ static bool matches(const struct rtattr *a, const void *value, size_t len)
     return a && RTA_PAYLOAD(a) == len && !memcmp(RTA_DATA(a), value, len);
 }
 
-/* Read without attaching a queue or mutating an existing device. Both
- * TUN and TAP use kernel kind "tun"; distinguish via IFLA_TUN_TYPE. */
+/* Both modes use kernel kind "tun". Decode full RTNL snapshots without
+ * guessing queue counts or flags that the kernel did not provide. */
+int kernel_tuntap_parse_linkinfo(const struct rtattr *info,
+                                struct tuntap_observation *obs)
+{
+    const struct rtattr *data = nested(info, IFLA_INFO_DATA);
+    if (!matches(nested(info, IFLA_INFO_KIND), "tun", sizeof("tun")) || !data)
+        return 0;
+
+    struct tuntap_observation o = {0};
+    int len = RTA_PAYLOAD(data);
+    for (const struct rtattr *r = RTA_DATA(data); RTA_OK(r, len);
+         r = RTA_NEXT(r, len)) {
+        unsigned int f = r->rta_type & NLA_TYPE_MASK;
+        uint8_t bit = 0;
+        uint32_t *value = NULL;
+        switch (f) {
+        case IFLA_TUN_OWNER: value = &o.attrs.user; bit = TT_FIELD(TT_USER); break;
+        case IFLA_TUN_GROUP: value = &o.attrs.group; bit = TT_FIELD(TT_GROUP); break;
+        case IFLA_TUN_NUM_QUEUES: value = &o.numqueues; break;
+        case IFLA_TUN_NUM_DISABLED_QUEUES: value = &o.numdisabled; break;
+        }
+        if (value) {
+            if (RTA_PAYLOAD(r) != sizeof(*value))
+                return -EINVAL;
+            memcpy(value, RTA_DATA(r), sizeof(*value));
+            o.attrs.fields |= bit;
+            if (f == IFLA_TUN_NUM_QUEUES)
+                o.known |= TT_FIELD(TT_NUMQUEUES);
+            if (f == IFLA_TUN_NUM_DISABLED_QUEUES)
+                o.known |= TT_FIELD(TT_NUMDISABLED);
+            continue;
+        }
+        switch (f) {
+        case IFLA_TUN_TYPE:
+        case IFLA_TUN_PI:
+        case IFLA_TUN_VNET_HDR:
+        case IFLA_TUN_MULTI_QUEUE:
+        case IFLA_TUN_PERSIST: {
+            if (RTA_PAYLOAD(r) != 1)
+                return -EINVAL;
+            uint8_t v = *(const uint8_t *)RTA_DATA(r);
+            if (f == IFLA_TUN_TYPE) {
+                if (v != IFF_TUN && v != IFF_TAP)
+                    return -EINVAL;
+                o.type = v;
+                break;
+            }
+            if (v > 1)
+                return -EINVAL;
+            if (f == IFLA_TUN_PERSIST) {
+                o.known |= TT_FIELD(TT_PERSIST);
+                o.persist = v;
+                break;
+            }
+            bit = TT_FIELD(f == IFLA_TUN_PI ? TT_PI :
+                           f == IFLA_TUN_VNET_HDR ? TT_VNET_HDR : TT_MULTI_QUEUE);
+            o.attrs.fields |= bit;
+            o.attrs.flags = (o.attrs.flags & ~bit) | (v ? bit : 0);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    if (len)
+        return -EINVAL;
+    *obs = o;
+    return 0;
+}
+
+/* Read without attaching a queue or mutating an existing device. */
 static int tuntap_matches(int index, bool tap, const struct tuntap_attrs *a)
 {
     union { struct nlmsghdr align; char buf[4096]; } reply;
@@ -37,28 +107,21 @@ static int tuntap_matches(int index, bool tap, const struct tuntap_attrs *a)
         return ret;
     struct nlmsghdr *nh = (void *)reply.buf;
     struct ifinfomsg *ifi = NLMSG_DATA(nh);
-    const struct rtattr *info =
-        find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINKINFO);
-    const struct rtattr *data = nested(info, IFLA_INFO_DATA);
-    uint8_t mode = tap ? IFF_TAP : IFF_TUN, persist = 1;
-    if (!matches(nested(info, IFLA_INFO_KIND), "tun", sizeof("tun")) ||
-        !matches(nested(data, IFLA_TUN_TYPE), &mode, sizeof(mode)) ||
-        !matches(nested(data, IFLA_TUN_PERSIST), &persist, sizeof(persist)))
-        return -EINVAL;
-    static const unsigned int flags[] = {
-        IFLA_TUN_PI, IFLA_TUN_VNET_HDR, IFLA_TUN_MULTI_QUEUE
-    };
-    for (unsigned int i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
-        uint8_t b = !!(a->flags & TT_FIELD(TT_PI + i));
-        if (!matches(nested(data, flags[i]), &b, sizeof(b)))
-            return -EINVAL;
-    }
-    const struct rtattr *owner = nested(data, IFLA_TUN_OWNER);
-    const struct rtattr *group = nested(data, IFLA_TUN_GROUP);
-    if ((a->fields & TT_FIELD(TT_USER) ?
-         !matches(owner, &a->user, sizeof(a->user)) : owner != NULL) ||
-        (a->fields & TT_FIELD(TT_GROUP) ?
-         !matches(group, &a->group, sizeof(a->group)) : group != NULL))
+    struct tuntap_observation o = {0};
+    ret = kernel_tuntap_parse_linkinfo(
+        find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINKINFO), &o);
+    if (ret)
+        return ret;
+    const unsigned int flags = TT_FIELD(TT_PI) | TT_FIELD(TT_VNET_HDR) |
+                               TT_FIELD(TT_MULTI_QUEUE);
+    const unsigned int owners = TT_FIELD(TT_USER) | TT_FIELD(TT_GROUP);
+    if (o.type != (tap ? IFF_TAP : IFF_TUN) ||
+        !(o.known & TT_FIELD(TT_PERSIST)) || !o.persist ||
+        (o.attrs.fields & flags) != flags ||
+        (o.attrs.flags & flags) != (a->flags & flags) ||
+        (o.attrs.fields & owners) != (a->fields & owners) ||
+        ((a->fields & TT_FIELD(TT_USER)) && o.attrs.user != a->user) ||
+        ((a->fields & TT_FIELD(TT_GROUP)) && o.attrs.group != a->group))
         return -EINVAL;
     return 0;
 }
