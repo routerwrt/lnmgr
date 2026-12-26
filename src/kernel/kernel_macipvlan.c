@@ -50,6 +50,61 @@ static bool kind_matches(const struct rtattr *a, const char *kind)
            !memcmp(RTA_DATA(a), kind, strlen(kind) + 1);
 }
 
+/* Parse actual kernel data, independently of configuration. Unknown
+ * attributes are ignored; missing mode/flags remain unknown. */
+int kernel_macipvlan_parse_linkinfo(const struct rtattr *info,
+                                   struct macipvlan_observation *obs)
+{
+    memset(obs, 0, sizeof(*obs));
+    int len = RTA_PAYLOAD(info);
+    const struct rtattr *data = NULL;
+    for (struct rtattr *a = RTA_DATA(info); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+        switch (a->rta_type & NLA_TYPE_MASK) {
+        case IFLA_INFO_KIND:
+            if (kind_matches(a, "macvlan"))
+                obs->kind = MACIPVLAN_MAC;
+            else if (kind_matches(a, "ipvlan"))
+                obs->kind = MACIPVLAN_IP;
+            else if (kind_matches(a, "ipvtap"))
+                obs->kind = MACIPVLAN_IPVTAP;
+            break;
+        case IFLA_INFO_DATA:
+            data = a;
+            break;
+        }
+    }
+    if (len)
+        return -EPROTO;
+    if (!obs->kind || !data)
+        return 0;
+
+    bool ipvlan = obs->kind != MACIPVLAN_MAC;
+    len = RTA_PAYLOAD(data);
+    for (struct rtattr *a = RTA_DATA(data); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+        unsigned int type = a->rta_type & NLA_TYPE_MASK;
+        if (type == (ipvlan ? IFLA_IPVLAN_MODE : IFLA_MACVLAN_MODE)) {
+            if (ipvlan) {
+                uint16_t mode;
+                if (RTA_PAYLOAD(a) != sizeof(mode))
+                    return -EPROTO;
+                memcpy(&mode, RTA_DATA(a), sizeof(mode));
+                obs->attrs.mode = mode;
+            } else {
+                if (RTA_PAYLOAD(a) != sizeof(obs->attrs.mode))
+                    return -EPROTO;
+                memcpy(&obs->attrs.mode, RTA_DATA(a), sizeof(obs->attrs.mode));
+            }
+            obs->attrs.mode_set = true;
+        } else if (type == (ipvlan ? IFLA_IPVLAN_FLAGS : IFLA_MACVLAN_FLAGS)) {
+            if (RTA_PAYLOAD(a) != sizeof(obs->attrs.flags))
+                return -EPROTO;
+            memcpy(&obs->attrs.flags, RTA_DATA(a), sizeof(obs->attrs.flags));
+            obs->attrs.flags_set = true;
+        }
+    }
+    return len ? -EPROTO : 0;
+}
+
 /* Read-only identity probe. For a sibling scan, nonmatching kinds and
  * parents are irrelevant. A matching kind/parent must have valid data. */
 static int inspect(int index, uint32_t parent, bool ipvlan,
@@ -72,31 +127,16 @@ static int inspect(int index, uint32_t parent, bool ipvlan,
         !read_attr(a, len, IFLA_LINK, &lower, sizeof(lower)) || lower != parent)
         return sibling ? 0 : -EINVAL;
 
-    struct rtattr *kind = find_attr(RTA_DATA(info), RTA_PAYLOAD(info), IFLA_INFO_KIND);
-    if (!kind_matches(kind, ipvlan ? "ipvlan" : "macvlan") &&
-        !(sibling && ipvlan && kind_matches(kind, "ipvtap")))
+    struct macipvlan_observation obs;
+    ret = kernel_macipvlan_parse_linkinfo(info, &obs);
+    if (ret)
+        return ret;
+    if (obs.kind != (ipvlan ? MACIPVLAN_IP : MACIPVLAN_MAC) &&
+        !(sibling && ipvlan && obs.kind == MACIPVLAN_IPVTAP))
         return sibling ? 0 : -EINVAL;
-
-    struct rtattr *data = find_attr(RTA_DATA(info), RTA_PAYLOAD(info), IFLA_INFO_DATA);
-    if (!data)
+    if (!obs.attrs.mode_set || !obs.attrs.flags_set)
         return -EPROTO;
-
-    uint32_t mode = 0;
-    uint16_t flags = 0;
-    a = RTA_DATA(data);
-    len = RTA_PAYLOAD(data);
-    if (ipvlan) {
-        uint16_t m;
-        if (!read_attr(a, len, IFLA_IPVLAN_MODE, &m, sizeof(m)) ||
-            !read_attr(a, len, IFLA_IPVLAN_FLAGS, &flags, sizeof(flags)))
-            return -EPROTO;
-        mode = m;
-    } else {
-        if (!read_attr(a, len, IFLA_MACVLAN_MODE, &mode, sizeof(mode)) ||
-            !read_attr(a, len, IFLA_MACVLAN_FLAGS, &flags, sizeof(flags)))
-            return -EPROTO;
-    }
-    return mode == attrs->mode && flags == attrs->flags ? 0 :
+    return obs.attrs.mode == attrs->mode && obs.attrs.flags == attrs->flags ? 0 :
            (sibling ? -EBUSY : -EINVAL);
 }
 

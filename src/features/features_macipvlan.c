@@ -47,6 +47,20 @@ static const char *choice_name(const struct choice *choices, size_t count,
     return NULL;
 }
 
+const char *macipvlan_mode_name(bool ipvlan, uint32_t value)
+{
+    /* Externally configured source mode is observable, not configurable. */
+    if (!ipvlan && value == MACVLAN_MODE_SOURCE)
+        return "source";
+    return choice_name(ipvlan ? ip_modes : mac_modes,
+                       ipvlan ? ARRAY_SIZE(ip_modes) : ARRAY_SIZE(mac_modes), value);
+}
+
+const char *ipvlan_flag_name(uint16_t value)
+{
+    return choice_name(ip_flags, ARRAY_SIZE(ip_flags), value);
+}
+
 static int parse(const char *js, const jsmntok_t *toks,
                  int *idx, struct node_tmp *n, bool ipvlan)
 {
@@ -182,15 +196,13 @@ void feature_macipvlan_save(struct node *n, int fd)
         return;
     dprintf(fd, ", \"%s\": {", ipvlan ? "ipvlan" : "macvlan");
     if (f->attrs.mode_set)
-        dprintf(fd, " \"mode\": \"%s\"", choice_name(
-                ipvlan ? ip_modes : mac_modes,
-                ipvlan ? ARRAY_SIZE(ip_modes) : ARRAY_SIZE(mac_modes), f->attrs.mode));
+        dprintf(fd, " \"mode\": \"%s\"", macipvlan_mode_name(ipvlan, f->attrs.mode));
     if (f->attrs.flags_set) {
         if (f->attrs.mode_set)
             dprintf(fd, ",");
         if (ipvlan)
             dprintf(fd, " \"flag\": \"%s\"",
-                    choice_name(ip_flags, ARRAY_SIZE(ip_flags), f->attrs.flags));
+                    ipvlan_flag_name(f->attrs.flags));
         else
             dprintf(fd, " \"nopromisc\": %s", f->attrs.flags ? "true" : "false");
     }

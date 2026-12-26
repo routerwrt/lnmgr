@@ -18,6 +18,7 @@
 #include "signal_address.h"
 #include "signal_route.h"
 #include "kernel/kernel_bond.h"
+#include "kernel/kernel_macipvlan.h"
 
 /* private netlink socket */
 static int nl_fd = -1;
@@ -177,13 +178,46 @@ static bool refresh_bonds(struct graph *g)
     return changed;
 }
 
+/* Mode and isolation flags belong to the IPVLAN port, not a child.
+ * Any complete IPVLAN/IPVTAP link notification describes the same
+ * settings for all siblings on that actual local lower link, even when
+ * its originating interface is not tracked. No GETLINK or timer needed.
+ * Never equate ifindices belonging to different network namespaces. */
+static bool observe_ipvlan_siblings(struct graph *g, unsigned int source,
+                                     const struct macipvlan_observation *obs)
+{
+    if ((obs->kind != MACIPVLAN_IP && obs->kind != MACIPVLAN_IPVTAP) ||
+        !obs->parent_ifindex || (!obs->attrs.mode_set && !obs->attrs.flags_set))
+        return false;
+    bool changed = false;
+    for (struct node *n = g->nodes; n; n = n->next) {
+        const struct macipvlan_observation *old = n->macipvlan_observed;
+        if (!n->kernel_present || !n->link_known || n->kernel_ifindex == source ||
+            !old || old->kind != MACIPVLAN_IP ||
+            old->parent_ifindex != obs->parent_ifindex)
+            continue;
+        struct macipvlan_observation next = *old;
+        if (obs->attrs.mode_set) {
+            next.attrs.mode = obs->attrs.mode;
+            next.attrs.mode_set = true;
+        }
+        if (obs->attrs.flags_set) {
+            next.attrs.flags = obs->attrs.flags;
+            next.attrs.flags_set = true;
+        }
+        changed |= graph_observe_macipvlan(n, &next);
+    }
+    return changed;
+}
+
 static bool apply_link_state(struct graph *g,
                              const char *ifname,
                              unsigned int flags,
                              unsigned int ifindex,
                              unsigned int master_ifindex,
                              const struct link_attrs *attrs,
-                             struct bond_observation *bond)
+                             struct bond_observation *bond,
+                             const struct macipvlan_observation *macipvlan)
 {
     bool changed = false;
 
@@ -221,6 +255,7 @@ static bool apply_link_state(struct graph *g,
     changed |= graph_observe_link_attrs(n, attrs);
     kernel_bond_resolve_active(bond);
     changed |= graph_observe_bond(n, bond);
+    changed |= graph_observe_macipvlan(n, macipvlan);
 
     /* ---- signals ---- */
     changed |= graph_set_signal(g, ifname, "carrier",
@@ -257,8 +292,11 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
 
     const char *ifname = NULL;
     unsigned int master = 0;
+    uint32_t lower = 0;
+    bool remote_lower = false;
     struct link_attrs attrs = {0};
     struct bond_observation bond = {0};
+    struct macipvlan_observation macipvlan = {0};
     int attrlen = IFLA_PAYLOAD(nh);
     for (struct rtattr *rta = IFLA_RTA(ifi); RTA_OK(rta, attrlen);
          rta = RTA_NEXT(rta, attrlen)) {
@@ -272,9 +310,18 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
                 return false;
             memcpy(&master, RTA_DATA(rta), sizeof(master));
             break;
+        case IFLA_LINK:
+            if (RTA_PAYLOAD(rta) != sizeof(lower))
+                return false;
+            memcpy(&lower, RTA_DATA(rta), sizeof(lower));
+            break;
+        case IFLA_LINK_NETNSID:
+            remote_lower = true;
+            break;
         case IFLA_LINKINFO:
             if (nh->nlmsg_type == RTM_NEWLINK &&
-                kernel_bond_parse_linkinfo(rta, &bond))
+                (kernel_bond_parse_linkinfo(rta, &bond) ||
+                 kernel_macipvlan_parse_linkinfo(rta, &macipvlan)))
                 return false;
             break;
         default:
@@ -304,8 +351,13 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
         return clear_link_state(g, ifname);
     }
 
-    return apply_link_state(g, ifname, ifi->ifi_flags,
-                            (unsigned int)ifi->ifi_index, master, &attrs, &bond);
+    if (!remote_lower)
+        macipvlan.parent_ifindex = lower;
+    bool changed = apply_link_state(g, ifname, ifi->ifi_flags,
+                                    (unsigned int)ifi->ifi_index, master,
+                                    &attrs, &bond, &macipvlan);
+    changed |= observe_ipvlan_siblings(g, (unsigned int)ifi->ifi_index, &macipvlan);
+    return changed;
 }
 
 /* ------------------------------------------------------------ */

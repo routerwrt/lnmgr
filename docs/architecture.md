@@ -368,8 +368,31 @@ existing named devices are adopted only if kind, lower link and settings match.
   namespace cannot be checked by this single-namespace daemon.
 - `auto: false` remains passive; `delete` removes graph intent only.
   SAVE preserves only the configured settings, not defaults or observed
-  kernel state. Generic link/address/route observation is unchanged;
-  type-specific mode/flag observation is a separate milestone.
+  kernel state. Generic link/address/route observation is unchanged.
+
+STATUS and WATCH additionally expose actual kernel settings, for example:
+
+```json
+"macvlan": { "mode": "bridge", "nopromisc": false, "parent_ifindex": 5 }
+"ipvlan": { "mode": "l2", "flag": "bridge", "parent_ifindex": 6 }
+```
+
+These are populated from RTM_GETLINK snapshots and RTM_NEWLINK events,
+including for passive generic netdev nodes with either actual kernel kind.
+Unknown values are null (unrecognized enum values are numeric); the actual
+lower ifindex is null when it is unknown or lives in another namespace.
+Externally configured MACVLAN source mode is observable, without enabling
+source-mode creation; other MACVLAN flag bits are exposed as numeric
+`flags` if present.
+
+IPVLAN mode/flag observations describe the shared lower port. A notification
+from any IPVLAN/IPVTAP sibling on the same local lower link updates tracked
+IPVLAN siblings, even when the originating interface is not tracked.
+There are no extra queries, timers or polling for these observations; no
+repairs or activation are triggered by a setting change. As with other link
+observations, silent changes cannot be guaranteed to be noticed until a
+relevant kernel event or resync. Cross-namespace sibling propagation is
+intentionally excluded. SAVE continues to serialize intent only.
 
 See `examples/basic_macipvlan.json` for an isolated veth-backed setup covering
 all seven modes. It requires the kernel MACVLAN, IPVLAN and VETH drivers.

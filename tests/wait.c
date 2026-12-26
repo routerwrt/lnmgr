@@ -20,6 +20,8 @@
 #include "signal/signal_route.h"
 #include "kernel/kernel_bond.h"
 #include "bond_message.h"
+#include "macipvlan_message.h"
+#include "kernel/kernel_macipvlan.h"
 
 /* Deterministically exercise the kernel credential gate, even when the
  * tests run without privileges. The normal case still uses SO_PEERCRED. */
@@ -711,6 +713,134 @@ static void test_bond_observation(void)
     reap_disconnected();
     graph_destroy(g);
     puts("bond observation and watch: OK");
+}
+
+static bool observe_macipvlan(struct graph *g, const char *name,
+                               unsigned int index, uint32_t parent,
+                               const char *kind, uint32_t mode,
+                               uint16_t flags, unsigned int fields, bool remote)
+{
+    union { struct nlmsghdr align; char bytes[512]; } msg = {0};
+    macipvlan_test_message(&msg.align, name, index, parent, kind, mode,
+                           flags, fields, remote);
+    assert(msg.align.nlmsg_len <= sizeof(msg));
+    return signal_netlink_apply(g, &msg.align);
+}
+
+static void test_macipvlan_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"id\":\"lower\",\"type\":\"ethernet\",\"enabled\":true,\"auto\":false}"));
+    assert(!config_add_node_json(g, "{\"id\":\"mac0\",\"type\":\"macvlan\",\"parent\":\"lower\","
+        "\"enabled\":true,\"auto\":false,\"macvlan\":{\"mode\":\"bridge\"}}"));
+    assert(!config_add_node_json(g, "{\"id\":\"ipv0\",\"type\":\"ipvlan\",\"parent\":\"lower\","
+        "\"enabled\":true,\"auto\":false,\"ipvlan\":{\"mode\":\"l2\",\"flag\":\"bridge\"}}"));
+    assert(!config_add_node_json(g, "{\"id\":\"ipv1\",\"type\":\"netdev\",\"enabled\":true,\"auto\":false}"));
+    assert(!config_add_node_json(g, "{\"id\":\"ipv2\",\"type\":\"netdev\",\"enabled\":true,\"auto\":false}"));
+    struct node *m = graph_find_node(g, "mac0");
+    struct node *i = graph_find_node(g, "ipv0");
+    struct node *sibling = graph_find_node(g, "ipv1");
+    assert(m && i && sibling);
+    m->actions = i->actions = &count_ops;
+    action_calls = 0;
+
+    int mw = request(g, "SUBSCRIBE mac0\n", SOCKET_KEEP);
+    int iw = request(g, "SUBSCRIBE ipv0\n", SOCKET_KEEP);
+    expect_line_contains(mw, "\"macvlan\": null");
+    expect_line_contains(iw, "\"ipvlan\": null");
+    assert(observe_macipvlan(g, "mac0", 10, 5, "macvlan", MACVLAN_MODE_BRIDGE, 0, 3, false));
+    assert(observe_macipvlan(g, "ipv0", 11, 6, "ipvlan", IPVLAN_MODE_L2, 0, 3, false));
+    assert(observe_macipvlan(g, "ipv1", 12, 6, "ipvlan", IPVLAN_MODE_L2, 0, 3, false));
+    assert(observe_macipvlan(g, "ipv2", 13, 7, "ipvlan", IPVLAN_MODE_L2, 0, 3, false));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(mw, "\"macvlan\": { \"mode\": \"bridge\", \"nopromisc\": false, \"parent_ifindex\": 5 }");
+    expect_line_contains(iw, "\"ipvlan\": { \"mode\": \"l2\", \"flag\": \"bridge\", \"parent_ifindex\": 6 }");
+    assert(m->state == NODE_ACTIVE && i->state == NODE_ACTIVE && !action_calls);
+    assert(!observe_macipvlan(g, "mac0", 10, 5, "macvlan", MACVLAN_MODE_BRIDGE, 0, 3, false));
+    assert(!observe_macipvlan(g, "ipv0", 11, 6, "ipvlan", IPVLAN_MODE_L2, 0, 3, false));
+    socket_notify_subscribers(g, true);
+    expect_pending(mw);
+    expect_pending(iw);
+
+    assert(observe_macipvlan(g, "mac0", 10, 5, "macvlan", MACVLAN_MODE_PRIVATE, 0, 3, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(mw, "\"mode\": \"private\", \"nopromisc\": false");
+    assert(observe_macipvlan(g, "mac0", 10, 5, "macvlan", MACVLAN_MODE_PASSTHRU, MACVLAN_FLAG_NOPROMISC, 3, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(mw, "\"mode\": \"passthru\", \"nopromisc\": true");
+    assert(observe_macipvlan(g, "mac0", 10, 5, "macvlan", MACVLAN_MODE_PASSTHRU, 0, 3, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(mw, "\"mode\": \"passthru\", \"nopromisc\": false");
+
+    /* Shared port settings from an unmanaged sibling, including IPVTAP. */
+    int sw = request(g, "SUBSCRIBE ipv1\n", SOCKET_KEEP);
+    expect_line_contains(sw, "\"mode\": \"l2\", \"flag\": \"bridge\"");
+    assert(observe_macipvlan(g, "external", 14, 6, "ipvlan", IPVLAN_MODE_L3, IPVLAN_F_PRIVATE, 3, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(iw, "\"mode\": \"l3\", \"flag\": \"private\"");
+    expect_line_contains(sw, "\"mode\": \"l3\", \"flag\": \"private\"");
+    expect_pending(mw);
+    assert(!observe_macipvlan(g, "external", 14, 6, "ipvlan", IPVLAN_MODE_L3, IPVLAN_F_PRIVATE, 3, false));
+    assert(!observe_macipvlan(g, "remote", 15, 6, "ipvlan", IPVLAN_MODE_L2, 0, 3, true));
+    assert(!observe_macipvlan(g, "other", 16, 8, "ipvlan", IPVLAN_MODE_L2, 0, 3, false));
+    socket_notify_subscribers(g, true);
+    expect_pending(iw);
+    expect_pending(sw);
+    assert(observe_macipvlan(g, "external-tap", 17, 6, "ipvtap", IPVLAN_MODE_L3S, IPVLAN_F_VEPA, 3, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(iw, "\"mode\": \"l3s\", \"flag\": \"vepa\"");
+    expect_line_contains(sw, "\"mode\": \"l3s\", \"flag\": \"vepa\"");
+    int fd = request(g, "STATUS ipv2\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"mode\": \"l2\", \"flag\": \"bridge\", \"parent_ifindex\": 7");
+    close(fd);
+    fd = request(g, "STATUS ipv0\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"mode\": \"l3s\", \"flag\": \"vepa\", \"parent_ifindex\": 6");
+    close(fd);
+    fd = request(g, "STATUS\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"mode\": \"l3s\", \"flag\": \"vepa\"");
+    close(fd);
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"macvlan\": { \"mode\": \"bridge\" }", "parent_ifindex");
+    close(fd);
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"ipvlan\": { \"mode\": \"l2\", \"flag\": \"bridge\" }", "l3s");
+    close(fd);
+
+    /* Missing/unknown data is not confused with zero-valued attributes. */
+    assert(observe_macipvlan(g, "mac0", 10, 5, "macvlan", 0, 0, 0, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(mw, "\"mode\": null, \"nopromisc\": null");
+    assert(observe_macipvlan(g, "mac0", 10, 5, "macvlan", MACVLAN_MODE_SOURCE, MACVLAN_FLAG_NODST, 3, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(mw, "\"mode\": \"source\", \"nopromisc\": false, \"flags\": 2");
+    assert(observe_macipvlan(g, "ipv0", 11, 6, "ipvlan", 123, 32, 3, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(iw, "\"mode\": 123, \"flag\": 32");
+    expect_line_contains(sw, "\"mode\": 123, \"flag\": 32");
+
+    signal_netlink_invalidate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(mw, "\"macvlan\": null");
+    expect_line_contains(iw, "\"ipvlan\": null");
+    expect_line_contains(sw, "\"ipvlan\": null");
+    assert(observe_macipvlan(g, "ipv0", 11, 6, "ipvlan", IPVLAN_MODE_L2, 0, 3, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(iw, "\"mode\": \"l2\", \"flag\": \"bridge\"");
+    assert(observe_link(g, "ipv0", 11, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(iw, "\"ipvlan\": null");
+    assert(!i->macipvlan_observed && !action_calls);
+    assert(observe_macipvlan(g, "ipv0", 18, 6, "macvlan", MACVLAN_MODE_VEPA, 0, 3, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(iw, "\"macvlan\": { \"mode\": \"vepa\"");
+
+    close(mw); close(iw); close(sw);
+    reap_disconnected();
+    graph_destroy(g);
+    puts("macvlan/ipvlan observation and watch: OK");
 }
 
 static void test_link_attribute_observation(void)
@@ -2139,6 +2269,7 @@ int main(void)
     test_address_observation();
     test_link_attribute_observation();
     test_bond_observation();
+    test_macipvlan_observation();
     test_route_observation();
     test_external_netdevs();
     test_signal_intent();

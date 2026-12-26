@@ -11,6 +11,9 @@ struct feat_macipvlan {
 extern const struct node_feature_ops feature_macvlan_ops;
 extern const struct node_feature_ops feature_ipvlan_ops;
 
+const char *macipvlan_mode_name(bool ipvlan, uint32_t value);
+const char *ipvlan_flag_name(uint16_t value);
+
 bool feature_macipvlan_kind(node_kind_t kind);
 int feature_macipvlan_validate_node(struct graph *g, struct node *n);
 void feature_macipvlan_save(struct node *n, int fd);

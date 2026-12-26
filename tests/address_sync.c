@@ -14,6 +14,8 @@
 #include "signal/signal_route.h"
 #include "kernel/kernel_bond.h"
 #include "bond_message.h"
+#include "macipvlan_message.h"
+#include "kernel/kernel_macipvlan.h"
 
 static union { struct nlmsghdr align; char bytes[2048]; } queue;
 static size_t queued;
@@ -79,7 +81,16 @@ static void finish(struct nlmsghdr *nh)
     assert(queued <= sizeof(queue.bytes));
 }
 
-static bool bond_dump, bond_query_error;
+static bool bond_dump, bond_query_error, ipvlan_dump;
+static uint16_t ipvlan_mode = IPVLAN_MODE_L2, ipvlan_flags;
+
+static void queue_ipvlan(uint32_t seq, const char *ifname, unsigned int index)
+{
+    struct nlmsghdr *nh = message(RTM_NEWLINK, seq, sizeof(struct ifinfomsg));
+    macipvlan_test_message(nh, ifname, index, 99, "ipvlan",
+                           ipvlan_mode, ipvlan_flags, 3, false);
+    finish(nh);
+}
 static unsigned int targeted_bond_gets;
 static uint8_t bond_mode = 1;
 static uint32_t active_member = 1001;
@@ -115,6 +126,10 @@ static uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
 
 static void queue_link(uint32_t seq)
 {
+    if (ipvlan_dump) {
+        queue_ipvlan(seq, name, 2);
+        return;
+    }
     struct nlmsghdr *nh = message(RTM_NEWLINK, seq, sizeof(struct ifinfomsg));
     if (bond_dump) {
         bond_test_message(nh, name, 2, bond_mode, active_member, ad_ports);
@@ -415,5 +430,48 @@ int main(void)
     close(pair[1]);
     graph_destroy(g);
     puts("RTNL bond member refresh: OK");
+
+    /* Initial and recovery dumps carry the type data. An unmanaged
+     * sibling notification supplies the shared settings with no extra
+     * GETLINK, not even a targeted query. */
+    g = graph_create();
+    assert(g);
+    name = "ipvlan-test";
+    struct node *ip = graph_add_node(g, name, KIND_LINK_IPVLAN);
+    assert(ip);
+    ip->enabled = true;
+    bond_dump = false;
+    ipvlan_dump = true;
+    assert(signal_netlink_fd() >= 0);
+    assert(!signal_netlink_sync(g));
+    assert(ip->macipvlan_observed && ip->macipvlan_observed->attrs.mode_set &&
+           ip->macipvlan_observed->attrs.mode == IPVLAN_MODE_L2 &&
+           ip->macipvlan_observed->attrs.flags_set &&
+           !ip->macipvlan_observed->attrs.flags &&
+           ip->macipvlan_observed->parent_ifindex == 99);
+    full_gets = getlinks;
+    unsigned int address_gets = getaddrs, route_gets = getroutes;
+    ipvlan_mode = IPVLAN_MODE_L3;
+    ipvlan_flags = IPVLAN_F_PRIVATE;
+    queue_ipvlan(0, "unmanaged", 42);
+    assert(signal_netlink_handle(g, &link_activity) && link_activity);
+    assert(ip->macipvlan_observed->attrs.mode == IPVLAN_MODE_L3 &&
+           ip->macipvlan_observed->attrs.flags == IPVLAN_F_PRIVATE);
+    queue_ipvlan(0, "unmanaged", 42);
+    assert(!signal_netlink_handle(g, &link_activity) && link_activity);
+    assert(getlinks == full_gets && getaddrs == address_gets && getroutes == route_gets);
+    lost = true;
+    ipvlan_mode = IPVLAN_MODE_L3S;
+    ipvlan_flags = IPVLAN_F_VEPA;
+    assert(signal_netlink_handle(g, &link_activity));
+    assert(ip->macipvlan_observed->attrs.mode == IPVLAN_MODE_L3S &&
+           ip->macipvlan_observed->attrs.flags == IPVLAN_F_VEPA);
+    missing = true;
+    assert(!signal_netlink_sync(g));
+    assert(!ip->macipvlan_observed && !ip->kernel_present);
+    signal_netlink_close();
+    close(pair[1]);
+    graph_destroy(g);
+    puts("RTNL macvlan/ipvlan snapshot and shared port observation: OK");
     return 0;
 }

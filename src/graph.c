@@ -594,6 +594,37 @@ bool graph_observe_bond(struct node *n, const struct bond_observation *obs)
     return true;
 }
 
+/* Same revision as other observed link properties; no activation side
+ * effects. Compare fields, not padding. */
+bool graph_observe_macipvlan(struct node *n, const struct macipvlan_observation *obs)
+{
+    struct macipvlan_observation *old = n->macipvlan_observed;
+    if (!obs || obs->kind == MACIPVLAN_NONE || obs->kind == MACIPVLAN_IPVTAP) {
+        if (!old)
+            return false;
+        free(old);
+        n->macipvlan_observed = NULL;
+        n->link_attr_revision++;
+        return true;
+    }
+    if (old && old->kind == obs->kind &&
+        old->parent_ifindex == obs->parent_ifindex &&
+        old->attrs.mode_set == obs->attrs.mode_set &&
+        old->attrs.flags_set == obs->attrs.flags_set &&
+        (!obs->attrs.mode_set || old->attrs.mode == obs->attrs.mode) &&
+        (!obs->attrs.flags_set || old->attrs.flags == obs->attrs.flags))
+        return false;
+    if (!old) {
+        old = malloc(sizeof(*old));
+        if (!old)
+            return false;
+        n->macipvlan_observed = old;
+    }
+    *old = *obs;
+    n->link_attr_revision++;
+    return true;
+}
+
 bool graph_clear_link_attrs(struct node *n)
 {
     bool changed = n->link_mtu_known || n->link_address_known ||
@@ -606,7 +637,9 @@ bool graph_clear_link_attrs(struct node *n)
     if (changed)
         n->link_attr_revision++;
     n->bond_refresh_pending = false;
-    return graph_observe_bond(n, NULL) || changed;
+    changed |= graph_observe_bond(n, NULL);
+    changed |= graph_observe_macipvlan(n, NULL);
+    return changed;
 }
 
 /* Master port activation handles membership; the underlying virtual

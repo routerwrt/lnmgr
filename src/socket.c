@@ -20,6 +20,8 @@
 #include "kernel/kernel_address.h"
 #include "kernel/kernel_route.h"
 #include "features/features_bond.h"
+#include "features/features_macipvlan.h"
+#include <linux/if_link.h>
 #include "signal/signal_address.h"
 #include "signal/signal_route.h"
 
@@ -615,6 +617,55 @@ static bool json_emit_bond(int fd, const struct node *n)
     return write_all(fd, " }", 2);
 }
 
+static bool json_emit_macipvlan(int fd, const struct node *n)
+{
+    const struct macipvlan_observation *m = n->macipvlan_observed;
+    if (!m && !feature_macipvlan_kind(n->kind))
+        return true;
+    bool ipvlan = m ? m->kind == MACIPVLAN_IP :
+                  n->kind == KIND_LINK_IPVLAN;
+    const char *kind = ipvlan ? "ipvlan" : "macvlan";
+    if (!m || !link_attrs_visible(n))
+        return fd_printf_nb(fd, ", \"%s\": null", kind);
+    if (!fd_printf_nb(fd, ", \"%s\": { \"mode\": ", kind))
+        return false;
+    const char *mode = macipvlan_mode_name(ipvlan, m->attrs.mode);
+    if (!m->attrs.mode_set) {
+        if (!write_all(fd, "null", 4))
+            return false;
+    } else if (mode ? !json_emit_string_nb(fd, mode) :
+                      !fd_printf_nb(fd, "%u", m->attrs.mode)) {
+        return false;
+    }
+    if (!fd_printf_nb(fd, ", \"%s\": ", ipvlan ? "flag" : "nopromisc"))
+        return false;
+    if (!m->attrs.flags_set) {
+        if (!write_all(fd, "null", 4))
+            return false;
+    } else if (ipvlan) {
+        const char *flag = ipvlan_flag_name(m->attrs.flags);
+        if (flag ? !json_emit_string_nb(fd, flag) :
+                   !fd_printf_nb(fd, "%u", (unsigned int)m->attrs.flags))
+            return false;
+    } else {
+        if (!fd_printf_nb(fd, "%s", m->attrs.flags & MACVLAN_FLAG_NOPROMISC ?
+                          "true" : "false"))
+            return false;
+        /* Preserve externally configured or future flag bits without
+         * claiming they are supported as configuration attributes. */
+        if ((m->attrs.flags & ~MACVLAN_FLAG_NOPROMISC) &&
+            !fd_printf_nb(fd, ", \"flags\": %u", (unsigned int)m->attrs.flags))
+            return false;
+    }
+    if (m->parent_ifindex) {
+        if (!fd_printf_nb(fd, ", \"parent_ifindex\": %u", m->parent_ifindex))
+            return false;
+    } else if (!fd_printf_nb(fd, ", \"parent_ifindex\": null")) {
+        return false;
+    }
+    return write_all(fd, " }", 2);
+}
+
 static bool readiness_changed(struct node_state *ns, const struct node *n)
 {
     bool visible = link_attrs_visible(n);
@@ -829,7 +880,7 @@ static bool json_emit_node_status(int fd, struct node *n,
     return json_emit_action_error(fd, n) && json_emit_master(fd, n) &&
            json_emit_signals_nb(fd, n) && json_emit_addresses(fd, n) &&
            json_emit_routes(fd, n) && json_emit_link_attrs(fd, n) &&
-           json_emit_bond(fd, n);
+           json_emit_bond(fd, n) && json_emit_macipvlan(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,
