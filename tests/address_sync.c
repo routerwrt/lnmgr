@@ -12,6 +12,8 @@
 #include "signal/signal_netlink.h"
 #include "signal/signal_address.h"
 #include "signal/signal_route.h"
+#include "kernel/kernel_bond.h"
+#include "bond_message.h"
 
 static union { struct nlmsghdr align; char bytes[2048]; } queue;
 static size_t queued;
@@ -77,6 +79,36 @@ static void finish(struct nlmsghdr *nh)
     assert(queued <= sizeof(queue.bytes));
 }
 
+static bool bond_dump, bond_query_error;
+static unsigned int targeted_bond_gets;
+static uint8_t bond_mode = 1;
+static uint32_t active_member = 1001;
+static uint16_t ad_ports = 2;
+
+int __wrap_kernel_rtnl_getlink(int index, void *buf, size_t size);
+int __wrap_kernel_rtnl_getlink(int index, void *buf, size_t size)
+{
+    assert(bond_dump && index == 2 && size >= 512);
+    targeted_bond_gets++;
+    if (bond_query_error)
+        return -EIO;
+    memset(buf, 0, size);
+    bond_test_message(buf, name, index, bond_mode, active_member, ad_ports);
+    return 0;
+}
+
+static void queue_member(unsigned int index, unsigned int master)
+{
+    struct nlmsghdr *nh = message(RTM_NEWLINK, 0, sizeof(struct ifinfomsg));
+    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    ifi->ifi_index = index;
+    const char *member = index == 1001 ? "member1" : "member2";
+    attr(nh, IFLA_IFNAME, member, strlen(member) + 1);
+    if (master)
+        attr(nh, IFLA_MASTER, &master, sizeof(master));
+    finish(nh);
+}
+
 static uint32_t mtu = 1500;
 static const char *alias = "WAN";
 static uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
@@ -84,6 +116,11 @@ static uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
 static void queue_link(uint32_t seq)
 {
     struct nlmsghdr *nh = message(RTM_NEWLINK, seq, sizeof(struct ifinfomsg));
+    if (bond_dump) {
+        bond_test_message(nh, name, 2, bond_mode, active_member, ad_ports);
+        finish(nh);
+        return;
+    }
     struct ifinfomsg *ifi = NLMSG_DATA(nh);
     ifi->ifi_index = 2;
     ifi->ifi_flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
@@ -324,5 +361,59 @@ int main(void)
     close(pair[1]);
     graph_destroy(g);
     puts("RTNL address snapshot and resync: OK");
+
+    /* Realistic member-only multicast updates: no bond carrier edge.
+     * Even ports outside the graph trigger one targeted read per batch. */
+    g = graph_create();
+    assert(g);
+    name = "bond-test";
+    struct node *bond = graph_add_node(g, name, KIND_L2_BOND);
+    assert(bond);
+    bond->enabled = true;
+    bond_dump = true;
+    assert(signal_netlink_fd() >= 0);
+    assert(!signal_netlink_sync(g));
+    assert(bond->bond_observed && bond->bond_observed->active_slave_ifindex == 1001);
+    assert(targeted_bond_gets == 0);
+    unsigned int full_gets = getlinks;
+    active_member = 1002;
+    queue_member(1001, 2);
+    queue_member(1002, 2);
+    assert(signal_netlink_handle(g, &link_activity) && link_activity);
+    assert(bond->bond_observed->active_slave_ifindex == 1002 &&
+           targeted_bond_gets == 1 && getlinks == full_gets);
+    queue_member(1002, 2);
+    assert(!signal_netlink_handle(g, &link_activity) && link_activity);
+    assert(targeted_bond_gets == 2);
+    queue_member(1001, 99);
+    assert(!signal_netlink_handle(g, &link_activity) && link_activity);
+    assert(targeted_bond_gets == 2);
+
+    /* Full master multicast data does not require the targeted read. */
+    bond_mode = 4;
+    active_member = 0;
+    queue_link(0);
+    assert(signal_netlink_handle(g, &link_activity));
+    assert(bond->bond_observed->ad_value[BOND_AD_NUM_PORTS] == 2 &&
+           targeted_bond_gets == 2);
+    ad_ports = 1;
+    queue_member(1001, 2);
+    assert(signal_netlink_handle(g, &link_activity));
+    assert(bond->bond_observed->ad_value[BOND_AD_NUM_PORTS] == 1 &&
+           targeted_bond_gets == 3 && getlinks == full_gets);
+    bond_query_error = true;
+    queue_member(1001, 2);
+    assert(signal_netlink_handle(g, &link_activity) && !bond->bond_observed);
+    bond_query_error = false;
+    queue_member(1001, 2);
+    assert(signal_netlink_handle(g, &link_activity) && bond->bond_observed);
+    lost = true;
+    ad_ports = 2;
+    assert(signal_netlink_handle(g, &link_activity));
+    assert(bond->bond_observed->ad_value[BOND_AD_NUM_PORTS] == 2);
+    signal_netlink_close();
+    close(pair[1]);
+    graph_destroy(g);
+    puts("RTNL bond member refresh: OK");
     return 0;
 }

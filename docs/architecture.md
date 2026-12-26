@@ -310,3 +310,26 @@ generic link/carrier/master observation still works.
 See `examples/basic_bond.json` (independent veth pairs, VLAN on a bond,
 and a separate bond in a bridge) and `examples/bond_lacp.json`. Kernel
 bonding support (built in or available as a module) is required.
+
+### Bond observation
+
+`status` and `watch` report the observed `bond` object independently of
+the configured intent in `save`. In addition to the five supported options,
+it reports the kernel's active member name and ifindex (`active_slave`,
+`active_slave_ifindex`) and, when available, the current 802.3ad
+`ad_aggregator`, `ad_num_ports`, `ad_actor_key`, `ad_partner_key` and
+`ad_partner_mac`. Missing kernel attributes are not invented; an absent or
+unknown bond observation is null, an unresolvable active member name is
+null, and an unavailable LACP aggregator's fields are omitted. An explicit
+zero ifindex means no active member.
+
+The initial RTM_GETLINK dump and RTM_NEWLINK messages supply the observed
+attributes. Bond member notifications (including unconfigured members
+reporting their master ifindex) can indicate an active-member or LACP
+change even when the bond's own carrier is unchanged. The daemon coalesces
+these notifications into at most one read-only RTM_GETLINK per affected
+bond per processed event batch. A failed read clears the bond observation
+rather than publishing stale data; a subsequent notification or resync
+can restore it. No timer, polling, or new readiness signal is introduced.
+Observation is limited to kernel-notified changes; silent changes are
+not guaranteed to be detected until the next relevant event or resync.

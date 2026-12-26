@@ -114,7 +114,7 @@ test-basic-bridge: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 .PHONY: test-basic-bridge
 
 test-wait: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-wait tests/wait.c $^ -Wl,--wrap=getsockopt
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-wait tests/wait.c $^ -Wl,--wrap=getsockopt,--wrap=if_indextoname
 	./build-test-wait
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-wait-cli cli/lnmgr.c tests/wait_cli_socket.c -Wl,--wrap=socket,--wrap=connect
 	python3 tests/wait_cli.py
@@ -152,7 +152,8 @@ test-basic-addresses: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 
 test-address-sync: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-address-sync tests/address_sync.c $^ \
-	    -Wl,--wrap=socket,--wrap=setsockopt,--wrap=bind,--wrap=send,--wrap=recvmsg
+	    -Wl,--wrap=socket,--wrap=setsockopt,--wrap=bind,--wrap=send,--wrap=recvmsg \
+	    -Wl,--wrap=kernel_rtnl_getlink,--wrap=if_indextoname
 	./build-test-address-sync
 	rm -f build-test-address-sync
 

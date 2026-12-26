@@ -18,6 +18,8 @@
 #include "protocol.h"
 #include "signal/signal_address.h"
 #include "signal/signal_route.h"
+#include "kernel/kernel_bond.h"
+#include "bond_message.h"
 
 /* Deterministically exercise the kernel credential gate, even when the
  * tests run without privileges. The normal case still uses SO_PEERCRED. */
@@ -632,6 +634,83 @@ static bool observe_attributes(struct graph *g, const char *name,
         memcpy(RTA_DATA(a), attrs[i].value, attrs[i].len);
     }
     return signal_netlink_apply(g, &msg.nh);
+}
+
+static bool observe_bond(struct graph *g, uint8_t mode, uint32_t active,
+                         uint16_t ports)
+{
+    union { struct nlmsghdr align; char bytes[512]; } msg = {0};
+    bond_test_message(&msg.align, "bond-test", 42, mode, active, ports);
+    assert(msg.align.nlmsg_len <= sizeof(msg));
+    return signal_netlink_apply(g, &msg.align);
+}
+
+static void test_bond_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"id\":\"bond-test\",\"type\":\"bond\","
+        "\"enabled\":true,\"auto\":false,\"bond\":{\"mode\":\"active-backup\",\"miimon\":200}}"));
+    struct node *n = graph_find_node(g, "bond-test");
+    assert(n);
+    n->actions = &count_ops;
+    action_calls = 0;
+    int watch = request(g, "SUBSCRIBE bond-test\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"bond\": null");
+
+    assert(observe_bond(g, 1, 1001, 0));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"active_slave\": \"member1\", \"active_slave_ifindex\": 1001");
+    assert(n->state == NODE_ACTIVE && !n->activated && !action_calls);
+
+    /* Failover is observable without a state/carrier transition. */
+    assert(observe_bond(g, 1, 1002, 0));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"active_slave\": \"member2\", \"active_slave_ifindex\": 1002");
+    assert(!observe_bond(g, 1, 1002, 0));
+    socket_notify_subscribers(g, true);
+    expect_pending(watch);
+
+    assert(observe_bond(g, 4, 0, 2));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"ad_aggregator\": 2, \"ad_num_ports\": 2, \"ad_actor_key\": 15, \"ad_partner_key\": 15, \"ad_partner_mac\": \"02:00:00:00:00:63\"");
+    assert(observe_bond(g, 4, 0, 1));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"ad_num_ports\": 1");
+    int fd = request(g, "STATUS bond-test\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"mode\": \"802.3ad\", \"miimon\": 100, \"xmit_hash_policy\": \"layer2+3\", \"lacp_rate\": \"fast\", \"min_links\": 1");
+    close(fd);
+    fd = request(g, "STATUS\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"ad_num_ports\": 1");
+    close(fd);
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"bond\": { \"mode\": \"active-backup\", \"miimon\": 200 }", "ad_num_ports");
+    close(fd);
+
+    /* Missing aggregator is not stale previous aggregator data. */
+    assert(observe_bond(g, 4, 0, 0));
+    socket_notify_subscribers(g, true);
+    expect_line_filtered(watch, "\"active_slave\": null, \"active_slave_ifindex\": 0", "ad_num_ports");
+    /* Future enum value is reported numerically, not out-of-bounds. */
+    assert(observe_bond(g, 250, 0, 0));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"mode\": 250");
+    signal_netlink_invalidate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"bond\": null");
+    assert(observe_bond(g, 1, 1001, 0));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"active_slave\": \"member1\"");
+    assert(observe_link(g, "bond-test", 42, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"bond\": null");
+    assert(!n->bond_observed);
+    close(watch);
+    reap_disconnected();
+    graph_destroy(g);
+    puts("bond observation and watch: OK");
 }
 
 static void test_link_attribute_observation(void)
@@ -2059,6 +2138,7 @@ int main(void)
     test_wait_conditions();
     test_address_observation();
     test_link_attribute_observation();
+    test_bond_observation();
     test_route_observation();
     test_external_netdevs();
     test_signal_intent();

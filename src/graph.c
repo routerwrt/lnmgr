@@ -560,6 +560,39 @@ bool graph_observe_link_attrs(struct node *n, const struct link_attrs *attrs)
     return changed;
 }
 
+/* Runtime-only; share the existing link revision with WATCH. Compare
+ * actual fields, not structure padding. NULL denotes unknown/not a bond. */
+bool graph_observe_bond(struct node *n, const struct bond_observation *obs)
+{
+    struct bond_observation *old = n->bond_observed;
+    if (!obs || !obs->is_bond) {
+        if (!old)
+            return false;
+        free(old);
+        n->bond_observed = NULL;
+        n->link_attr_revision++;
+        return true;
+    }
+    if (old && old->attrs.mask == obs->attrs.mask &&
+        !memcmp(old->attrs.value, obs->attrs.value, sizeof(old->attrs.value)) &&
+        old->active_slave_known == obs->active_slave_known &&
+        old->active_slave_ifindex == obs->active_slave_ifindex &&
+        !strcmp(old->active_slave, obs->active_slave) &&
+        old->ad_mask == obs->ad_mask &&
+        !memcmp(old->ad_value, obs->ad_value, sizeof(old->ad_value)) &&
+        !memcmp(old->ad_partner_mac, obs->ad_partner_mac, sizeof(old->ad_partner_mac)))
+        return false;
+    if (!old) {
+        old = malloc(sizeof(*old));
+        if (!old)
+            return false;
+        n->bond_observed = old;
+    }
+    *old = *obs;
+    n->link_attr_revision++;
+    return true;
+}
+
 bool graph_clear_link_attrs(struct node *n)
 {
     bool changed = n->link_mtu_known || n->link_address_known ||
@@ -571,7 +604,8 @@ bool graph_clear_link_attrs(struct node *n)
     n->link_alias = NULL;
     if (changed)
         n->link_attr_revision++;
-    return changed;
+    n->bond_refresh_pending = false;
+    return graph_observe_bond(n, NULL) || changed;
 }
 
 /* Master port activation handles membership; the underlying virtual

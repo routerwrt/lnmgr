@@ -57,6 +57,7 @@ struct ip_address;
 struct ip_route;
 struct observed_address;
 struct observed_route;
+struct bond_observation;
 
 /*
  * Dependency edge
@@ -92,6 +93,8 @@ struct node {
     uint32_t link_mtu;
     uint8_t link_address[LINK_ADDRESS_SIZE];
     bool link_mtu_known, link_address_known, link_alias_known;
+    struct bond_observation *bond_observed; /* allocated only for kernel bonds */
+    bool bond_refresh_pending;
     char *link_alias; /* NULL for known-empty or unknown; allocate only nonempty */
     struct observed_address *observed_addresses;
     uint32_t ipv4_revision, ipv6_revision; /* address-set changes only */
@@ -177,6 +180,7 @@ bool graph_observe_link(struct node *n, unsigned int ifindex,
 /* Actual link attributes; never used as intent or activation conditions. */
 bool graph_observe_link_attrs(struct node *n, const struct link_attrs *attrs);
 bool graph_clear_link_attrs(struct node *n);
+bool graph_observe_bond(struct node *n, const struct bond_observation *obs);
 
 struct explain graph_explain_node(struct graph *g, const char *id);
 

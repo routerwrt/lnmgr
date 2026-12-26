@@ -19,6 +19,7 @@
 #include "graph.h"
 #include "kernel/kernel_address.h"
 #include "kernel/kernel_route.h"
+#include "features/features_bond.h"
 #include "signal/signal_address.h"
 #include "signal/signal_route.h"
 
@@ -564,6 +565,56 @@ static bool json_emit_link_attrs(int fd, const struct node *n)
     return write_all(fd, " }", 2);
 }
 
+static bool json_emit_bond(int fd, const struct node *n)
+{
+    const struct bond_observation *b = n->bond_observed;
+    if (!b && n->kind != KIND_L2_BOND)
+        return true;
+    if (!b || !link_attrs_visible(n))
+        return fd_printf_nb(fd, ", \"bond\": null");
+    if (!fd_printf_nb(fd, ", \"bond\": {"))
+        return false;
+    bool first = true;
+    for (unsigned int i = 0; i < BOND_OPTION_COUNT; i++) {
+        if (!(b->attrs.mask & (1u << i)))
+            continue;
+        if (!fd_printf_nb(fd, "%s \"%s\": ", first ? "" : ",", bond_option_name(i)))
+            return false;
+        first = false;
+        const char *name = bond_option_value_name(i, b->attrs.value[i]);
+        if (name ? !json_emit_string_nb(fd, name) :
+                   !fd_printf_nb(fd, "%u", b->attrs.value[i]))
+            return false;
+    }
+    if (!fd_printf_nb(fd, "%s \"active_slave\": ", first ? "" : ","))
+        return false;
+    if (b->active_slave[0] ? !json_emit_string_nb(fd, b->active_slave) :
+                            !fd_printf_nb(fd, "null"))
+        return false;
+    if (b->active_slave_known) {
+        if (!fd_printf_nb(fd, ", \"active_slave_ifindex\": %u", b->active_slave_ifindex))
+            return false;
+    } else if (!fd_printf_nb(fd, ", \"active_slave_ifindex\": null")) {
+        return false;
+    }
+    static const char *const ad_names[] = {
+        "ad_aggregator", "ad_num_ports", "ad_actor_key", "ad_partner_key"
+    };
+    for (unsigned int i = 0; i < BOND_AD_PARTNER_MAC; i++)
+        if ((b->ad_mask & (1u << i)) &&
+            !fd_printf_nb(fd, ", \"%s\": %u", ad_names[i],
+                          (unsigned int)b->ad_value[i]))
+            return false;
+    if (b->ad_mask & (1u << BOND_AD_PARTNER_MAC)) {
+        const uint8_t *a = b->ad_partner_mac;
+        if (!fd_printf_nb(fd, ", \"ad_partner_mac\": \"%02x:%02x:%02x:%02x:%02x:%02x\"",
+                          (unsigned int)a[0], (unsigned int)a[1], (unsigned int)a[2],
+                          (unsigned int)a[3], (unsigned int)a[4], (unsigned int)a[5]))
+            return false;
+    }
+    return write_all(fd, " }", 2);
+}
+
 static bool readiness_changed(struct node_state *ns, const struct node *n)
 {
     bool visible = link_attrs_visible(n);
@@ -777,7 +828,8 @@ static bool json_emit_node_status(int fd, struct node *n,
 
     return json_emit_action_error(fd, n) && json_emit_master(fd, n) &&
            json_emit_signals_nb(fd, n) && json_emit_addresses(fd, n) &&
-           json_emit_routes(fd, n) && json_emit_link_attrs(fd, n);
+           json_emit_routes(fd, n) && json_emit_link_attrs(fd, n) &&
+           json_emit_bond(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,

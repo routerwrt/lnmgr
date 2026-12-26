@@ -10,3 +10,6 @@ struct feat_bond {
 
 extern const struct node_feature_ops feature_bond_ops;
 void feature_bond_save(struct node *n, int fd);
+
+const char *bond_option_name(unsigned int opt);
+const char *bond_option_value_name(unsigned int opt, uint32_t value);

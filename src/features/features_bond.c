@@ -27,6 +27,22 @@ static const struct {
     [BOND_MIN_LINKS] = { "min_links", NULL },
 };
 
+const char *bond_option_name(unsigned int opt)
+{
+    return opt < BOND_OPTION_COUNT ? options[opt].name : NULL;
+}
+
+const char *bond_option_value_name(unsigned int opt, uint32_t value)
+{
+    if (opt >= BOND_OPTION_COUNT || !options[opt].values)
+        return NULL;
+    const char *const *names = options[opt].values;
+    for (uint32_t i = 0; names[i]; i++)
+        if (i == value)
+            return names[i];
+    return NULL;
+}
+
 static int parse_value(const char *js, const jsmntok_t *v,
                        unsigned int option, uint32_t *value)
 {

@@ -17,6 +17,7 @@
 #include "node.h"
 #include "signal_address.h"
 #include "signal_route.h"
+#include "kernel/kernel_bond.h"
 
 /* private netlink socket */
 static int nl_fd = -1;
@@ -136,12 +137,53 @@ static bool clear_link_state(struct graph *g, const char *ifname)
     return changed;
 }
 
+/* Bond failover and LACP can notify only the member, even while the
+ * master carrier stays up. Coalesce those notifications into one
+ * read-only GETLINK per affected bond after draining the event batch.
+ * Members need not be configured in our graph. */
+static void mark_bond_refresh(struct graph *g, unsigned int index,
+                              unsigned int master, unsigned int previous)
+{
+    for (struct node *n = g->nodes; n; n = n->next) {
+        if (!n->kernel_ifindex || !n->kernel_present ||
+            (!n->bond_observed && n->kind != KIND_L2_BOND))
+            continue;
+        if (n->kernel_ifindex == master || n->kernel_ifindex == previous ||
+            (n->bond_observed &&
+             n->bond_observed->active_slave_ifindex == index))
+            n->bond_refresh_pending = true;
+    }
+}
+
+static bool refresh_bonds(struct graph *g)
+{
+    bool changed = false;
+    for (struct node *n = g->nodes; n; n = n->next) {
+        if (!n->bond_refresh_pending)
+            continue;
+        n->bond_refresh_pending = false;
+        if (!n->kernel_present || !n->link_known || !n->kernel_ifindex)
+            continue;
+        struct bond_observation obs;
+        if (kernel_bond_get_observation(n->kernel_ifindex, &obs) < 0) {
+            /* Don't publish stale aggregator/active member as current.
+             * A later kernel notification or resync can restore it. */
+            changed |= graph_observe_bond(n, NULL);
+            continue;
+        }
+        kernel_bond_resolve_active(&obs);
+        changed |= graph_observe_bond(n, &obs);
+    }
+    return changed;
+}
+
 static bool apply_link_state(struct graph *g,
                              const char *ifname,
                              unsigned int flags,
                              unsigned int ifindex,
                              unsigned int master_ifindex,
-                             const struct link_attrs *attrs)
+                             const struct link_attrs *attrs,
+                             struct bond_observation *bond)
 {
     bool changed = false;
 
@@ -177,6 +219,8 @@ static bool apply_link_state(struct graph *g,
 
     changed |= graph_observe_link(n, ifindex, master_ifindex);
     changed |= graph_observe_link_attrs(n, attrs);
+    kernel_bond_resolve_active(bond);
+    changed |= graph_observe_bond(n, bond);
 
     /* ---- signals ---- */
     changed |= graph_set_signal(g, ifname, "carrier",
@@ -214,6 +258,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     const char *ifname = NULL;
     unsigned int master = 0;
     struct link_attrs attrs = {0};
+    struct bond_observation bond = {0};
     int attrlen = IFLA_PAYLOAD(nh);
     for (struct rtattr *rta = IFLA_RTA(ifi); RTA_OK(rta, attrlen);
          rta = RTA_NEXT(rta, attrlen)) {
@@ -227,6 +272,11 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
                 return false;
             memcpy(&master, RTA_DATA(rta), sizeof(master));
             break;
+        case IFLA_LINKINFO:
+            if (nh->nlmsg_type == RTM_NEWLINK &&
+                kernel_bond_parse_linkinfo(rta, &bond))
+                return false;
+            break;
         default:
             if (nh->nlmsg_type == RTM_NEWLINK &&
                 kernel_link_parse_attr(&attrs, rta))
@@ -237,6 +287,15 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
 
     if (!ifname || attrlen)
         return false;
+
+    /* Dump rows are already snapshots. Only live notifications trigger
+     * an additional targeted read, including events on untracked ports. */
+    if (!(nh->nlmsg_flags & NLM_F_MULTI)) {
+        struct node *old = graph_find_node(g, ifname);
+        mark_bond_refresh(g, (unsigned int)ifi->ifi_index, master,
+                          old && old->kernel_ifindex == (unsigned int)ifi->ifi_index ?
+                          old->kernel_master_ifindex : 0);
+    }
     if (nh->nlmsg_type == RTM_DELLINK) {
         struct node *n = graph_find_node(g, ifname);
         if (!n || (n->kernel_ifindex &&
@@ -246,7 +305,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     }
 
     return apply_link_state(g, ifname, ifi->ifi_flags,
-                            (unsigned int)ifi->ifi_index, master, &attrs);
+                            (unsigned int)ifi->ifi_index, master, &attrs, &bond);
 }
 
 /* ------------------------------------------------------------ */
@@ -483,7 +542,9 @@ int signal_netlink_sync(struct graph *g)
         n->link_known = true;
     }
     address_sync_needed = route_sync_needed = true;
-    return sync_observations(g);
+    ret = sync_observations(g);
+    refresh_bonds(g);
+    return ret;
 }
 
 bool signal_netlink_handle(struct graph *g, bool *link_activity)
@@ -538,6 +599,7 @@ bool signal_netlink_handle(struct graph *g, bool *link_activity)
         *link_activity |= dump_link_activity || full_sync_needed;
         changed = true;
     }
+    changed |= refresh_bonds(g);
     return changed;
 }
 

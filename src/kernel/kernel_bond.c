@@ -1,7 +1,7 @@
 #include <errno.h>
 #include <string.h>
 
-#include <linux/if.h>
+#include <net/if.h>
 #include <linux/rtnetlink.h>
 
 #include "kernel_bond.h"
@@ -173,4 +173,107 @@ int kernel_bond_add_port(const char *bond, const char *port)
     uint32_t m = (uint32_t)master;
     put_attr(&req.nh, IFLA_MASTER, &m, sizeof(m));
     return kernel_rtnl_ack(&req.nh);
+}
+
+static int parse_ad_info(const struct rtattr *data, struct bond_observation *obs)
+{
+    static const uint16_t types[BOND_AD_FIELD_COUNT] = {
+        IFLA_BOND_AD_INFO_AGGREGATOR, IFLA_BOND_AD_INFO_NUM_PORTS,
+        IFLA_BOND_AD_INFO_ACTOR_KEY, IFLA_BOND_AD_INFO_PARTNER_KEY,
+        IFLA_BOND_AD_INFO_PARTNER_MAC,
+    };
+    int len = RTA_PAYLOAD(data);
+    for (struct rtattr *a = RTA_DATA(data); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+        for (unsigned int i = 0; i < BOND_AD_FIELD_COUNT; i++) {
+            if ((a->rta_type & NLA_TYPE_MASK) != types[i])
+                continue;
+            bool mac = i == BOND_AD_PARTNER_MAC;
+            size_t size = mac ? sizeof(obs->ad_partner_mac) :
+                                sizeof(obs->ad_value[0]);
+            if (RTA_PAYLOAD(a) != size)
+                return -EPROTO;
+            memcpy(mac ? (void *)obs->ad_partner_mac : (void *)&obs->ad_value[i],
+                   RTA_DATA(a), size);
+            obs->ad_mask |= 1u << i;
+            break;
+        }
+    }
+    return len ? -EPROTO : 0;
+}
+
+int kernel_bond_parse_linkinfo(const struct rtattr *info,
+                              struct bond_observation *obs)
+{
+    memset(obs, 0, sizeof(*obs));
+    int len = RTA_PAYLOAD(info);
+    const struct rtattr *data = NULL;
+    for (struct rtattr *a = RTA_DATA(info); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+        switch (a->rta_type & NLA_TYPE_MASK) {
+        case IFLA_INFO_KIND:
+            obs->is_bond = RTA_PAYLOAD(a) == sizeof("bond") &&
+                           !memcmp(RTA_DATA(a), "bond", sizeof("bond"));
+            break;
+        case IFLA_INFO_DATA:
+            data = a;
+            break;
+        }
+    }
+    if (len)
+        return -EPROTO;
+    if (!obs->is_bond || !data)
+        return 0;
+    len = RTA_PAYLOAD(data);
+    for (struct rtattr *a = RTA_DATA(data); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+        unsigned int type = a->rta_type & NLA_TYPE_MASK;
+        if (type == IFLA_BOND_ACTIVE_SLAVE) {
+            if (RTA_PAYLOAD(a) != sizeof(obs->active_slave_ifindex))
+                return -EPROTO;
+            memcpy(&obs->active_slave_ifindex, RTA_DATA(a),
+                   sizeof(obs->active_slave_ifindex));
+            obs->active_slave_known = true;
+        } else if (type == IFLA_BOND_AD_INFO) {
+            int ret = parse_ad_info(a, obs);
+            if (ret)
+                return ret;
+        } else {
+            for (unsigned int opt = 0; opt < BOND_OPTION_COUNT; opt++) {
+                if (type != attr_types[opt])
+                    continue;
+                if (is_u32(opt)) {
+                    if (RTA_PAYLOAD(a) != sizeof(uint32_t))
+                        return -EPROTO;
+                    memcpy(&obs->attrs.value[opt], RTA_DATA(a), sizeof(uint32_t));
+                } else {
+                    if (RTA_PAYLOAD(a) != sizeof(uint8_t))
+                        return -EPROTO;
+                    obs->attrs.value[opt] = *(uint8_t *)RTA_DATA(a);
+                }
+                obs->attrs.mask |= 1u << opt;
+                break;
+            }
+        }
+    }
+    return len ? -EPROTO : 0;
+}
+
+int kernel_bond_get_observation(int index, struct bond_observation *obs)
+{
+    union { struct nlmsghdr align; char buf[8192]; } reply;
+    int ret = kernel_rtnl_getlink(index, reply.buf, sizeof(reply.buf));
+    if (ret)
+        return ret;
+    memset(obs, 0, sizeof(*obs));
+    struct nlmsghdr *nh = (void *)reply.buf;
+    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    struct rtattr *info = find_attr(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINKINFO);
+    return info ? kernel_bond_parse_linkinfo(info, obs) : 0;
+}
+
+void kernel_bond_resolve_active(struct bond_observation *obs)
+{
+    _Static_assert(sizeof(obs->active_slave) == IF_NAMESIZE, "interface name size");
+    memset(obs->active_slave, 0, sizeof(obs->active_slave));
+    if (obs->active_slave_known && obs->active_slave_ifindex &&
+        !if_indextoname(obs->active_slave_ifindex, obs->active_slave))
+        obs->active_slave[0] = '\0';
 }
