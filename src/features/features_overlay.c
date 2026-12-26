@@ -16,6 +16,16 @@ static const char *const names[OV_COUNT] = {
 };
 static const char *const df_names[] = {"unset", "set", "inherit"};
 
+const char *feature_overlay_field_name(unsigned int field)
+{
+    return field < OV_COUNT ? names[field] : NULL;
+}
+
+const char *feature_overlay_df_name(uint32_t value)
+{
+    return value < ARRAY_SIZE(df_names) ? df_names[value] : NULL;
+}
+
 bool feature_overlay_kind(node_kind_t kind)
 {
     return kind == KIND_LINK_VXLAN || kind == KIND_LINK_GENEVE;

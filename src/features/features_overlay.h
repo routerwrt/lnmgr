@@ -15,3 +15,6 @@ bool feature_overlay_kind(node_kind_t kind);
 const struct feat_overlay *feature_overlay_find(struct node *n);
 int feature_overlay_validate_node(struct node *n);
 void feature_overlay_save(struct node *n, int fd);
+
+const char *feature_overlay_field_name(unsigned int field);
+const char *feature_overlay_df_name(uint32_t value);

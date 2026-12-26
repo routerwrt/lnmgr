@@ -69,3 +69,14 @@ struct overlay_attrs {
 
 int kernel_overlay_create(const char *name, node_kind_t kind, const char *dev,
                           const struct overlay_attrs *attrs);
+
+/* Same attributes as intent, but only fields actually seen in RTNL.
+ * OV_DEV stores the observed ifindex, not a configured device name. */
+struct overlay_observation {
+    node_kind_t kind;
+    struct overlay_attrs attrs;
+    bool external;
+};
+
+int kernel_overlay_parse_linkinfo(const struct rtattr *info,
+                                  struct overlay_observation *obs);

@@ -668,6 +668,35 @@ bool graph_observe_tunnel(struct node *n, const struct tunnel_observation *obs)
     return true;
 }
 
+bool graph_observe_overlay(struct node *n, const struct overlay_observation *obs)
+{
+    struct overlay_observation *old = n->overlay_observed;
+    if (!obs || !obs->kind) {
+        if (!old)
+            return false;
+        free(old);
+        n->overlay_observed = NULL;
+    } else {
+        const struct overlay_attrs *a = &obs->attrs;
+        if (old && old->kind == obs->kind && old->external == obs->external &&
+            old->attrs.fields == a->fields && old->attrs.family == a->family &&
+            !memcmp(old->attrs.local, a->local, sizeof(a->local)) &&
+            !memcmp(old->attrs.remote, a->remote, sizeof(a->remote)) &&
+            !memcmp(old->attrs.value, a->value, sizeof(a->value)) &&
+            !memcmp(old->attrs.srcport, a->srcport, sizeof(a->srcport)))
+            return false;
+        if (!old) {
+            old = malloc(sizeof(*old));
+            if (!old)
+                return false;
+            n->overlay_observed = old;
+        }
+        *old = *obs;
+    }
+    n->link_attr_revision++;
+    return true;
+}
+
 bool graph_clear_link_attrs(struct node *n)
 {
     bool changed = n->link_mtu_known || n->link_address_known ||
@@ -683,6 +712,7 @@ bool graph_clear_link_attrs(struct node *n)
     changed |= graph_observe_bond(n, NULL);
     changed |= graph_observe_macipvlan(n, NULL);
     changed |= graph_observe_tunnel(n, NULL);
+    changed |= graph_observe_overlay(n, NULL);
     return changed;
 }
 

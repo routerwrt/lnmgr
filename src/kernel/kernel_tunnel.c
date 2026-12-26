@@ -420,3 +420,117 @@ int kernel_overlay_create(const char *name, node_kind_t kind, const char *dev,
     }
     return 0;
 }
+
+/* GETLINK emits TTL_INHERIT as u8 for both kinds, including VXLAN
+ * (where NEWLINK instead accepts a flag). Do not infer fixed TTL from
+ * a partial dump without the inheritance attribute. */
+int kernel_overlay_parse_linkinfo(const struct rtattr *info,
+                                  struct overlay_observation *obs)
+{
+    memset(obs, 0, sizeof(*obs));
+    const struct rtattr *type = nested(info, IFLA_INFO_KIND);
+    const struct rtattr *data = nested(info, IFLA_INFO_DATA);
+    bool vx = matches(type, "vxlan", sizeof("vxlan"));
+    if (!vx && !matches(type, "geneve", sizeof("geneve")))
+        return 0;
+    obs->kind = vx ? KIND_LINK_VXLAN : KIND_LINK_GENEVE;
+    if (!data)
+        return 0;
+    struct overlay_attrs *a = &obs->attrs;
+    uint8_t inherit = 0;
+    bool inherit_known = false;
+    const struct {
+        uint16_t type;
+        uint8_t field, size;
+    } fields[] = {
+#define ATTR(f, v, g, n) { vx ? IFLA_VXLAN_##v : IFLA_GENEVE_##g, OV_##f, n }
+#define VX(f, v, n) { vx ? IFLA_VXLAN_##v : 0, OV_##f, n }
+        ATTR(ID, ID, ID, 4),
+        ATTR(PORT, PORT, PORT, 2),
+        ATTR(TTL, TTL, TTL, 1),
+        ATTR(TOS, TOS, TOS, 1),
+        ATTR(DF, DF, DF, 1),
+        ATTR(LABEL, LABEL, LABEL, 4),
+        ATTR(CSUM, UDP_CSUM, UDP_CSUM, 1),
+        ATTR(ZERO_TX, UDP_ZERO_CSUM6_TX, UDP_ZERO_CSUM6_TX, 1),
+        ATTR(ZERO_RX, UDP_ZERO_CSUM6_RX, UDP_ZERO_CSUM6_RX, 1),
+        VX(DEV, LINK, 4),
+        VX(LEARNING, LEARNING, 1),
+        VX(AGEING, AGEING, 4),
+        VX(LIMIT, LIMIT, 4),
+        VX(SRCPORT, PORT_RANGE, 4),
+#undef ATTR
+#undef VX
+    };
+    int len = RTA_PAYLOAD(data);
+    for (const struct rtattr *r = RTA_DATA(data); RTA_OK(r, len); r = RTA_NEXT(r, len)) {
+        unsigned int k = r->rta_type & NLA_TYPE_MASK;
+        if (k == (vx ? IFLA_VXLAN_TTL_INHERIT : IFLA_GENEVE_TTL_INHERIT)) {
+            if (RTA_PAYLOAD(r) != 1)
+                return -EPROTO;
+            memcpy(&inherit, RTA_DATA(r), 1);
+            inherit_known = true;
+            continue;
+        }
+        if (k == (vx ? IFLA_VXLAN_COLLECT_METADATA : IFLA_GENEVE_COLLECT_METADATA)) {
+            if (RTA_PAYLOAD(r) != (vx ? 1u : 0u))
+                return -EPROTO;
+            obs->external = !vx || !zero_or_missing(r);
+            continue;
+        }
+        bool local = vx && (k == IFLA_VXLAN_LOCAL || k == IFLA_VXLAN_LOCAL6);
+        bool remote = k == (vx ? IFLA_VXLAN_GROUP : IFLA_GENEVE_REMOTE) ||
+                      k == (vx ? IFLA_VXLAN_GROUP6 : IFLA_GENEVE_REMOTE6);
+        if (local || remote) {
+            bool ip6 = k == (vx ? IFLA_VXLAN_GROUP6 : IFLA_GENEVE_REMOTE6) ||
+                       (local && k == IFLA_VXLAN_LOCAL6);
+            int family = ip6 ? AF_INET6 : AF_INET;
+            size_t size = ip6 ? 16 : 4;
+            if (RTA_PAYLOAD(r) != size || (a->family && a->family != family))
+                return -EPROTO;
+            a->family = family;
+            memcpy(local ? a->local : a->remote, RTA_DATA(r), size);
+            a->fields |= OV_FIELD(local ? OV_LOCAL : OV_REMOTE);
+            continue;
+        }
+        for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
+            if (!fields[i].type || fields[i].type != k)
+                continue;
+            unsigned int f = fields[i].field;
+            if (RTA_PAYLOAD(r) != fields[i].size)
+                return -EPROTO;
+            if (f == OV_SRCPORT) {
+                memcpy(a->srcport, RTA_DATA(r), sizeof(a->srcport));
+                a->srcport[0] = ntohs(a->srcport[0]);
+                a->srcport[1] = ntohs(a->srcport[1]);
+            } else if (fields[i].size == 1) {
+                a->value[f] = *(const uint8_t *)RTA_DATA(r);
+            } else if (fields[i].size == 2) {
+                uint16_t v;
+                memcpy(&v, RTA_DATA(r), sizeof(v));
+                a->value[f] = ntohs(v);
+            } else {
+                memcpy(&a->value[f], RTA_DATA(r), sizeof(uint32_t));
+                if (f == OV_LABEL)
+                    a->value[f] = ntohl(a->value[f]);
+            }
+            a->fields |= OV_FIELD(f);
+            break;
+        }
+    }
+    if (len)
+        return -EPROTO;
+    if (inherit_known && inherit) {
+        a->value[OV_TTL] = OV_TTL_INHERIT;
+        a->fields |= OV_FIELD(OV_TTL);
+    } else if (!inherit_known) {
+        a->value[OV_TTL] = 0;
+        a->fields &= ~OV_FIELD(OV_TTL);
+    }
+    if (vx && (a->fields & OV_FIELD(OV_REMOTE)) &&
+        (a->family == AF_INET ? (a->remote[0] & 0xf0) == 0xe0 : a->remote[0] == 0xff)) {
+        a->fields &= ~OV_FIELD(OV_REMOTE);
+        a->fields |= OV_FIELD(OV_GROUP);
+    }
+    return 0;
+}

@@ -22,6 +22,7 @@
 #include "features/features_bond.h"
 #include "features/features_macipvlan.h"
 #include "features/features_tunnel.h"
+#include "features/features_overlay.h"
 #include <linux/if_link.h>
 #include <linux/ip6_tunnel.h>
 #include "signal/signal_address.h"
@@ -782,6 +783,83 @@ static bool json_emit_tunnel(int fd, const struct node *n)
     return write_all(fd, " }", 2);
 }
 
+/* Configuration-style names, but only actual kernel values. */
+static bool json_emit_overlay(int fd, const struct node *n)
+{
+    const struct overlay_observation *o = n->overlay_observed;
+    node_kind_t kind = o ? o->kind : n->kind;
+    if (!feature_overlay_kind(kind))
+        return true;
+    const char *name = node_kind_lookup(kind)->name;
+    if (!o || !link_attrs_visible(n))
+        return fd_printf_nb(fd, ", \"%s\": null", name);
+
+    /* Bounded fixed-size fields only; batch the object into one write so
+     * an all-node snapshot does not consume a socket buffer per field. */
+    char json[768];
+    size_t used = 0;
+#define APPEND(...) do { \
+    int count = snprintf(json + used, sizeof(json) - used, __VA_ARGS__); \
+    if (count < 0 || (size_t)count >= sizeof(json) - used) return false; \
+    used += (size_t)count; \
+} while (0)
+    APPEND(", \"%s\": {", name);
+    const struct overlay_attrs *a = &o->attrs;
+    bool first = true;
+    for (unsigned int f = 0; f < OV_COUNT; f++) {
+        /* Like the other link types, report an unbound/unknown underlay
+         * as null, never a foreign network namespace's ifindex. */
+        if (!(a->fields & OV_FIELD(f)) &&
+            !(f == OV_DEV && kind == KIND_LINK_VXLAN))
+            continue;
+        const char *key = f == OV_DEV ? "dev_ifindex" : feature_overlay_field_name(f);
+        APPEND("%s \"%s\": ", first ? "" : ",", key);
+        first = false;
+        uint32_t v = a->value[f];
+        switch (f) {
+        case OV_REMOTE: case OV_GROUP: case OV_LOCAL: {
+            char buf[INET6_ADDRSTRLEN];
+            if (!inet_ntop(a->family, f == OV_LOCAL ? a->local : a->remote,
+                           buf, sizeof(buf)))
+                return false;
+            APPEND("\"%s\"", buf);
+            break;
+        }
+        case OV_DEV:
+            if (v)
+                APPEND("%u", v);
+            else
+                APPEND("null");
+            break;
+        case OV_SRCPORT:
+            APPEND("[%u,%u]", (unsigned)a->srcport[0], (unsigned)a->srcport[1]);
+            break;
+        case OV_DF: {
+            const char *df = feature_overlay_df_name(v);
+            if (df)
+                APPEND("\"%s\"", df);
+            else
+                APPEND("%u", v);
+            break;
+        }
+        case OV_LEARNING: case OV_CSUM: case OV_ZERO_TX: case OV_ZERO_RX:
+            APPEND("%s", v ? "true" : "false");
+            break;
+        default:
+            if ((f == OV_TTL && v == OV_TTL_INHERIT) || (f == OV_TOS && v == 1))
+                APPEND("\"inherit\"");
+            else
+                APPEND("%u", v);
+            break;
+        }
+    }
+    if (o->external)
+        APPEND("%s \"external\": true", first ? "" : ",");
+    APPEND(" }");
+#undef APPEND
+    return write_all(fd, json, used);
+}
+
 static bool json_emit_vrf(int fd, const struct node *n)
 {
     bool relevant = n->vrf_ifindex || n->kind == KIND_L3_VRF ||
@@ -1019,7 +1097,8 @@ static bool json_emit_node_status(int fd, struct node *n,
            json_emit_signals_nb(fd, n) && json_emit_addresses(fd, n) &&
            json_emit_routes(fd, n) && json_emit_link_attrs(fd, n) &&
            json_emit_bond(fd, n) && json_emit_macipvlan(fd, n) &&
-           json_emit_vrf(fd, n) && json_emit_tunnel(fd, n);
+           json_emit_vrf(fd, n) && json_emit_tunnel(fd, n) &&
+           json_emit_overlay(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,

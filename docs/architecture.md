@@ -581,10 +581,28 @@ match. Known unsupported modes are rejected. Unspecified tunables
 are not reconciled; mismatches do not delete or reconfigure devices.
 SAVE exports intent, not kernel defaults or observed attributes.
 Passive typed nodes may omit the feature object. Overlay-specific
-observation is deferred to a separate change.
+observation is separate from configuration intent.
 
 See `examples/basic_overlays.json` for IPv4/IPv6 unicast VXLAN and
 GENEVE in a VLAN-filtering bridge, plus two multicast VXLAN examples
 on an isolated veth underlay. This tests creation and port membership,
 not remote reachability. FDB management, metadata/external mode,
 GBP/GPE, and GENEVE option/control-plane management are not included.
+
+STATUS and WATCH expose an observed `vxlan` or `geneve` object named
+after the actual kernel kind, also for generic `netdev` nodes.
+The shared decoder reads existing RTNL link dumps and notifications:
+VNI, remote/group and local endpoints, UDP destination port, TTL,
+TOS, DF, flowlabel, checksum flags, and VXLAN's underlay ifindex,
+learning, ageing, FDB limit and source port range.
+The reported fields are the actual kernel values, including defaults
+if reported by the kernel; missing attributes are omitted.
+TTL 0 is distinct from "inherit" (which requires a reported
+inheritance flag); VXLAN multicast endpoints are reported as
+`group` rather than `remote`. A VXLAN with no known local underlay
+index uses `dev_ifindex: null`. A reported metadata mode is indicated
+by `external: true`, but is not supported as configuration intent.
+Typed absent or invalidated nodes report null; removal clears the
+observation. Identical notifications do not emit duplicate events.
+No polling, FDB monitoring, or reconciliation is added. SAVE retains
+the original intent, regardless of observed values.

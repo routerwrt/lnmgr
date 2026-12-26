@@ -1163,6 +1163,225 @@ static void test_tunnel6_observation(void)
     puts("IPv6 tunnel observation and watch: OK");
 }
 
+/* Model GETLINK payloads, not the creation request: notably VXLAN's
+ * TTL_INHERIT is a byte in these messages. */
+static bool observe_overlay(struct graph *g, const char *name, uint32_t index,
+                            bool vx, const struct overlay_attrs *a,
+                            bool remote_ns, bool malformed, bool external,
+                            bool inherit_known)
+{
+    union { struct nlmsghdr nh; char buf[512]; } msg = {0};
+    struct nlmsghdr *nh = &msg.nh;
+    nh->nlmsg_type = RTM_NEWLINK;
+    nh->nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    ifi->ifi_index = index;
+    ifi->ifi_flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
+    bond_test_attr(nh, IFLA_IFNAME, name, strlen(name) + 1);
+    if (remote_ns) {
+        int32_t netnsid = 0;
+        bond_test_attr(nh, IFLA_LINK_NETNSID, &netnsid, sizeof(netnsid));
+    }
+    const char *kind = vx ? "vxlan" : "geneve";
+    struct rtattr *info = bond_test_attr(nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
+    bond_test_attr(nh, IFLA_INFO_KIND, kind, strlen(kind) + 1);
+    struct rtattr *data = bond_test_attr(nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
+    bool ip6 = a->family == AF_INET6;
+    size_t addrlen = ip6 ? 16 : 4;
+    if (a->fields & (OV_FIELD(OV_REMOTE) | OV_FIELD(OV_GROUP)))
+        bond_test_attr(nh, vx ? (ip6 ? IFLA_VXLAN_GROUP6 : IFLA_VXLAN_GROUP) :
+                      (ip6 ? IFLA_GENEVE_REMOTE6 : IFLA_GENEVE_REMOTE), a->remote, addrlen);
+    if (vx && (a->fields & OV_FIELD(OV_LOCAL)))
+        bond_test_attr(nh, ip6 ? IFLA_VXLAN_LOCAL6 : IFLA_VXLAN_LOCAL, a->local, addrlen);
+    uint8_t ttl = a->value[OV_TTL] == OV_TTL_INHERIT ? 0 : a->value[OV_TTL];
+    uint8_t inherit = a->value[OV_TTL] == OV_TTL_INHERIT;
+    uint8_t tos = a->value[OV_TOS], df = a->value[OV_DF];
+    uint8_t csum = a->value[OV_CSUM], ztx = a->value[OV_ZERO_TX], zrx = a->value[OV_ZERO_RX];
+    uint8_t learn = a->value[OV_LEARNING];
+    uint16_t port = htons(a->value[OV_PORT]);
+    uint32_t label = htonl(a->value[OV_LABEL]);
+    uint16_t ports[] = {htons(a->srcport[0]), htons(a->srcport[1])};
+#define ATTR(f, v, gn, x) do { if (a->fields & OV_FIELD(OV_##f)) \
+    bond_test_attr(nh, vx ? IFLA_VXLAN_##v : IFLA_GENEVE_##gn, &(x), sizeof(x)); } while (0)
+#define VX(f, v, x) do { if (vx && (a->fields & OV_FIELD(OV_##f))) \
+    bond_test_attr(nh, IFLA_VXLAN_##v, &(x), sizeof(x)); } while (0)
+    ATTR(ID, ID, ID, a->value[OV_ID]);
+    ATTR(PORT, PORT, PORT, port);
+    ATTR(TTL, TTL, TTL, ttl);
+    if (inherit_known)
+        bond_test_attr(nh, vx ? IFLA_VXLAN_TTL_INHERIT : IFLA_GENEVE_TTL_INHERIT,
+                       &inherit, sizeof(inherit));
+    ATTR(TOS, TOS, TOS, tos);
+    ATTR(DF, DF, DF, df);
+    ATTR(LABEL, LABEL, LABEL, label);
+    ATTR(CSUM, UDP_CSUM, UDP_CSUM, csum);
+    ATTR(ZERO_TX, UDP_ZERO_CSUM6_TX, UDP_ZERO_CSUM6_TX, ztx);
+    ATTR(ZERO_RX, UDP_ZERO_CSUM6_RX, UDP_ZERO_CSUM6_RX, zrx);
+    VX(DEV, LINK, a->value[OV_DEV]);
+    VX(LEARNING, LEARNING, learn);
+    VX(AGEING, AGEING, a->value[OV_AGEING]);
+    VX(LIMIT, LIMIT, a->value[OV_LIMIT]);
+    VX(SRCPORT, PORT_RANGE, ports);
+#undef VX
+#undef ATTR
+    uint8_t metadata = external;
+    if (vx || external)
+        bond_test_attr(nh, vx ? IFLA_VXLAN_COLLECT_METADATA : IFLA_GENEVE_COLLECT_METADATA,
+                       &metadata, vx ? 1 : 0);
+    if (malformed)
+        bond_test_attr(nh, vx ? IFLA_VXLAN_PORT : IFLA_GENEVE_PORT,
+                       &index, sizeof(index));
+    bond_test_end(nh, data);
+    bond_test_end(nh, info);
+    assert(nh->nlmsg_len <= sizeof(msg));
+    return signal_netlink_apply(g, nh);
+}
+
+static void test_overlay_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"id\":\"vx4\",\"type\":\"vxlan\","
+           "\"enabled\":true,\"auto\":false,\"vxlan\":{\"id\":1000,\"remote\":\"192.0.2.20\","
+           "\"ttl\":64,\"learning\":true}}"));
+    assert(!config_add_node_json(g, "{\"id\":\"vx6\",\"type\":\"vxlan\",\"auto\":false,\"enabled\":true}"));
+    assert(!config_add_node_json(g, "{\"id\":\"gn4\",\"type\":\"geneve\",\"auto\":false,\"enabled\":true}"));
+    assert(!config_add_node_json(g, "{\"id\":\"gn6\",\"type\":\"netdev\",\"auto\":false,\"enabled\":true}"));
+    assert(!config_add_node_json(g, "{\"id\":\"mc4\",\"type\":\"netdev\",\"auto\":false,\"enabled\":true}"));
+    assert(!config_add_node_json(g, "{\"id\":\"mc6\",\"type\":\"vxlan\",\"auto\":false,\"enabled\":true}"));
+    const char *names[] = {"vx4", "vx6", "gn4", "gn6", "mc4", "mc6"};
+    const char *expected[] = {
+        "\"vxlan\": { \"id\": 1000, \"remote\": \"192.0.2.20\", \"dstport\": 4789, \"ttl\": 64, \"tos\": \"inherit\", \"df\": \"inherit\", \"flowlabel\": 0, \"udpcsum\": true, \"udp6zerocsumtx\": false, \"udp6zerocsumrx\": false, \"local\": \"192.0.2.10\", \"dev_ifindex\": 5, \"learning\": true, \"ageing\": 300, \"maxaddress\": 256, \"srcport\": [40000,45000] }",
+        "\"vxlan\": { \"id\": 1001, \"remote\": \"fd00:80::20\", \"dstport\": 4789, \"ttl\": \"inherit\", \"tos\": \"inherit\", \"df\": \"inherit\", \"flowlabel\": 74565",
+        "\"geneve\": { \"id\": 2000, \"remote\": \"192.0.2.20\", \"dstport\": 6081, \"ttl\": 64, \"tos\": \"inherit\", \"df\": \"inherit\", \"flowlabel\": 0, \"udpcsum\": true, \"udp6zerocsumrx\": false }",
+        "\"geneve\": { \"id\": 2001, \"remote\": \"fd00:80::20\", \"dstport\": 6081, \"ttl\": \"inherit\", \"tos\": \"inherit\", \"df\": \"inherit\", \"flowlabel\": 74565, \"udp6zerocsumtx\": false, \"udp6zerocsumrx\": false }",
+        "\"group\": \"239.1.1.100\", \"learning\": true",
+        "\"group\": \"ff05::100\", \"learning\": true"
+    };
+    struct overlay_attrs all[6] = {0};
+    int w[6];
+    action_calls = 0;
+    for (unsigned int i = 0; i < ARRAY_SIZE(names); i++) {
+        struct node *n = graph_find_node(g, names[i]);
+        assert(n);
+        n->actions = &count_ops;
+        bool vx = i < 2 || i >= 4, ip6 = i & 1;
+        struct overlay_attrs *a = &all[i];
+        a->family = ip6 ? AF_INET6 : AF_INET;
+        a->fields = OV_FIELD(OV_ID) | OV_FIELD(OV_REMOTE) | OV_FIELD(OV_PORT) |
+                    OV_FIELD(OV_TTL) | OV_FIELD(OV_TOS) | OV_FIELD(OV_DF) |
+                    OV_FIELD(OV_LABEL) | OV_FIELD(OV_ZERO_RX);
+        a->value[OV_ID] = (vx ? (i >= 4 ? 3000 : 1000) : 2000) + ip6;
+        a->value[OV_PORT] = vx ? 4789 : 6081;
+        a->value[OV_TTL] = ip6 ? OV_TTL_INHERIT : 64;
+        a->value[OV_TOS] = 1;
+        a->value[OV_DF] = 2;
+        a->value[OV_LABEL] = ip6 ? 74565 : 0;
+        if (vx || !ip6) {
+            a->fields |= OV_FIELD(OV_CSUM);
+            a->value[OV_CSUM] = 1;
+        }
+        if (vx || ip6)
+            a->fields |= OV_FIELD(OV_ZERO_TX);
+        if (vx) {
+            a->fields |= OV_FIELD(OV_LOCAL) | OV_FIELD(OV_DEV) | OV_FIELD(OV_LEARNING) |
+                         OV_FIELD(OV_AGEING) | OV_FIELD(OV_LIMIT) | OV_FIELD(OV_SRCPORT);
+            a->value[OV_DEV] = 5;
+            a->value[OV_LEARNING] = 1;
+            a->value[OV_AGEING] = 300;
+            a->value[OV_LIMIT] = 256;
+            if (!i) {
+                a->srcport[0] = 40000; a->srcport[1] = 45000;
+            }
+            assert(inet_pton(a->family, ip6 ? "fd00:80::10" : "192.0.2.10", a->local) == 1);
+        }
+        const char *dst = i >= 4 ? (ip6 ? "ff05::100" : "239.1.1.100") :
+                                  (ip6 ? "fd00:80::20" : "192.0.2.20");
+        assert(inet_pton(a->family, dst, a->remote) == 1);
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "SUBSCRIBE %s\n", names[i]);
+        w[i] = request(g, cmd, SOCKET_KEEP);
+        expect_line_contains(w[i], i == 3 || i == 4 ? "\"type\": \"snapshot\"" :
+                                   vx ? "\"vxlan\": null" : "\"geneve\": null");
+        assert(observe_overlay(g, names[i], i + 70, vx, a, false, false, false, true));
+        graph_evaluate(g);
+        socket_notify_subscribers(g, true);
+        expect_line_contains(w[i], expected[i]);
+        assert(n->state == NODE_ACTIVE && !n->activated);
+        assert(!observe_overlay(g, names[i], i + 70, vx, a, false, false, false, true));
+        socket_notify_subscribers(g, true);
+        expect_pending(w[i]);
+    }
+    int fd = request(g, "STATUS vx4\n", SOCKET_CLOSE);
+    expect_line_contains(fd, expected[0]);
+    close(fd);
+    fd = request(g, "STATUS\n", SOCKET_CLOSE);
+    expect_line_contains(fd, expected[3]);
+    close(fd);
+
+    struct overlay_attrs a = all[0];
+    a.value[OV_TTL] = 0;
+    a.value[OV_LEARNING] = 0;
+    a.value[OV_AGEING] = 60;
+    assert(inet_pton(AF_INET, "192.0.2.30", a.remote) == 1);
+    assert(observe_overlay(g, "vx4", 70, true, &a, false, false, false, true));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"learning\": false, \"ageing\": 60");
+    fd = request(g, "STATUS vx4\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"remote\": \"192.0.2.30\", \"dstport\": 4789, \"ttl\": 0");
+    close(fd);
+    assert(!observe_overlay(g, "vx4", 70, true, &a, false, true, false, true));
+    socket_notify_subscribers(g, true);
+    expect_pending(w[0]);
+
+    struct overlay_attrs b = all[3];
+    b.value[OV_TTL] = 32;
+    b.value[OV_LABEL] = 1;
+    assert(observe_overlay(g, "gn6", 73, false, &b, false, false, false, true));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[3], "\"ttl\": 32, \"tos\": \"inherit\", \"df\": \"inherit\", \"flowlabel\": 1");
+    b.fields = 0;
+    assert(observe_overlay(g, "gn6", 73, false, &b, false, false, true, false));
+    socket_notify_subscribers(g, true);
+    expect_line_filtered(w[3], "\"geneve\": { \"external\": true }", "\"ttl\"");
+    assert(observe_overlay(g, "vx4", 70, true, &a, true, false, false, true));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"dev_ifindex\": null");
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"vxlan\": { \"id\": 1000, \"remote\": \"192.0.2.20\", \"ttl\": 64, \"learning\": true }", "192.0.2.30");
+    close(fd);
+
+    /* With missing inheritance information a raw TTL does not imply
+     * fixed or inherited; metadata mode is observation only. */
+    a.fields = OV_FIELD(OV_TTL);
+    assert(observe_overlay(g, "vx4", 70, true, &a, false, false, true, false));
+    socket_notify_subscribers(g, true);
+    expect_line_filtered(w[0], "\"vxlan\": { \"dev_ifindex\": null, \"external\": true }", "\"ttl\"");
+    signal_netlink_invalidate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"vxlan\": null");
+    assert(observe_overlay(g, "vx4", 70, true, &all[0], false, false, false, true));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], expected[0]);
+    assert(observe_link(g, "vx4", 70, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"vxlan\": null");
+    assert(!graph_find_node(g, "vx4")->overlay_observed);
+    assert(observe_overlay(g, "vx4", 80, false, &all[2], false, false, false, true));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], expected[2]);
+    assert(observe_link(g, "vx4", 80, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                        AF_UNSPEC, RTM_NEWLINK));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"vxlan\": null");
+    assert(!graph_find_node(g, "vx4")->overlay_observed && !action_calls);
+    for (unsigned int i = 0; i < ARRAY_SIZE(w); i++)
+        close(w[i]);
+    reap_disconnected();
+    graph_destroy(g);
+    puts("VXLAN/GENEVE observation and watch: OK");
+}
+
 static void test_link_attribute_observation(void)
 {
     struct graph *g = graph_create();
@@ -2706,6 +2925,7 @@ int main(void)
     test_macipvlan_observation();
     test_tunnel_observation();
     test_tunnel6_observation();
+    test_overlay_observation();
     test_route_observation();
     test_vrf_observation();
     test_external_netdevs();
