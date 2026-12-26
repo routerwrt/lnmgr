@@ -64,6 +64,7 @@ SRC = \
     src/kernel/kernel_vlan.c \
     src/kernel/kernel_macipvlan.c \
     src/kernel/kernel_virtual.c \
+    src/kernel/kernel_tuntap.c \
     src/kernel/kernel_bond.c \
     src/kernel/kernel_vrf.c \
     src/kernel/kernel_tunnel.c \
@@ -76,6 +77,7 @@ SRC = \
     src/features/features_vlan.c \
     src/features/features_macipvlan.c \
     src/features/features_peer.c \
+    src/features/features_tuntap.c \
     src/features/features_bond.c \
     src/features/features_vrf.c \
     src/features/features_tunnel.c \
@@ -112,7 +114,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap
 
 .PHONY: all clean test-protocol
 
@@ -250,3 +252,13 @@ test-basic-tunnels: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-basic-tunnels
 
 .PHONY: test-basic-tunnels
+
+test-basic-tuntap: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-tuntap tests/basic_tuntap.c $^ \
+	    -Wl,--wrap=if_nametoindex,--wrap=open,--wrap=close,--wrap=ioctl \
+	    -Wl,--wrap=kernel_rtnl_getlink,--wrap=kernel_rtnl_ack,--wrap=kernel_link_set_updown \
+	    -Wl,--wrap=kernel_bridge_create,--wrap=kernel_bridge_add_port,--wrap=kernel_bridge_vlan_add
+	./build-test-basic-tuntap
+	rm -f build-test-basic-tuntap
+
+.PHONY: test-basic-tuntap

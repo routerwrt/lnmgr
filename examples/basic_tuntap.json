@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "lmtun0", "type": "tun", "enabled": true, "auto": true,
+      "mtu": 1400,
+      "tuntap": {"pi": false, "multi_queue": true},
+      "addresses": ["10.213.0.1/24", "fd00:213::1/64"]
+    },
+    {
+      "id": "lmtap0", "type": "tap", "enabled": true, "auto": true,
+      "master": "lmtapbr",
+      "tuntap": {"user": 1000, "group": 1000, "pi": false,
+                 "vnet_hdr": true, "multi_queue": true},
+      "bridge-port": {"vlans": [{"vid": 100, "pvid": true, "untagged": true}]}
+    },
+    {
+      "id": "lmtapbr", "type": "bridge", "enabled": true, "auto": true,
+      "bridge": {"vlan_filtering": true,
+                 "vlans": [{"vid": 100, "pvid": true, "untagged": true}]}
+    },
+    {
+      "id": "lmifb0", "type": "ifb", "enabled": true, "auto": true,
+      "mtu": 1500, "alias": "Ingress shaping test"
+    }
+  ]
+}

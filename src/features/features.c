@@ -12,6 +12,7 @@
 #include "features/features_vlan.h"
 #include "features/features_macipvlan.h"
 #include "features/features_peer.h"
+#include "features/features_tuntap.h"
 #include "features/features_bridge.h"
 #include "features/features_bond.h"
 #include "features/features_vrf.h"
@@ -30,6 +31,7 @@ static const struct node_feature_ops *all_features[] = {
     &feature_macvlan_ops,
     &feature_ipvlan_ops,
     &feature_peer_ops,
+    &feature_tuntap_ops,
     &feature_bridge_ops,
     &feature_bond_ops,
     &feature_vrf_ops,

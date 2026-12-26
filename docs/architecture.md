@@ -643,3 +643,27 @@ can be tested without an IPsec peer. No XFRM policies, SAs, IKE, or
 cryptographic material are installed. An interface being up does not
 imply an established encrypted session; the IPsec daemon owns that
 state. Use matching interface IDs in its CHILD_SA configuration.
+
+### Persistent TUN/TAP and IFB
+
+Nodes of type `tun` (Layer 3) or `tap` (Layer 2) share the
+`tuntap` feature. Optional `user` and `group` are numeric IDs;
+omitting them leaves the kernel owner/group unset. `pi`,
+`vnet_hdr` and `multi_queue` are optional booleans, default false.
+Explicit values, including false and zero, are preserved by SAVE.
+Creation uses an exclusive TUNSETIFF through /dev/net/tun, optional
+owner/group ioctls, then TUNSETPERSIST; the descriptor is closed
+immediately. Failure before persistence closes the only queue. Existing
+devices are adopted only if mode, persistence, flags and ownership
+match, using read-only RTNL. No userspace packet processing is performed.
+Externally managed nonpersistent devices can be monitored with auto:false.
+
+TAP can join a VLAN-filtering bridge. TUN cannot join an L2 master;
+both can join a VRF. An unattached persistent TUN/TAP can be admin-up
+and activated but lack carrier until a userspace application attaches.
+
+IFB uses the existing simple RTNL virtual-link creator, with no
+type-specific configuration. It is intended for external tc redirection
+and shaping, not bridge/bond membership. All three use ordinary link
+attributes (no Ethernet MAC on TUN). See examples/basic_tuntap.json.
+Device-specific runtime observation is deferred.

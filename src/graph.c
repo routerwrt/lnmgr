@@ -21,6 +21,7 @@
 #include "features/features_vlan.h"
 #include "features/features_macipvlan.h"
 #include "features/features_peer.h"
+#include "features/features_tuntap.h"
 #include "features/features_bridge.h"
 #include "features/features_bridge_port.h"
 #include "features/features_address.h"
@@ -1086,6 +1087,7 @@ int graph_save_json(struct graph *g, int fd)
         feature_bond_save(n, fd);
         feature_vrf_save(n, fd);
         feature_tunnel_save(n, fd);
+        feature_tuntap_save(n, fd);
         feature_xfrm_save(n, fd);
         feature_overlay_save(n, fd);
         feature_macipvlan_save(n, fd);
@@ -1244,6 +1246,12 @@ static int graph_validate_node_topology(struct graph *g, struct node *n)
         return -EINVAL;
     }
 
+    if (feature_tuntap_validate_node(n)) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        graph_error(g, n, "invalid TUN/TAP or IFB configuration");
+        return -EINVAL;
+    }
+
     bool vrf_member = n->topo.master && n->topo.master->kind == KIND_L3_VRF;
     if (n->kind == KIND_LINK_VLAN &&
         (!n->topo.parent || !n->topo.vid || (n->topo.master && !vrf_member))) {
@@ -1286,6 +1294,7 @@ static int graph_validate_node_topology(struct graph *g, struct node *n)
     if (vrf_member &&
         !(n->kind == KIND_LINK_ETHERNET || n->kind == KIND_LINK_DUMMY ||
           n->kind == KIND_LINK_VETH || n->kind == KIND_LINK_VLAN ||
+          n->kind == KIND_LINK_TUN || n->kind == KIND_LINK_TAP ||
           n->kind == KIND_L2_BRIDGE || n->kind == KIND_L2_BOND ||
           feature_tunnel_kind(n->kind) || n->kind == KIND_LINK_XFRM || feature_overlay_kind(n->kind))) {
         n->fail_reason = FAIL_TOPOLOGY;

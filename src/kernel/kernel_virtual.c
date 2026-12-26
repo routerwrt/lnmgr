@@ -137,6 +137,11 @@ static int virtual_create(const char *name, const char *kind, const char *peer)
     return kernel_rtnl_ack(&req.nh);
 }
 
+int kernel_ifb_create(const char *name)
+{
+    return virtual_create(name, "ifb", NULL);
+}
+
 int kernel_dummy_create(const char *name)
 {
     return virtual_create(name, "dummy", NULL);
