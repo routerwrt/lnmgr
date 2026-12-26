@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <net/if.h>
+#include <linux/ip6_tunnel.h>
 
 #include "config.h"
 #include "config_helper.h"
@@ -12,23 +14,33 @@
 enum field {
     LOCAL, REMOTE, DEV, TTL, TOS, PMTUDISC,
     KEY, IKEY, OKEY, CSUM, ICSUM, OCSUM, SEQ, ISEQ, OSEQ,
+    HOPLIMIT, TCLASS, FLOWLABEL, ENCAPLIMIT, MODE,
 };
 static const char *const names[] = {
     "local", "remote", "dev", "ttl", "tos", "pmtudisc",
     "key", "ikey", "okey", "csum", "icsum", "ocsum", "seq", "iseq", "oseq",
+    "hoplimit", "tclass", "flowlabel", "encaplimit", "mode",
 };
 
 #define FIELD(x) (1u << (x))
 
+bool feature_tunnel6_kind(node_kind_t kind)
+{
+    return kind == KIND_LINK_IP6GRE || kind == KIND_LINK_IP6GRETAP ||
+           kind == KIND_LINK_IP6TNL;
+}
+
 bool feature_tunnel_kind(node_kind_t kind)
 {
     return kind == KIND_LINK_GRE || kind == KIND_LINK_GRETAP ||
-           kind == KIND_LINK_IPIP || kind == KIND_LINK_SIT;
+           kind == KIND_LINK_IPIP || kind == KIND_LINK_SIT ||
+           feature_tunnel6_kind(kind);
 }
 
 static bool gre_kind(node_kind_t kind)
 {
-    return kind == KIND_LINK_GRE || kind == KIND_LINK_GRETAP;
+    return kind == KIND_LINK_GRE || kind == KIND_LINK_GRETAP ||
+           kind == KIND_LINK_IP6GRE || kind == KIND_LINK_IP6GRETAP;
 }
 
 static int uint_value(const char *js, const jsmntok_t *t, uint32_t *value)
@@ -63,6 +75,46 @@ static bool unicast(uint32_t addr)
     return host && host != UINT32_MAX && (host >> 28) != 14;
 }
 
+/* Accept either address family without depending on JSON member order.
+ * Validate the inferred family against the node kind after parsing. */
+static int endpoint(const char *js, const jsmntok_t *t,
+                    struct feat_tunnel *f, bool local)
+{
+    char buf[INET6_ADDRSTRLEN];
+    if (local && !jsoneq(js, t, "any"))
+        return 0;
+    if (t->type != JSMN_STRING || t->end <= t->start ||
+        (size_t)(t->end - t->start) >= sizeof(buf))
+        return -EINVAL;
+    tok_strncpy(js, t, buf, sizeof(buf));
+    if (inet_pton(AF_INET, buf, local ? &f->attrs.local : &f->attrs.remote) == 1) {
+        if (f->family && f->family != AF_INET)
+            return -EINVAL;
+        f->family = AF_INET;
+    } else {
+        struct in6_addr a;
+        if (inet_pton(AF_INET6, buf, &a) != 1 ||
+            (f->family && f->family != AF_INET6) ||
+            IN6_IS_ADDR_MULTICAST(&a) || IN6_IS_ADDR_LOOPBACK(&a) ||
+            IN6_IS_ADDR_V4MAPPED(&a) || (!local && IN6_IS_ADDR_UNSPECIFIED(&a)))
+            return -EINVAL;
+        memcpy(local ? f->ip6.local : f->ip6.remote, &a, sizeof(a));
+        f->family = AF_INET6;
+    }
+    return 0;
+}
+
+static bool linklocal6(const uint8_t *a)
+{
+    return a[0] == 0xfe && (a[1] & 0xc0) == 0x80;
+}
+
+static const char *mode_name(uint8_t proto)
+{
+    return proto == IPPROTO_IPIP ? "ipip6" :
+           proto == IPPROTO_IPV6 ? "ip6ip6" : "any";
+}
+
 static int parse(const char *js, const jsmntok_t *toks,
                  int *idx, struct node_tmp *n)
 {
@@ -74,6 +126,8 @@ static int parse(const char *js, const jsmntok_t *toks,
         return -ENOMEM;
     f->base.type = FEAT_TUNNEL;
     f->attrs.pmtudisc = 1;
+    f->ip6.hoplimit = 64;
+    f->ip6.encaplimit = IPV6_DEFAULT_TNL_ENCAP_LIMIT;
     int i = *idx + 1;
     for (int j = 0; j < obj->size; j++) {
         const jsmntok_t *key = &toks[i++], *val = &toks[i++];
@@ -89,9 +143,7 @@ static int parse(const char *js, const jsmntok_t *toks,
         switch (k) {
         case LOCAL:
         case REMOTE:
-            if (k == LOCAL && !jsoneq(js, val, "any"))
-                break;
-            if (ipv4_value(js, val, k == LOCAL ? &f->attrs.local : &f->attrs.remote))
+            if (endpoint(js, val, f, k == LOCAL))
                 goto invalid;
             break;
         case DEV:
@@ -112,6 +164,41 @@ static int parse(const char *js, const jsmntok_t *toks,
                 f->attrs.ttl = v;
             else
                 f->attrs.tos = v;
+            break;
+        case HOPLIMIT:
+            if (!jsoneq(js, val, "inherit"))
+                v = 0;
+            else if (uint_value(js, val, &v) || v > 255)
+                goto invalid;
+            f->ip6.hoplimit = v;
+            break;
+        case TCLASS:
+        case FLOWLABEL:
+            if (!jsoneq(js, val, "inherit")) {
+                f->ip6.flags |= k == TCLASS ? IP6_TNL_F_USE_ORIG_TCLASS :
+                                             IP6_TNL_F_USE_ORIG_FLOWLABEL;
+            } else {
+                if (uint_value(js, val, &v) || v > (k == TCLASS ? 255u : 0xfffffu))
+                    goto invalid;
+                f->ip6.flowinfo |= k == TCLASS ? v << 20 : v;
+            }
+            break;
+        case ENCAPLIMIT:
+            if (!jsoneq(js, val, "none"))
+                f->ip6.flags |= IP6_TNL_F_IGN_ENCAP_LIMIT;
+            else {
+                if (uint_value(js, val, &v) || v > 255)
+                    goto invalid;
+                f->ip6.encaplimit = v;
+            }
+            break;
+        case MODE:
+            if (!jsoneq(js, val, "ipip6"))
+                f->ip6.proto = IPPROTO_IPIP;
+            else if (!jsoneq(js, val, "ip6ip6"))
+                f->ip6.proto = IPPROTO_IPV6;
+            else if (jsoneq(js, val, "any"))
+                goto invalid;
             break;
         case PMTUDISC:
             if (tok_bool(js, val, &b))
@@ -145,10 +232,16 @@ static int parse(const char *js, const jsmntok_t *toks,
         }
         }
     }
-    if (!unicast(f->attrs.remote) ||
-        (f->attrs.local && !unicast(f->attrs.local)) ||
-        (f->attrs.local && f->attrs.local == f->attrs.remote) ||
-        (f->attrs.ttl && !f->attrs.pmtudisc) ||
+    if (!(f->fields & FIELD(REMOTE)) ||
+        (f->family == AF_INET6 ?
+         (!memcmp(f->ip6.local, f->ip6.remote, sizeof(f->ip6.local)) ||
+          ((linklocal6(f->ip6.local) || linklocal6(f->ip6.remote)) && !f->dev[0]) ||
+          (f->fields & (FIELD(TTL) | FIELD(TOS) | FIELD(PMTUDISC)))) :
+         (f->family != AF_INET || !unicast(f->attrs.remote) ||
+          (f->attrs.local && !unicast(f->attrs.local)) ||
+          (f->attrs.local && f->attrs.local == f->attrs.remote) ||
+          (f->attrs.ttl && !f->attrs.pmtudisc) ||
+          (f->fields & ~((1u << HOPLIMIT) - 1)))) ||
         ((f->fields & FIELD(KEY)) && (f->fields & (FIELD(IKEY) | FIELD(OKEY)))) ||
         ((f->fields & FIELD(CSUM)) && (f->fields & (FIELD(ICSUM) | FIELD(OCSUM)))) ||
         ((f->fields & FIELD(SEQ)) && (f->fields & (FIELD(ISEQ) | FIELD(OSEQ)))))
@@ -166,7 +259,9 @@ static int validate(struct graph *g, struct node *n, struct node_feature *base)
     (void)g;
     const struct feat_tunnel *f = (const struct feat_tunnel *)base;
     if (!feature_tunnel_kind(n->kind) || node_feature_find(n, FEAT_TUNNEL) != base ||
-        (!gre_kind(n->kind) && (f->fields & ~((1u << KEY) - 1))) ||
+        (feature_tunnel6_kind(n->kind) != (f->family == AF_INET6)) ||
+        (!gre_kind(n->kind) && (f->fields & ((1u << HOPLIMIT) - (1u << KEY)))) ||
+        (n->kind != KIND_LINK_IP6TNL && (f->fields & FIELD(MODE))) ||
         (f->dev[0] && !strcmp(n->id, f->dev)))
         return FAIL_TOPOLOGY;
     return 0;
@@ -189,7 +284,8 @@ int feature_tunnel_validate_node(struct node *n)
         return 0;
     if (!kernel_virtual_name_valid(n->id) ||
         (n->enabled && n->auto_up && !node_feature_find(n, FEAT_TUNNEL)) ||
-        (n->kind != KIND_LINK_GRETAP && node_feature_find(n, FEAT_LINK_ADDRESS)))
+        (n->kind != KIND_LINK_GRETAP && n->kind != KIND_LINK_IP6GRETAP &&
+         node_feature_find(n, FEAT_LINK_ADDRESS)))
         return -EINVAL;
     return 0;
 }
@@ -213,9 +309,11 @@ void feature_tunnel_save(struct node *n, int fd)
         first = false;
         switch (k) {
         case LOCAL: case REMOTE: {
-            char buf[INET_ADDRSTRLEN];
-            uint32_t addr = k == LOCAL ? f->attrs.local : f->attrs.remote;
-            dprintf(fd, "\"%s\"", inet_ntop(AF_INET, &addr, buf, sizeof(buf)));
+            char buf[INET6_ADDRSTRLEN];
+            const void *addr = f->family == AF_INET6 ?
+                (const void *)(k == LOCAL ? f->ip6.local : f->ip6.remote) :
+                (const void *)(k == LOCAL ? &f->attrs.local : &f->attrs.remote);
+            dprintf(fd, "\"%s\"", inet_ntop(f->family, addr, buf, sizeof(buf)));
             break;
         }
         case DEV:
@@ -229,6 +327,29 @@ void feature_tunnel_save(struct node *n, int fd)
                 dprintf(fd, "%u", v);
             break;
         }
+        case HOPLIMIT:
+            if (!f->ip6.hoplimit)
+                dprintf(fd, "\"inherit\"");
+            else
+                dprintf(fd, "%u", (unsigned int)f->ip6.hoplimit);
+            break;
+        case TCLASS: case FLOWLABEL:
+            if (f->ip6.flags & (k == TCLASS ? IP6_TNL_F_USE_ORIG_TCLASS :
+                                              IP6_TNL_F_USE_ORIG_FLOWLABEL))
+                dprintf(fd, "\"inherit\"");
+            else
+                dprintf(fd, "%u", k == TCLASS ? f->ip6.flowinfo >> 20 :
+                                               f->ip6.flowinfo & 0xfffffu);
+            break;
+        case ENCAPLIMIT:
+            if (f->ip6.flags & IP6_TNL_F_IGN_ENCAP_LIMIT)
+                dprintf(fd, "\"none\"");
+            else
+                dprintf(fd, "%u", (unsigned int)f->ip6.encaplimit);
+            break;
+        case MODE:
+            dprintf(fd, "\"%s\"", mode_name(f->ip6.proto));
+            break;
         case KEY: case IKEY: case OKEY:
             dprintf(fd, "%u", k == OKEY ? f->attrs.okey : f->attrs.ikey);
             break;

@@ -8,9 +8,13 @@
 static action_result_t materialize(struct node *n)
 {
     const struct feat_tunnel *f = (const struct feat_tunnel *)node_feature_find(n, FEAT_TUNNEL);
-    return action_result(n, f ? kernel_tunnel_create(n->id, n->kind,
-                         f->dev[0] ? f->dev : NULL, &f->attrs) : -EINVAL,
-                         "tunnel_create", 0);
+    if (!f)
+        return action_result(n, -EINVAL, "tunnel_create", 0);
+    const char *dev = f->dev[0] ? f->dev : NULL;
+    int ret = feature_tunnel6_kind(n->kind) ?
+        kernel_tunnel6_create(n->id, n->kind, dev, &f->attrs, &f->ip6) :
+        kernel_tunnel_create(n->id, n->kind, dev, &f->attrs);
+    return action_result(n, ret, "tunnel_create", 0);
 }
 
 static action_result_t activate(struct node *n)
@@ -25,3 +29,6 @@ TUN_OPS(gre, KIND_LINK_GRE);
 TUN_OPS(gretap, KIND_LINK_GRETAP);
 TUN_OPS(ipip, KIND_LINK_IPIP);
 TUN_OPS(sit, KIND_LINK_SIT);
+TUN_OPS(ip6gre, KIND_LINK_IP6GRE);
+TUN_OPS(ip6gretap, KIND_LINK_IP6GRETAP);
+TUN_OPS(ip6tnl, KIND_LINK_IP6TNL);

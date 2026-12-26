@@ -10,6 +10,18 @@ struct tunnel_attrs {
     uint8_t ttl, tos, pmtudisc;
 };
 
+/* IPv6 outer endpoints; flags and packed flowinfo in host byte order.
+ * GRE keys/flags remain in the common tunnel_attrs structure. */
+struct tunnel6_attrs {
+    uint8_t local[16], remote[16];
+    uint32_t flowinfo, flags;
+    uint8_t hoplimit, encaplimit, proto;
+};
+
+int kernel_tunnel6_create(const char *name, node_kind_t kind, const char *dev,
+                          const struct tunnel_attrs *attrs,
+                          const struct tunnel6_attrs *ip6);
+
 #define TUN_GRE_CSUM 0x8000u
 #define TUN_GRE_KEY  0x2000u
 #define TUN_GRE_SEQ  0x1000u

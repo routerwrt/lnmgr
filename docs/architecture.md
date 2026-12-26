@@ -505,3 +505,36 @@ See `examples/basic_tunnels.json` for all four devices, a veth underlay
 and a tagged GRETAP bridge port. The example uses documentation/isolated
 addresses and has no remote peer configured; link activation does not
 prove end-to-end tunnel connectivity.
+
+## Native IPv6 tunnels
+
+The same `tunnel` feature supports `ip6gre`, `ip6gretap` and
+`ip6tnl`. Outer endpoints must be IPv6 (fixed unicast remote,
+optional local), with a graph `dev` dependency for link-local
+endpoints. IPv4 and IPv6 endpoint families cannot be mixed.
+IP6GRETAP is an Ethernet link and supports the existing bridge-port
+and VLAN features; the other two are L3 links.
+
+IPv6 uses these options in place of TTL/TOS/PMTUDISC:
+
+- `hoplimit`: 0–255 or `"inherit"` (default 64).
+- `tclass`: 0–255 or `"inherit"` (default 0).
+- `flowlabel`: 0–1048575 or `"inherit"` (default 0).
+- `encaplimit`: 0–255 or `"none"` (default 4).
+- `mode`: `"ipip6"`, `"ip6ip6"` or `"any"` (default any;
+  IP6TNL only).
+
+Numeric values are JSON integers (decimal). GRE6 devices share the
+existing directional keys, checksums and sequence configuration.
+The native encoder uses 16-byte endpoints, a network-order packed
+traffic class/flow label and host-order IPv6 tunnel flags. Restart
+adoption compares the configured attributes, ignoring only the
+kernel-derived capability bits in those flags. It does not change
+an existing mismatched tunnel. SAVE preserves explicit intent.
+
+See `examples/basic_tunnels6.json` for IPv6 GRE, tagged IP6GRETAP
+bridge membership, and all three IP6TNL payload modes.
+As with IPv4 tunnels, no remote peer is required for activation;
+this does not verify connectivity. IPv6-specific observation is
+deferred to a separate change (existing generic link/address/route
+monitoring continues to work).

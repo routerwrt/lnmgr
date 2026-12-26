@@ -123,6 +123,9 @@ static const struct action_ops *all_actions[] = {
     &action_gretap_ops,
     &action_ipip_ops,
     &action_sit_ops,
+    &action_ip6gre_ops,
+    &action_ip6gretap_ops,
+    &action_ip6tnl_ops,
     &action_bridge_port_ops,
     /* future */
 };

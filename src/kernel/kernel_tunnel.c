@@ -128,6 +128,81 @@ int kernel_tunnel_parse_linkinfo(const struct rtattr *info,
     return 0;
 }
 
+static int create_or_adopt(const char *name, const char *type, bool gre,
+                           bool ipv6, uint32_t link,
+                           const struct field *fields, size_t count)
+{
+    int index = kernel_link_get_ifindex(name);
+    if (index > 0) {
+        union { struct nlmsghdr align; char buf[8192]; } reply;
+        int ret = kernel_rtnl_getlink(index, reply.buf, sizeof(reply.buf));
+        if (ret)
+            return ret;
+        struct nlmsghdr *nh = (void *)reply.buf;
+        struct ifinfomsg *ifi = NLMSG_DATA(nh);
+        const struct rtattr *info = find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINKINFO);
+        const struct rtattr *data = nested(info, IFLA_INFO_DATA);
+        if (!matches(nested(info, IFLA_INFO_KIND), type, strlen(type) + 1) || !data ||
+            find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINK_NETNSID))
+            return -EINVAL;
+        /* Do not adopt a tunnel using an unsupported encapsulation/mode. */
+        if (nested(data, gre ? IFLA_GRE_COLLECT_METADATA : IFLA_IPTUN_COLLECT_METADATA) ||
+            !zero_or_missing(nested(data, gre ? IFLA_GRE_ENCAP_TYPE : IFLA_IPTUN_ENCAP_TYPE)) ||
+            !zero_or_missing(nested(data, gre ? IFLA_GRE_FWMARK : IFLA_IPTUN_FWMARK)) ||
+            (!ipv6 && gre && !zero_or_missing(nested(data, IFLA_GRE_IGNORE_DF))) ||
+            (!ipv6 && !gre && !zero_or_missing(nested(data, IFLA_IPTUN_FLAGS))))
+            return -EOPNOTSUPP;
+        for (size_t i = 0; i < count; i++) {
+            const struct field *f = &fields[i];
+            if (!f->type)
+                continue;
+            const struct rtattr *a = nested(data, f->type);
+            /* All scalar values are supplied by the normal kernel dump.
+             * An omitted optional link means no binding. */
+            if (i == 0 && !a && !link)
+                continue;
+            if (ipv6 && f->type == (gre ? IFLA_GRE_FLAGS : IFLA_IPTUN_FLAGS)) {
+                /* Kernel-derived CAP_XMIT, CAP_RCV and CAP_PER_PACKET
+                 * bits are not configuration. Compare all other flags. */
+                uint32_t observed, expected;
+                if (!a || RTA_PAYLOAD(a) != sizeof(observed))
+                    return -EINVAL;
+                memcpy(&observed, RTA_DATA(a), sizeof(observed));
+                memcpy(&expected, f->value, sizeof(expected));
+                if ((observed & ~0x70000u) != expected)
+                    return -EINVAL;
+            } else if (!matches(a, f->value, f->size)) {
+                return -EINVAL;
+            }
+        }
+        return 0;
+    }
+    if (index != -ENODEV && index != -ENXIO)
+        return index;
+
+    struct {
+        struct nlmsghdr nh;
+        struct ifinfomsg ifi;
+        char attrs[256];
+    } req = {0};
+    req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifi));
+    req.nh.nlmsg_type = RTM_NEWLINK;
+    req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+    put(&req.nh, IFLA_IFNAME, name, strlen(name) + 1);
+    struct rtattr *info = put(&req.nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
+    put(&req.nh, IFLA_INFO_KIND, type, strlen(type) + 1);
+    struct rtattr *data = put(&req.nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
+    for (size_t i = 0; i < count; i++) {
+        const struct field *f = &fields[i];
+        if (!f->type)
+            continue;
+        put(&req.nh, f->type, f->value, f->size);
+    }
+    end(&req.nh, data);
+    end(&req.nh, info);
+    return kernel_rtnl_ack(&req.nh);
+}
+
 int kernel_tunnel_create(const char *name, node_kind_t kind, const char *dev,
                          const struct tunnel_attrs *attrs)
 {
@@ -155,69 +230,51 @@ int kernel_tunnel_create(const char *name, node_kind_t kind, const char *dev,
         ATTR(TTL, TTL, attrs->ttl),
         ATTR(TOS, TOS, attrs->tos),
         ATTR(PMTUDISC, PMTUDISC, attrs->pmtudisc),
-        {IFLA_GRE_IFLAGS, sizeof(iflags), &iflags},
-        {IFLA_GRE_OFLAGS, sizeof(oflags), &oflags},
-        {IFLA_GRE_IKEY, sizeof(ikey), &ikey},
-        {IFLA_GRE_OKEY, sizeof(okey), &okey},
-        {IFLA_IPTUN_PROTO, sizeof(proto), &proto},
+        {gre ? IFLA_GRE_IFLAGS : 0, sizeof(iflags), &iflags},
+        {gre ? IFLA_GRE_OFLAGS : 0, sizeof(oflags), &oflags},
+        {gre ? IFLA_GRE_IKEY : 0, sizeof(ikey), &ikey},
+        {gre ? IFLA_GRE_OKEY : 0, sizeof(okey), &okey},
+        {gre ? 0 : IFLA_IPTUN_PROTO, sizeof(proto), &proto},
     };
 #undef ATTR
-    int index = kernel_link_get_ifindex(name);
-    if (index > 0) {
-        union { struct nlmsghdr align; char buf[8192]; } reply;
-        int ret = kernel_rtnl_getlink(index, reply.buf, sizeof(reply.buf));
-        if (ret)
-            return ret;
-        struct nlmsghdr *nh = (void *)reply.buf;
-        struct ifinfomsg *ifi = NLMSG_DATA(nh);
-        const struct rtattr *info = find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINKINFO);
-        const struct rtattr *data = nested(info, IFLA_INFO_DATA);
-        if (!matches(nested(info, IFLA_INFO_KIND), type, strlen(type) + 1) || !data ||
-            find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINK_NETNSID))
-            return -EINVAL;
-        /* Do not adopt a tunnel using an unsupported encapsulation/mode. */
-        if (nested(data, gre ? IFLA_GRE_COLLECT_METADATA : IFLA_IPTUN_COLLECT_METADATA) ||
-            !zero_or_missing(nested(data, gre ? IFLA_GRE_ENCAP_TYPE : IFLA_IPTUN_ENCAP_TYPE)) ||
-            !zero_or_missing(nested(data, gre ? IFLA_GRE_FWMARK : IFLA_IPTUN_FWMARK)) ||
-            (gre && !zero_or_missing(nested(data, IFLA_GRE_IGNORE_DF))) ||
-            (!gre && !zero_or_missing(nested(data, IFLA_IPTUN_FLAGS))))
-            return -EOPNOTSUPP;
-        for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
-            if ((gre && i == 10) || (!gre && i >= 6 && i < 10))
-                continue;
-            const struct field *f = &fields[i];
-            const struct rtattr *a = nested(data, f->type);
-            /* All scalar values are supplied by the normal kernel dump.
-             * An omitted optional link means no binding. */
-            if (i == 0 && !a && !link)
-                continue;
-            if (!matches(a, f->value, f->size))
-                return -EINVAL;
-        }
-        return 0;
-    }
-    if (index != -ENODEV && index != -ENXIO)
-        return index;
+    return create_or_adopt(name, type, gre, false, link, fields, ARRAY_SIZE(fields));
+}
 
-    struct {
-        struct nlmsghdr nh;
-        struct ifinfomsg ifi;
-        char attrs[192];
-    } req = {0};
-    req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifi));
-    req.nh.nlmsg_type = RTM_NEWLINK;
-    req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
-    put(&req.nh, IFLA_IFNAME, name, strlen(name) + 1);
-    struct rtattr *info = put(&req.nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
-    put(&req.nh, IFLA_INFO_KIND, type, strlen(type) + 1);
-    struct rtattr *data = put(&req.nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
-    for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
-        if ((gre && i == 10) || (!gre && i >= 6 && i < 10))
-            continue;
-        const struct field *f = &fields[i];
-        put(&req.nh, f->type, f->value, f->size);
-    }
-    end(&req.nh, data);
-    end(&req.nh, info);
-    return kernel_rtnl_ack(&req.nh);
+int kernel_tunnel6_create(const char *name, node_kind_t kind, const char *dev,
+                          const struct tunnel_attrs *attrs,
+                          const struct tunnel6_attrs *ip6)
+{
+    if (!attrs || !ip6 || !kernel_virtual_name_valid(name))
+        return -EINVAL;
+    bool gre = kind == KIND_LINK_IP6GRE || kind == KIND_LINK_IP6GRETAP;
+    if (!gre && kind != KIND_LINK_IP6TNL)
+        return -EINVAL;
+    int lower = dev ? kernel_link_get_ifindex(dev) : 0;
+    if (lower < 0)
+        return lower;
+    if (dev && !lower)
+        return -ENODEV;
+    uint32_t link = lower;
+    uint32_t flowinfo = htonl(ip6->flowinfo);
+    uint32_t ikey = htonl(attrs->ikey), okey = htonl(attrs->okey);
+    uint16_t iflags = htons(attrs->iflags), oflags = htons(attrs->oflags);
+
+#define ATTR(g, i, v) { gre ? IFLA_GRE_##g : IFLA_IPTUN_##i, sizeof(v), &(v) }
+    const struct field fields[] = {
+        ATTR(LINK, LINK, link),
+        ATTR(LOCAL, LOCAL, ip6->local),
+        ATTR(REMOTE, REMOTE, ip6->remote),
+        ATTR(TTL, TTL, ip6->hoplimit),
+        ATTR(ENCAP_LIMIT, ENCAP_LIMIT, ip6->encaplimit),
+        ATTR(FLOWINFO, FLOWINFO, flowinfo),
+        ATTR(FLAGS, FLAGS, ip6->flags),
+        {gre ? IFLA_GRE_IFLAGS : 0, sizeof(iflags), &iflags},
+        {gre ? IFLA_GRE_OFLAGS : 0, sizeof(oflags), &oflags},
+        {gre ? IFLA_GRE_IKEY : 0, sizeof(ikey), &ikey},
+        {gre ? IFLA_GRE_OKEY : 0, sizeof(okey), &okey},
+        {gre ? 0 : IFLA_IPTUN_PROTO, sizeof(ip6->proto), &ip6->proto},
+    };
+#undef ATTR
+    return create_or_adopt(name, node_kind_lookup(kind)->name, gre, true, link,
+                           fields, ARRAY_SIZE(fields));
 }

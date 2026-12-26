@@ -1,0 +1,62 @@
+{
+    "version": 1,
+    "nodes": [
+        {
+            "id": "lm6wan", "type": "veth", "enabled": true, "auto": true,
+            "peer": "lm6peer", "addresses": ["fd00:60::10/64"]
+        },
+        {
+            "id": "lm6peer", "type": "veth", "enabled": true, "auto": true,
+            "peer": "lm6wan"
+        },
+        {
+            "id": "lm6gre0", "type": "ip6gre", "enabled": true, "auto": true,
+            "tunnel": {
+                "local": "fd00:60::10", "remote": "fd00:60::20", "dev": "lm6wan",
+                "hoplimit": 64, "tclass": 46, "flowlabel": 74565,
+                "encaplimit": 4, "key": 100, "csum": true
+            },
+            "addresses": ["10.206.0.1/30"],
+            "routes": [{"dst": "203.0.113.0/24", "via": "10.206.0.2"}]
+        },
+        {
+            "id": "lm6tap0", "type": "ip6gretap", "enabled": true, "auto": true,
+            "master": "lm6br",
+            "tunnel": {
+                "local": "fd00:60::10", "remote": "fd00:60::20", "dev": "lm6wan",
+                "hoplimit": "inherit", "tclass": "inherit", "flowlabel": "inherit",
+                "encaplimit": "none", "ikey": 200, "okey": 201,
+                "icsum": true, "oseq": true
+            },
+            "bridge-port": {"vlans": [{"vid": 100}, {"vid": 200}]}
+        },
+        {
+            "id": "lm6tnl0", "type": "ip6tnl", "enabled": true, "auto": true,
+            "tunnel": {
+                "local": "fd00:60::10", "remote": "fd00:60::30", "dev": "lm6wan",
+                "mode": "any"
+            },
+            "addresses": ["10.207.0.1/30", "fd00:207::1/64"]
+        },
+        {
+            "id": "lm6tnl4", "type": "ip6tnl", "enabled": true, "auto": true,
+            "tunnel": {
+                "local": "fd00:60::10", "remote": "fd00:60::40", "dev": "lm6wan",
+                "mode": "ipip6", "hoplimit": 32, "encaplimit": 0
+            },
+            "addresses": ["10.208.0.1/30"]
+        },
+        {
+            "id": "lm6tnl6", "type": "ip6tnl", "enabled": true, "auto": true,
+            "tunnel": {
+                "local": "fd00:60::10", "remote": "fd00:60::60", "dev": "lm6wan",
+                "mode": "ip6ip6", "tclass": "inherit", "flowlabel": 1048575
+            },
+            "addresses": ["fd00:208::1/64"]
+        },
+        {
+            "id": "lm6br", "type": "bridge", "enabled": true, "auto": true,
+            "bridge": {"vlan_filtering": true, "vlans": [{"vid": 100}]}
+        }
+    ]
+}

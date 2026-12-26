@@ -6,8 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <net/if.h>
 #include <linux/rtnetlink.h>
 #include <linux/if_tunnel.h>
+#include <linux/ip6_tunnel.h>
 
 #include "config.h"
 #include "graph.h"
@@ -30,10 +32,15 @@ static struct link links[] = {
     {.name="lmipip0", .kind="ipip"}, {.name="lmsit0", .kind="sit"},
     {.name="lmtunwan", .kind="veth"}, {.name="lmtunpeer", .kind="veth"},
     {.name="lmtunbr", .kind="bridge"},
+    {.name="lm6gre0", .kind="ip6gre"}, {.name="lm6tap0", .kind="ip6gretap"},
+    {.name="lm6tnl0", .kind="ip6tnl"}, {.name="lm6tnl4", .kind="ip6tnl"},
+    {.name="lm6tnl6", .kind="ip6tnl"},
+    {.name="lm6wan", .kind="veth"}, {.name="lm6peer", .kind="veth"},
+    {.name="lm6br", .kind="bridge"},
 };
 static unsigned int creates, attaches, addresses, routes;
 static int create_error;
-static bool wrong_kind, missing_data;
+static bool wrong_kind, missing_data, unsupported_flags;
 unsigned int __wrap_if_nametoindex(const char *name);
 int __wrap_kernel_rtnl_ack(struct nlmsghdr *nh);
 int __wrap_kernel_rtnl_getlink(int index, void *buf, size_t size);
@@ -91,6 +98,40 @@ static uint32_t val(struct rtattr *a, unsigned int type, size_t len)
     uint32_t x; assert(len == 4); memcpy(&x, RTA_DATA(v), len); return x;
 }
 
+static void verify_ipv6(struct link *l, struct rtattr *data)
+{
+    bool gre = strcmp(l->kind, "ip6tnl") != 0;
+    bool tap = !strcmp(l->kind, "ip6gretap");
+    bool v4 = l == byname("lm6tnl4"), v6 = l == byname("lm6tnl6");
+    struct link *wan = byname("lm6wan");
+    assert(wan->up && wan->addressed);
+    assert(val(data, gre ? IFLA_GRE_LINK : IFLA_IPTUN_LINK, 4) == wan->index);
+    const char *remote = gre ? "fd00:60::20" :
+                         v4 ? "fd00:60::40" : v6 ? "fd00:60::60" : "fd00:60::30";
+    struct in6_addr a;
+    assert(inet_pton(AF_INET6, "fd00:60::10", &a) == 1);
+    struct rtattr *r = nested(data, gre ? IFLA_GRE_LOCAL : IFLA_IPTUN_LOCAL);
+    assert(r && RTA_PAYLOAD(r) == 16 && !memcmp(RTA_DATA(r), &a, 16));
+    assert(inet_pton(AF_INET6, remote, &a) == 1);
+    r = nested(data, gre ? IFLA_GRE_REMOTE : IFLA_IPTUN_REMOTE);
+    assert(r && RTA_PAYLOAD(r) == 16 && !memcmp(RTA_DATA(r), &a, 16));
+    assert(val(data, gre ? IFLA_GRE_TTL : IFLA_IPTUN_TTL, 1) == (tap ? 0u : v4 ? 32u : 64u));
+    assert(val(data, gre ? IFLA_GRE_ENCAP_LIMIT : IFLA_IPTUN_ENCAP_LIMIT, 1) == (v4 ? 0u : 4u));
+    uint32_t flow = gre && !tap ? (46u << 20 | 74565u) : v6 ? 1048575u : 0;
+    uint32_t flags = tap ? 7u : v6 ? IP6_TNL_F_USE_ORIG_TCLASS : 0;
+    assert(ntohl(val(data, gre ? IFLA_GRE_FLOWINFO : IFLA_IPTUN_FLOWINFO, 4)) == flow);
+    assert(val(data, gre ? IFLA_GRE_FLAGS : IFLA_IPTUN_FLAGS, 4) == flags);
+    assert(!nested(data, gre ? IFLA_GRE_PMTUDISC : IFLA_IPTUN_PMTUDISC));
+    if (gre) {
+        assert(ntohs(val(data, IFLA_GRE_IFLAGS, 2)) == 0xa000);
+        assert(ntohs(val(data, IFLA_GRE_OFLAGS, 2)) == (tap ? 0x3000 : 0xa000));
+        assert(ntohl(val(data, IFLA_GRE_IKEY, 4)) == (tap ? 200u : 100u));
+        assert(ntohl(val(data, IFLA_GRE_OKEY, 4)) == (tap ? 201u : 100u));
+    } else {
+        assert(val(data, IFLA_IPTUN_PROTO, 1) == (v4 ? IPPROTO_IPIP : v6 ? IPPROTO_IPV6 : 0));
+    }
+}
+
 int __wrap_kernel_rtnl_ack(struct nlmsghdr *nh)
 {
     assert(nh->nlmsg_type == RTM_NEWLINK &&
@@ -106,6 +147,10 @@ int __wrap_kernel_rtnl_ack(struct nlmsghdr *nh)
     assert(!strcmp(RTA_DATA(nested(info, IFLA_INFO_KIND)), l->kind));
     struct rtattr *data = nested(info, IFLA_INFO_DATA);
     assert(data && (data->rta_type & NLA_F_NESTED));
+    if (!strncmp(l->kind, "ip6", 3)) {
+        verify_ipv6(l, data);
+        goto verified;
+    }
     bool gre = l == &links[0] || l == &links[1];
     struct link *wan = byname("lmtunwan");
     assert(wan->up && wan->addressed);
@@ -124,6 +169,7 @@ int __wrap_kernel_rtnl_ack(struct nlmsghdr *nh)
     } else {
         assert(val(data, IFLA_IPTUN_PROTO, 1) == (l == &links[2] ? IPPROTO_IPIP : IPPROTO_IPV6));
     }
+verified:
     creates++;
     if (create_error)
         return create_error;
@@ -145,6 +191,17 @@ int __wrap_kernel_rtnl_getlink(int index, void *buf, size_t size)
     struct rtattr *info = find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINKINFO);
     if (wrong_kind)
         ((char *)RTA_DATA(nested(info, IFLA_INFO_KIND)))[0] = 'x';
+    if (!strncmp(l->kind, "ip6", 3)) {
+        struct rtattr *flags = nested(nested(info, IFLA_INFO_DATA),
+            !strcmp(l->kind, "ip6tnl") ? IFLA_IPTUN_FLAGS : IFLA_GRE_FLAGS);
+        assert(flags && RTA_PAYLOAD(flags) == 4);
+        uint32_t value;
+        memcpy(&value, RTA_DATA(flags), 4);
+        value |= 0x30000u; /* computed CAP_XMIT and CAP_RCV */
+        if (unsupported_flags)
+            value |= IP6_TNL_F_USE_ORIG_FWMARK;
+        memcpy(RTA_DATA(flags), &value, 4);
+    }
     if (missing_data)
         nested(info, IFLA_INFO_DATA)->rta_type = IFLA_INFO_UNSPEC;
     return 0;
@@ -154,7 +211,7 @@ int __wrap_kernel_link_set_updown(const char *name, bool up)
 {
     struct link *l = byname(name);
     assert(up && l->index);
-    if (l == &links[1])
+    if (l == &links[1] || l == byname("lm6tap0"))
         assert(l->master && l->vlans == 3);
     l->up = true;
     return 0;
@@ -181,7 +238,7 @@ int __wrap_kernel_bridge_vlan_add(const char *name, uint16_t vid,
 {
     struct link *l = byname(name);
     assert(!untagged && !pvid && (vid == 100 || vid == 200));
-    assert(self ? l == byname("lmtunbr") : l->master != 0);
+    assert(self ? !strcmp(l->kind, "bridge") : l->master != 0);
     l->vlans |= vid == 100 ? 1 : 2;
     return 0;
 }
@@ -227,6 +284,74 @@ static bool valid(const char *nodes)
 #define REMOTE "\"remote\":\"192.0.2.20\""
 #define TUN GRE "\"tunnel\":{" REMOTE
 #define END "}}"
+#define GRE6 "{\"id\":\"lm6gre0\",\"type\":\"ip6gre\",\"auto\":true,\"tunnel\":{"
+#define REMOTE6 "\"remote\":\"fd00:60::20\""
+#define TUN6 GRE6 REMOTE6
+static void test_ipv6(void)
+{
+    assert(!valid(GRE6 "\"remote\":\"192.0.2.20\"}}"));
+    assert(!valid(GRE6 "\"remote\":\"::\"}}"));
+    assert(!valid(GRE6 "\"remote\":\"::1\"}}"));
+    assert(!valid(GRE6 "\"remote\":\"ff02::1\"}}"));
+    assert(!valid(GRE6 "\"remote\":\"fe80::1\"}}"));
+    assert(!valid(GRE6 "\"remote\":\"::ffff:192.0.2.20\"}}"));
+    assert(!valid(TUN6 ",\"local\":\"192.0.2.10\"}}"));
+    assert(!valid(TUN6 ",\"local\":\"fd00:60::20\"}}"));
+    assert(!valid(TUN6 ",\"hoplimit\":256}}"));
+    assert(!valid(TUN6 ",\"tclass\":256}}"));
+    assert(!valid(TUN6 ",\"flowlabel\":1048576}}"));
+    assert(!valid(TUN6 ",\"encaplimit\":256}}"));
+    assert(!valid(TUN6 ",\"mode\":\"any\"}}"));
+    assert(!valid(TUN6 ",\"pmtudisc\":false}}"));
+    assert(!valid(TUN6 ",\"ttl\":64}}"));
+    assert(!valid(TUN ",\"hoplimit\":64" END));
+    assert(!valid("{\"id\":\"bad\",\"type\":\"ip6tnl\",\"tunnel\":{" REMOTE6 ",\"key\":1}}"));
+    assert(!valid("{\"id\":\"bad\",\"type\":\"ip6tnl\",\"tunnel\":{" REMOTE6 ",\"mode\":\"oops\"}}"));
+    assert(!valid("{\"id\":\"lm6br\",\"type\":\"bridge\"},"
+                  "{\"id\":\"lm6gre0\",\"type\":\"ip6gre\",\"master\":\"lm6br\",\"tunnel\":{" REMOTE6 "}}"));
+    assert(valid(TUN6 ",\"local\":\"any\",\"key\":0,\"hoplimit\":0,\"tclass\":255,\"flowlabel\":1048575,\"encaplimit\":\"none\"}}"));
+    assert(valid("{\"id\":\"lm6gre0\",\"tunnel\":{" REMOTE6 ",\"local\":\"::\"},\"type\":\"ip6gre\"}"));
+    assert(valid("{\"id\":\"lm6tnl0\",\"type\":\"ip6tnl\",\"auto\":false}"));
+
+    unsigned int count = creates, ports = attaches, addr_count = addresses, route_count = routes;
+    struct graph *g = load("examples/basic_tunnels6.json");
+    assert(g);
+    struct node *n = graph_find_node(g, "lm6gre0");
+    assert(n && n->topo.parent && !strcmp(n->topo.parent->id, "lm6wan"));
+    assert(graph_del_node(g, "lm6wan") < 0);
+    graph_evaluate(g);
+    assert(creates == count + 5 && attaches == ports + 1 &&
+           addresses == addr_count + 6 && routes == route_count + 1);
+    for (struct node *p = g->nodes; p; p = p->next)
+        assert(p->activated);
+    assert(byname("lm6tap0")->vlans == 3);
+    char path[] = "/tmp/lnmgr-tunnels6-save-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && !graph_save_json(g, fd));
+    close(fd);
+    graph_destroy(g);
+    g = load(path);
+    assert(g);
+    unlink(path);
+    graph_evaluate(g);
+    assert(creates == count + 5 && attaches == ports + 1 &&
+           addresses == addr_count + 12 && routes == route_count + 2);
+    for (struct node *p = g->nodes; p; p = p->next)
+        assert(p->activated);
+
+    n = graph_find_node(g, "lm6gre0");
+    const struct feat_tunnel *f = (const struct feat_tunnel *)node_feature_find(n, FEAT_TUNNEL);
+    assert(f && f->ip6.flowinfo == (46u << 20 | 74565u));
+    struct tunnel6_attrs different = f->ip6;
+    different.hoplimit++;
+    assert(kernel_tunnel6_create(n->id, n->kind, f->dev, &f->attrs, &different) == -EINVAL);
+    unsupported_flags = true;
+    assert(kernel_tunnel6_create(n->id, n->kind, f->dev, &f->attrs, &f->ip6) == -EINVAL);
+    unsupported_flags = false;
+    graph_destroy(g);
+    puts("basic native IPv6 tunnels: OK");
+}
+
 int main(void)
 {
     assert(!valid(GRE "\"tunnel\":{}}" ));
@@ -313,5 +438,7 @@ int main(void)
            !strcmp(n->action_operation, "tunnel_create") && !n->activated);
     graph_destroy(g);
     puts("basic native tunnels: OK");
+    create_error = 0;
+    test_ipv6();
     return 0;
 }
