@@ -1,0 +1,158 @@
+#include <arpa/inet.h>
+#include <errno.h>
+#include <string.h>
+#include <linux/rtnetlink.h>
+#include <linux/if_tunnel.h>
+
+#include "kernel/kernel_link.h"
+#include "kernel/kernel_virtual.h"
+#include "kernel/kernel_tunnel.h"
+
+static struct rtattr *put(struct nlmsghdr *nh, uint16_t type,
+                          const void *value, size_t len)
+{
+    struct rtattr *a = (void *)((char *)nh + NLMSG_ALIGN(nh->nlmsg_len));
+    a->rta_type = type;
+    a->rta_len = RTA_LENGTH(len);
+    if (len)
+        memcpy(RTA_DATA(a), value, len);
+    nh->nlmsg_len = NLMSG_ALIGN(nh->nlmsg_len) + RTA_ALIGN(a->rta_len);
+    return a;
+}
+
+static void end(struct nlmsghdr *nh, struct rtattr *a)
+{
+    a->rta_len = (char *)nh + nh->nlmsg_len - (char *)a;
+}
+
+static const struct rtattr *find(const struct rtattr *a, int len, unsigned int type)
+{
+    for (; RTA_OK(a, len); a = RTA_NEXT(a, len))
+        if ((a->rta_type & NLA_TYPE_MASK) == type)
+            return a;
+    return NULL;
+}
+
+static const struct rtattr *nested(const struct rtattr *a, unsigned int type)
+{
+    return a ? find(RTA_DATA(a), RTA_PAYLOAD(a), type) : NULL;
+}
+
+static bool matches(const struct rtattr *a, const void *value, size_t len)
+{
+    return a && RTA_PAYLOAD(a) == len && !memcmp(RTA_DATA(a), value, len);
+}
+
+static bool zero_or_missing(const struct rtattr *a)
+{
+    if (!a)
+        return true;
+    /* Flag attributes with length zero are enabled, not zero-valued. */
+    if (!RTA_PAYLOAD(a))
+        return false;
+    const uint8_t *p = RTA_DATA(a);
+    for (size_t i = 0; i < RTA_PAYLOAD(a); i++)
+        if (p[i])
+            return false;
+    return true;
+}
+
+struct field {
+    uint16_t type;
+    uint8_t size;
+    const void *value;
+};
+
+int kernel_tunnel_create(const char *name, node_kind_t kind, const char *dev,
+                         const struct tunnel_attrs *attrs)
+{
+    if (!attrs || !kernel_virtual_name_valid(name))
+        return -EINVAL;
+    bool gre = kind == KIND_LINK_GRE || kind == KIND_LINK_GRETAP;
+    if (!gre && kind != KIND_LINK_IPIP && kind != KIND_LINK_SIT)
+        return -EINVAL;
+    const char *type = node_kind_lookup(kind)->name;
+    int lower = dev ? kernel_link_get_ifindex(dev) : 0;
+    if (lower < 0)
+        return lower;
+    if (dev && !lower)
+        return -ENODEV;
+    uint32_t link = lower;
+    uint32_t ikey = htonl(attrs->ikey), okey = htonl(attrs->okey);
+    uint16_t iflags = htons(attrs->iflags), oflags = htons(attrs->oflags);
+    uint8_t proto = kind == KIND_LINK_SIT ? IPPROTO_IPV6 : IPPROTO_IPIP;
+
+#define ATTR(g, i, v) { gre ? IFLA_GRE_##g : IFLA_IPTUN_##i, sizeof(v), &(v) }
+    const struct field fields[] = {
+        ATTR(LINK, LINK, link),
+        ATTR(LOCAL, LOCAL, attrs->local),
+        ATTR(REMOTE, REMOTE, attrs->remote),
+        ATTR(TTL, TTL, attrs->ttl),
+        ATTR(TOS, TOS, attrs->tos),
+        ATTR(PMTUDISC, PMTUDISC, attrs->pmtudisc),
+        {IFLA_GRE_IFLAGS, sizeof(iflags), &iflags},
+        {IFLA_GRE_OFLAGS, sizeof(oflags), &oflags},
+        {IFLA_GRE_IKEY, sizeof(ikey), &ikey},
+        {IFLA_GRE_OKEY, sizeof(okey), &okey},
+        {IFLA_IPTUN_PROTO, sizeof(proto), &proto},
+    };
+#undef ATTR
+    int index = kernel_link_get_ifindex(name);
+    if (index > 0) {
+        union { struct nlmsghdr align; char buf[8192]; } reply;
+        int ret = kernel_rtnl_getlink(index, reply.buf, sizeof(reply.buf));
+        if (ret)
+            return ret;
+        struct nlmsghdr *nh = (void *)reply.buf;
+        struct ifinfomsg *ifi = NLMSG_DATA(nh);
+        const struct rtattr *info = find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINKINFO);
+        const struct rtattr *data = nested(info, IFLA_INFO_DATA);
+        if (!matches(nested(info, IFLA_INFO_KIND), type, strlen(type) + 1) || !data ||
+            find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINK_NETNSID))
+            return -EINVAL;
+        /* Do not adopt a tunnel using an unsupported encapsulation/mode. */
+        if (nested(data, gre ? IFLA_GRE_COLLECT_METADATA : IFLA_IPTUN_COLLECT_METADATA) ||
+            !zero_or_missing(nested(data, gre ? IFLA_GRE_ENCAP_TYPE : IFLA_IPTUN_ENCAP_TYPE)) ||
+            !zero_or_missing(nested(data, gre ? IFLA_GRE_FWMARK : IFLA_IPTUN_FWMARK)) ||
+            (gre && !zero_or_missing(nested(data, IFLA_GRE_IGNORE_DF))) ||
+            (!gre && !zero_or_missing(nested(data, IFLA_IPTUN_FLAGS))))
+            return -EOPNOTSUPP;
+        for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
+            if ((gre && i == 10) || (!gre && i >= 6 && i < 10))
+                continue;
+            const struct field *f = &fields[i];
+            const struct rtattr *a = nested(data, f->type);
+            /* All scalar values are supplied by the normal kernel dump.
+             * An omitted optional link means no binding. */
+            if (i == 0 && !a && !link)
+                continue;
+            if (!matches(a, f->value, f->size))
+                return -EINVAL;
+        }
+        return 0;
+    }
+    if (index != -ENODEV && index != -ENXIO)
+        return index;
+
+    struct {
+        struct nlmsghdr nh;
+        struct ifinfomsg ifi;
+        char attrs[192];
+    } req = {0};
+    req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifi));
+    req.nh.nlmsg_type = RTM_NEWLINK;
+    req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+    put(&req.nh, IFLA_IFNAME, name, strlen(name) + 1);
+    struct rtattr *info = put(&req.nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
+    put(&req.nh, IFLA_INFO_KIND, type, strlen(type) + 1);
+    struct rtattr *data = put(&req.nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
+    for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
+        if ((gre && i == 10) || (!gre && i >= 6 && i < 10))
+            continue;
+        const struct field *f = &fields[i];
+        put(&req.nh, f->type, f->value, f->size);
+    }
+    end(&req.nh, data);
+    end(&req.nh, info);
+    return kernel_rtnl_ack(&req.nh);
+}

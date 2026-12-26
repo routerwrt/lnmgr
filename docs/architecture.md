@@ -448,3 +448,48 @@ See `examples/basic_vrf.json` for two VRFs, overlapping address prefixes,
 a VLAN-aware bridge, a bond, a VLAN on a separate bond, a dummy and
 veth pairs. Use a disposable VM with kernel VRF, bonding, bridge, VLAN,
 dummy and veth support. The example uses routing tables 1000 and 2000.
+
+## Native IPv4 tunnels
+
+`gre`, `gretap`, `ipip` and `sit` use a shared `tunnel` feature and
+native RTM_NEWLINK. GRE transports L3 packets, GRETAP Ethernet frames,
+IPIP IPv4 and SIT IPv6. All use IPv4 outer endpoints. GRETAP can be a
+port of a VLAN-filtering bridge, including tagged VLAN membership.
+Existing common MTU/alias/address/route features compose with creation;
+the Ethernet MAC feature applies only to GRETAP. L3 tunnels can be
+VRF members with explicit route tables.
+
+The optional nested `dev` references a node in the graph and becomes
+a lower-link dependency, without a carrier requirement. It participates
+in cycle detection, graph deletion and runtime replacement checks.
+No `parent` field is emitted for a tunnel. If `dev` is omitted,
+Linux chooses the underlay according to the routing table.
+A fixed unicast IPv4 `remote` is required; `local` is optional
+(omitted or `"any"` / `"0.0.0.0"` lets Linux choose). Endpoints,
+keys and flags are encoded with the kernel's required byte order.
+
+Optional fields are `ttl` (0–255 or `"inherit"`, default inherit),
+`tos` (0–255 or `"inherit"`, default 0), and boolean `pmtudisc`
+(default true). A fixed TTL with disabled PMTU discovery is rejected.
+GRE/GRETAP alone support `key`, `ikey`, `okey` (unsigned 32-bit
+numbers or dotted-quad strings, including key zero) and boolean
+`csum`/`icsum`/`ocsum`, `seq`/`iseq`/`oseq`. A bidirectional
+option and its directional variants cannot be mixed in one definition.
+The low bit of numeric TOS has the kernel's inherit semantics.
+SAVE emits only supplied fields, canonicalizing equivalent values
+(e.g. dotted-quad keys as numbers and TTL zero as inherit).
+
+Auto activation creates once or verifies an existing tunnel's kind,
+endpoints, binding, protocol and attributes. A mismatch fails rather
+than destroying or changing an existing tunnel; all kernel errors are
+reported through the existing action error mechanism (`tunnel_create`).
+Passive typed nodes may omit the tunnel object and only observe link
+readiness. No polling, remote reachability probes, encryption, or
+automatic reconciliation. Tunnel-specific runtime observation is deferred.
+FOU/GUE, collect-metadata mode, multipoint/multicast tunnels, ignore-df,
+alternative IPIP/SIT payload modes, ISATAP and 6rd are not configured here.
+
+See `examples/basic_tunnels.json` for all four devices, a veth underlay
+and a tagged GRETAP bridge port. The example uses documentation/isolated
+addresses and has no remote peer configured; link activation does not
+prove end-to-end tunnel connectivity.

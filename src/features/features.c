@@ -15,6 +15,7 @@
 #include "features/features_bridge.h"
 #include "features/features_bond.h"
 #include "features/features_vrf.h"
+#include "features/features_tunnel.h"
 #include "features/features_bridge_port.h"
 #include "features/features_address.h"
 #include "features/features_link_attrs.h"
@@ -31,6 +32,7 @@ static const struct node_feature_ops *all_features[] = {
     &feature_bridge_ops,
     &feature_bond_ops,
     &feature_vrf_ops,
+    &feature_tunnel_ops,
     &feature_bridge_port_ops,
     &feature_mtu_ops,
     &feature_link_address_ops,

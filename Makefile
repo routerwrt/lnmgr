@@ -43,6 +43,7 @@ SRC = \
     src/actions/actions_virtual.c \
     src/actions/actions_bond.c \
     src/actions/actions_vrf.c \
+    src/actions/actions_tunnel.c \
     src/actions/actions_bridge.c \
     src/actions/actions_bridge_port.c \
     src/lnmgr_status.c \
@@ -65,6 +66,7 @@ SRC = \
     src/kernel/kernel_virtual.c \
     src/kernel/kernel_bond.c \
     src/kernel/kernel_vrf.c \
+    src/kernel/kernel_tunnel.c \
     src/kernel/kernel_bridge.c \
     src/features/features.c \
     src/features/features_master.c \
@@ -76,6 +78,7 @@ SRC = \
     src/features/features_peer.c \
     src/features/features_bond.c \
     src/features/features_vrf.c \
+    src/features/features_tunnel.c \
     src/features/features_bridge.c \
     src/features/features_bridge_port.c
 
@@ -108,7 +111,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels
 
 .PHONY: all clean test-protocol
 
@@ -234,3 +237,14 @@ test-basic-vrf: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-basic-vrf
 
 .PHONY: test-basic-vrf
+
+test-basic-tunnels: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-tunnels tests/basic_tunnels.c $^ \
+	    -Wl,--wrap=if_nametoindex,--wrap=kernel_rtnl_ack,--wrap=kernel_rtnl_getlink \
+	    -Wl,--wrap=kernel_link_set_updown,--wrap=kernel_veth_create \
+	    -Wl,--wrap=kernel_bridge_create,--wrap=kernel_bridge_add_port,--wrap=kernel_bridge_vlan_add \
+	    -Wl,--wrap=kernel_address_add,--wrap=kernel_route_add
+	./build-test-basic-tunnels
+	rm -f build-test-basic-tunnels
+
+.PHONY: test-basic-tunnels

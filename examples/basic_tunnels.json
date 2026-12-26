@@ -1,0 +1,56 @@
+{
+    "version": 1,
+    "nodes": [
+        {
+            "id": "lmtunwan", "type": "veth", "enabled": true, "auto": true,
+            "peer": "lmtunpeer",
+            "addresses": ["192.0.2.10/24"]
+        },
+        {
+            "id": "lmtunpeer", "type": "veth", "enabled": true, "auto": true,
+            "peer": "lmtunwan"
+        },
+        {
+            "id": "lmgre0", "type": "gre", "enabled": true, "auto": true,
+            "tunnel": {
+                "local": "192.0.2.10", "remote": "192.0.2.20",
+                "dev": "lmtunwan", "ttl": 64, "tos": "inherit",
+                "key": 100, "csum": true
+            },
+            "addresses": ["10.200.0.1/30"],
+            "routes": [{"dst": "198.51.100.0/24", "via": "10.200.0.2"}]
+        },
+        {
+            "id": "lmgretap0", "type": "gretap", "enabled": true, "auto": true,
+            "master": "lmtunbr",
+            "tunnel": {
+                "local": "192.0.2.10", "remote": "192.0.2.20",
+                "dev": "lmtunwan", "ikey": 200, "okey": 201,
+                "icsum": true, "ocsum": false, "iseq": false, "oseq": true
+            },
+            "bridge-port": {
+                "vlans": [{"vid": 100}, {"vid": 200}]
+            }
+        },
+        {
+            "id": "lmipip0", "type": "ipip", "enabled": true, "auto": true,
+            "tunnel": {
+                "local": "192.0.2.10", "remote": "192.0.2.20",
+                "dev": "lmtunwan", "ttl": "inherit", "pmtudisc": false
+            },
+            "addresses": ["10.201.0.1/30"]
+        },
+        {
+            "id": "lmsit0", "type": "sit", "enabled": true, "auto": true,
+            "tunnel": {
+                "local": "192.0.2.10", "remote": "192.0.2.20",
+                "dev": "lmtunwan", "ttl": 64, "tos": 0
+            },
+            "addresses": ["fd00:202::1/64"]
+        },
+        {
+            "id": "lmtunbr", "type": "bridge", "enabled": true, "auto": true,
+            "bridge": {"vlan_filtering": true, "vlans": [{"vid": 100}]}
+        }
+    ]
+}

@@ -29,6 +29,9 @@ typedef enum {
     KIND_LINK_TUN,
     KIND_LINK_TAP,
     KIND_LINK_GRE,
+    KIND_LINK_GRETAP,
+    KIND_LINK_IPIP,
+    KIND_LINK_SIT,
     KIND_LINK_VTI,
     KIND_LINK_XFRM,
     KIND_LINK_VLAN,
@@ -118,6 +121,7 @@ typedef enum {
     FEAT_MACVLAN,
     FEAT_IPVLAN,
     FEAT_VRF,
+    FEAT_TUNNEL,
     FEAT_MAX
 } node_feature_type_t;
 
