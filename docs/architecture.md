@@ -333,3 +333,43 @@ rather than publishing stale data; a subsequent notification or resync
 can restore it. No timer, polling, or new readiness signal is introduced.
 Observation is limited to kernel-notified changes; silent changes are
 not guaranteed to be detected until the next relevant event or resync.
+
+### MACVLAN and IPVLAN
+
+These virtual links use the same `parent` dependency as VLAN devices, not
+`master`. The lower link needs to be available (and activated if managed with
+`auto: true`), not necessarily have carrier. A bond lower link also needs a
+usable MAC address. Creation uses native RTM_NEWLINK and kernel ACKs;
+existing named devices are adopted only if kind, lower link and settings match.
+
+```json
+{"id":"mac0","type":"macvlan","enabled":true,"auto":true,
+ "parent":"eth0","macvlan":{"mode":"bridge"}}
+{"id":"ipv0","type":"ipvlan","enabled":true,"auto":true,
+ "parent":"eth1","ipvlan":{"mode":"l2","flag":"bridge"}}
+```
+
+- MACVLAN: `private`, `vepa` (default), `bridge`, `passthru`;
+  `nopromisc` (boolean, passthru only, default false).
+- IPVLAN: `l2`, `l3` (default), `l3s`; `flag` is one of
+  `bridge` (default), `private`, `vepa`.
+- Generic link attributes, addresses and routes work as with other link
+  types, except IPVLAN inherits its MAC and cannot specify `address`.
+- This milestone creates standalone upper links; direct MACVLAN/IPVLAN on
+  another MACVLAN/IPVLAN and enslavement of these types are not supported.
+  Normal Ethernet-like, VLAN, veth and bond lower links are supported when
+  accepted by Linux. Kernel restrictions still apply.
+- IPVLAN mode and flags are shared by all siblings on a lower link. Offline
+  validation rejects conflicting enabled auto intents, as well as a shared
+  MACVLAN passthru lower link or mixed MACVLAN/IPVLAN lower. Creation checks
+  existing IPVLAN/IPVTAP siblings in the current network namespace once,
+  failing rather than changing their settings. This is not atomic against
+  concurrent external changes, and siblings moved to another network
+  namespace cannot be checked by this single-namespace daemon.
+- `auto: false` remains passive; `delete` removes graph intent only.
+  SAVE preserves only the configured settings, not defaults or observed
+  kernel state. Generic link/address/route observation is unchanged;
+  type-specific mode/flag observation is a separate milestone.
+
+See `examples/basic_macipvlan.json` for an isolated veth-backed setup covering
+all seven modes. It requires the kernel MACVLAN, IPVLAN and VETH drivers.

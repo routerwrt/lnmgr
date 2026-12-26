@@ -15,6 +15,7 @@
 #include "features/features.h"
 #include "features/features_master.h"
 #include "features/features_vlan.h"
+#include "features/features_macipvlan.h"
 #include "features/features_peer.h"
 #include "features/features_bridge.h"
 #include "features/features_bridge_port.h"
@@ -951,8 +952,9 @@ int graph_save_json(struct graph *g, int fd)
         if (n->topo.master)
             dprintf(fd, ", \"master\": \"%s\"", n->topo.master->id);
         if (n->topo.parent)
-            dprintf(fd, ", \"parent\": \"%s\", \"vid\": %u",
-                    n->topo.parent->id, n->topo.vid);
+            dprintf(fd, ", \"parent\": \"%s\"", n->topo.parent->id);
+        if (n->kind == KIND_LINK_VLAN)
+            dprintf(fd, ", \"vid\": %u", n->topo.vid);
 
         const struct feat_peer *peer =
             (const struct feat_peer *)node_feature_find(n, FEAT_PEER);
@@ -970,6 +972,7 @@ int graph_save_json(struct graph *g, int fd)
         }
 
         feature_bond_save(n, fd);
+        feature_macipvlan_save(n, fd);
         feature_link_attrs_save(n, fd);
 
         const struct feat_addresses *addresses =
@@ -1096,6 +1099,12 @@ static int graph_validate_node_topology(struct graph *g, struct node *n)
         return -EINVAL;
     }
 
+
+    if (feature_macipvlan_validate_node(g, n)) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        graph_error(g, n, "invalid macvlan/ipvlan parent or conflicting settings");
+        return -EINVAL;
+    }
 
     if (n->kind == KIND_LINK_VLAN &&
         (!n->topo.parent || !n->topo.vid || n->topo.master)) {

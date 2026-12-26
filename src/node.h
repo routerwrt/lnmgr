@@ -35,6 +35,8 @@ typedef enum {
     KIND_LINK_PPP,
     KIND_LINK_DUMMY,
     KIND_LINK_VETH,
+    KIND_LINK_MACVLAN,
+    KIND_LINK_IPVLAN,
 
     /* L2 */
     KIND_L2_BRIDGE,
@@ -113,6 +115,8 @@ typedef enum {
     FEAT_ROUTES,          /* static main-table IPv4/IPv6 routes */
 
     FEAT_BOND,
+    FEAT_MACVLAN,
+    FEAT_IPVLAN,
     FEAT_MAX
 } node_feature_type_t;
 

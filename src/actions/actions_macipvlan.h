@@ -1,0 +1,5 @@
+#pragma once
+#include "actions/actions.h"
+
+extern const struct action_ops action_macvlan_ops;
+extern const struct action_ops action_ipvlan_ops;

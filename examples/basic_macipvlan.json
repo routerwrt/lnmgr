@@ -1,0 +1,167 @@
+{
+    "version": 1,
+    "nodes": [
+        {
+            "id": "lmmacp",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmmacpx"
+        },
+        {
+            "id": "lmmacpx",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmmacp"
+        },
+        {
+            "id": "lmpassp",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmpasspx"
+        },
+        {
+            "id": "lmpasspx",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmpassp"
+        },
+        {
+            "id": "lmip2p",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmip2px"
+        },
+        {
+            "id": "lmip2px",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmip2p"
+        },
+        {
+            "id": "lmip3p",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmip3px"
+        },
+        {
+            "id": "lmip3px",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmip3p"
+        },
+        {
+            "id": "lmipsp",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmipspx"
+        },
+        {
+            "id": "lmipspx",
+            "type": "veth",
+            "enabled": true,
+            "auto": true,
+            "peer": "lmipsp"
+        },
+        {
+            "id": "lmmac0",
+            "type": "macvlan",
+            "enabled": true,
+            "auto": true,
+            "parent": "lmmacp",
+            "macvlan": {
+                "mode": "bridge"
+            },
+            "addresses": [
+                "192.0.2.10/24"
+            ]
+        },
+        {
+            "id": "lmmac1",
+            "type": "macvlan",
+            "enabled": true,
+            "auto": true,
+            "parent": "lmmacp",
+            "macvlan": {
+                "mode": "private"
+            },
+            "addresses": [
+                "192.0.2.11/24"
+            ]
+        },
+        {
+            "id": "lmmac2",
+            "type": "macvlan",
+            "enabled": true,
+            "auto": true,
+            "parent": "lmmacp",
+            "macvlan": {
+                "mode": "vepa"
+            },
+            "addresses": [
+                "192.0.2.12/24"
+            ]
+        },
+        {
+            "id": "lmpass0",
+            "type": "macvlan",
+            "enabled": true,
+            "auto": true,
+            "parent": "lmpassp",
+            "macvlan": {
+                "mode": "passthru",
+                "nopromisc": true
+            }
+        },
+        {
+            "id": "lmipv0",
+            "type": "ipvlan",
+            "enabled": true,
+            "auto": true,
+            "parent": "lmip2p",
+            "ipvlan": {
+                "mode": "l2",
+                "flag": "bridge"
+            },
+            "addresses": [
+                "198.51.100.10/24"
+            ]
+        },
+        {
+            "id": "lmipv1",
+            "type": "ipvlan",
+            "enabled": true,
+            "auto": true,
+            "parent": "lmip3p",
+            "ipvlan": {
+                "mode": "l3",
+                "flag": "private"
+            },
+            "addresses": [
+                "203.0.113.10/32"
+            ]
+        },
+        {
+            "id": "lmipv2",
+            "type": "ipvlan",
+            "enabled": true,
+            "auto": true,
+            "parent": "lmipsp",
+            "ipvlan": {
+                "mode": "l3s",
+                "flag": "vepa"
+            },
+            "addresses": [
+                "203.0.113.11/32"
+            ]
+        }
+    ]
+}

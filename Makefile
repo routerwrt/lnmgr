@@ -39,6 +39,7 @@ SRC = \
     src/actions/actions.c \
     src/actions/actions_device.c \
     src/actions/actions_vlan.c \
+    src/actions/actions_macipvlan.c \
     src/actions/actions_virtual.c \
     src/actions/actions_bond.c \
     src/actions/actions_bridge.c \
@@ -58,6 +59,7 @@ SRC = \
     src/kernel/kernel_address.c \
     src/kernel/kernel_route.c \
     src/kernel/kernel_vlan.c \
+    src/kernel/kernel_macipvlan.c \
     src/kernel/kernel_virtual.c \
     src/kernel/kernel_bond.c \
     src/kernel/kernel_bridge.c \
@@ -67,6 +69,7 @@ SRC = \
     src/features/features_link_attrs.c \
     src/features/features_route.c \
     src/features/features_vlan.c \
+    src/features/features_macipvlan.c \
     src/features/features_peer.c \
     src/features/features_bond.c \
     src/features/features_bridge.c \
@@ -101,7 +104,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan
 
 .PHONY: all clean test-protocol
 
@@ -206,3 +209,12 @@ test-basic-bond: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-basic-bond
 
 .PHONY: test-basic-bond
+
+test-basic-macipvlan: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-macipvlan tests/basic_macipvlan.c $^ \
+	    -Wl,--wrap=if_nametoindex,--wrap=if_nameindex,--wrap=if_freenameindex \
+	    -Wl,--wrap=kernel_rtnl_ack,--wrap=kernel_rtnl_getlink,--wrap=kernel_link_set_updown
+	./build-test-basic-macipvlan
+	rm -f build-test-basic-macipvlan
+
+.PHONY: test-basic-macipvlan

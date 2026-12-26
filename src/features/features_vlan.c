@@ -5,6 +5,7 @@
 #include "config.h"
 #include "config_helper.h"
 #include "features/features_vlan.h"
+#include "features/features_macipvlan.h"
 
 static int parent_parse(const char *js, const jsmntok_t *toks,
                         int *idx, struct node_tmp *n)
@@ -34,7 +35,8 @@ static int parent_validate(struct graph *g, struct node *n,
     (void)g;
     struct feat_parent *fp = (struct feat_parent *)f;
 
-    if (n->kind != KIND_LINK_VLAN || !fp->parent_id[0] ||
+    if ((n->kind != KIND_LINK_VLAN && !feature_macipvlan_kind(n->kind)) ||
+        !fp->parent_id[0] ||
         !strcmp(n->id, fp->parent_id) ||
         node_feature_find(n, FEAT_PARENT) != f)
         return FAIL_TOPOLOGY;
