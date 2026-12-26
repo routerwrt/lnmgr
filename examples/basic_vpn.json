@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "lmvpnvrf", "type": "vrf", "enabled": true, "auto": true,
+      "vrf": {"table": 9100}
+    },
+    {
+      "id": "lmwg0", "type": "wireguard", "enabled": true, "auto": true,
+      "master": "lmvpnvrf", "mtu": 1420,
+      "addresses": ["10.214.0.1/24", "fd00:214::1/64"],
+      "routes": [{"dst": "192.0.2.0/24", "table": 9100},
+                 {"dst": "2001:db8:214::/64", "table": 9100}]
+    },
+    {
+      "id": "lmovpn0", "type": "ovpn", "enabled": true, "auto": true,
+      "ovpn": {"mode": "p2p"}, "mtu": 1400,
+      "addresses": ["10.215.0.1/30", "fd00:215::1/64"]
+    },
+    {
+      "id": "lmovpn1", "type": "ovpn", "enabled": true, "auto": true,
+      "ovpn": {"mode": "mp"}, "master": "lmvpnvrf", "mtu": 1400,
+      "addresses": ["10.216.0.1/24", "fd00:216::1/64"],
+      "routes": [{"dst": "198.51.100.0/24", "table": 9100},
+                 {"dst": "2001:db8:216::/64", "table": 9100}]
+    }
+  ]
+}

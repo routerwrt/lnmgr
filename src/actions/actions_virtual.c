@@ -4,6 +4,7 @@
 #include "actions/actions_virtual.h"
 #include "features/features_peer.h"
 #include "features/features_tuntap.h"
+#include "features/features_vpn.h"
 #include "kernel/kernel_link.h"
 #include "kernel/kernel_virtual.h"
 
@@ -60,4 +61,26 @@ const struct action_ops action_tap_ops = {
 };
 const struct action_ops action_ifb_ops = {
     .kind = KIND_LINK_IFB, .materialize = ifb_materialize, .activate = virtual_activate,
+};
+
+static action_result_t wireguard_materialize(struct node *n)
+{
+    return action_result(n, kernel_wireguard_create(n->id), "wireguard_create", 0);
+}
+
+static action_result_t ovpn_materialize(struct node *n)
+{
+    const struct feat_ovpn *f =
+        (const struct feat_ovpn *)node_feature_find(n, FEAT_OVPN);
+    return action_result(n, kernel_ovpn_create(n->id, f ? f->mode : LNMGR_OVPN_P2P),
+                         "ovpn_create", 0);
+}
+
+const struct action_ops action_wireguard_ops = {
+    .kind = KIND_LINK_WIREGUARD, .materialize = wireguard_materialize,
+    .activate = virtual_activate,
+};
+const struct action_ops action_ovpn_ops = {
+    .kind = KIND_LINK_OVPN, .materialize = ovpn_materialize,
+    .activate = virtual_activate,
 };

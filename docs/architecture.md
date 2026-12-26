@@ -676,3 +676,27 @@ kernel snapshot: some ioctl changes may not emit a link notification,
 so per-queue updates are not guaranteed on every kernel. No extra
 polling or queue attachment is performed. SAVE retains only configured
 intent; IFB uses the existing generic runtime link observation.
+
+### WireGuard and OpenVPN DCO
+
+`wireguard` and upstream `ovpn` are Layer 3 native virtual links,
+created via the same exclusive RTNL path as dummy and IFB. The optional
+`ovpn` feature accepts `{"mode":"p2p"}` or `{"mode":"mp"}`; omitting the
+feature selects the kernel's default point-to-point mode. Restart adopts
+only a matching kernel type and, for OVPN, a matching mode. No peer
+configuration or cryptographic state is read or written.
+
+Both support MTU/alias, static addresses and routes, and VRF membership
+(with explicit route tables); neither supports an Ethernet MAC, bridge,
+bond membership or an Ethernet VLAN upper. Use `auto:false` when an
+external tool owns the netdev lifecycle. In particular, OpenVPN may
+manage its own DCO device; pre-creation does not imply that it will
+adopt it. Use the upstream ovpn kernel driver, not the legacy DCO ABI.
+
+WireGuard keys, allowed IPs and endpoints belong to wg; OpenVPN peer
+and session management belongs to OpenVPN. Readiness is still observed
+kernel link state, not authenticated VPN connectivity. OVPN p2p can
+lack carrier until a peer is installed, whereas mp has carrier even
+without peers. `activated` is useful for consumers waiting for device
+configuration. SAVE contains only configured mode, never protocol
+state. See examples/basic_vpn.json. OVPN mode observation is deferred.

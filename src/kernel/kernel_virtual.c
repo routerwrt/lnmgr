@@ -32,8 +32,30 @@ static void end_nest(struct nlmsghdr *nh, struct rtattr *rta)
     rta->rta_len = (char *)nh + nh->nlmsg_len - (char *)rta;
 }
 
+/* IFLA_OVPN_MODE is a u8 with stable attribute number 1.
+ * Keep a private constant for toolchains predating the upstream driver. */
+#define LNMGR_IFLA_OVPN_MODE 1
+
+static int ovpn_read_mode(const struct rtattr *data)
+{
+    if (!data)
+        return -EINVAL;
+    int len = RTA_PAYLOAD(data), mode = -EINVAL;
+    for (const struct rtattr *a = RTA_DATA(data); RTA_OK(a, len);
+         a = RTA_NEXT(a, len)) {
+        if ((a->rta_type & NLA_TYPE_MASK) != LNMGR_IFLA_OVPN_MODE)
+            continue;
+        if (RTA_PAYLOAD(a) != sizeof(uint8_t) || mode >= 0)
+            return -EINVAL;
+        mode = *(const uint8_t *)RTA_DATA(a);
+        if (mode != LNMGR_OVPN_P2P && mode != LNMGR_OVPN_MP)
+            return -EINVAL;
+    }
+    return len ? -EINVAL : mode;
+}
+
 /* Never adopt an existing interface merely because its name matches. */
-static int virtual_matches(int index, const char *kind, int peer)
+static int virtual_matches(int index, const char *kind, int peer, int ovpn_mode)
 {
     union {
         struct nlmsghdr align;
@@ -48,6 +70,7 @@ static int virtual_matches(int index, const char *kind, int peer)
     uint32_t lower = 0;
     bool remote = false;
     bool matches = false;
+    int observed_mode = -EINVAL;
     int alen = IFLA_PAYLOAD(nh);
     for (struct rtattr *a = IFLA_RTA(ifi); RTA_OK(a, alen);
          a = RTA_NEXT(a, alen)) {
@@ -66,12 +89,16 @@ static int virtual_matches(int index, const char *kind, int peer)
                 if ((i->rta_type & NLA_TYPE_MASK) == IFLA_INFO_KIND)
                     matches = RTA_PAYLOAD(i) == strlen(kind) + 1 &&
                               !memcmp(RTA_DATA(i), kind, strlen(kind) + 1);
+                else if (ovpn_mode >= 0 &&
+                         (i->rta_type & NLA_TYPE_MASK) == IFLA_INFO_DATA)
+                    observed_mode = ovpn_read_mode(i);
             }
             break;
         }
         }
     }
-    if (!matches || (peer && (remote || lower != (uint32_t)peer)))
+    if (!matches || (peer && (remote || lower != (uint32_t)peer)) ||
+        (ovpn_mode >= 0 && observed_mode != ovpn_mode))
         return -EINVAL;
     return 0;
 }
@@ -83,7 +110,7 @@ bool kernel_virtual_name_valid(const char *name)
            !strpbrk(name, "/:%");
 }
 
-static int virtual_create(const char *name, const char *kind, const char *peer)
+static int virtual_create(const char *name, const char *kind, const char *peer, int ovpn_mode)
 {
     if (!kernel_virtual_name_valid(name) ||
         (peer && (!kernel_virtual_name_valid(peer) || !strcmp(name, peer))))
@@ -99,10 +126,10 @@ static int virtual_create(const char *name, const char *kind, const char *peer)
     if (existing > 0) {
         if (peer && other <= 0)
             return -EINVAL;
-        int ret = virtual_matches(existing, kind, other);
+        int ret = virtual_matches(existing, kind, other, ovpn_mode);
         if (ret || !peer)
             return ret;
-        return virtual_matches(other, kind, existing);
+        return virtual_matches(other, kind, existing, -1);
     }
     if (other > 0)
         return -EEXIST;
@@ -132,6 +159,12 @@ static int virtual_create(const char *name, const char *kind, const char *peer)
         put_attr(&req.nh, IFLA_IFNAME, peer, strlen(peer) + 1);
         end_nest(&req.nh, p);
         end_nest(&req.nh, data);
+    } else if (ovpn_mode >= 0) {
+        uint8_t mode = (uint8_t)ovpn_mode;
+        struct rtattr *data =
+            put_attr(&req.nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
+        put_attr(&req.nh, LNMGR_IFLA_OVPN_MODE, &mode, sizeof(mode));
+        end_nest(&req.nh, data);
     }
     end_nest(&req.nh, info);
     return kernel_rtnl_ack(&req.nh);
@@ -139,17 +172,29 @@ static int virtual_create(const char *name, const char *kind, const char *peer)
 
 int kernel_ifb_create(const char *name)
 {
-    return virtual_create(name, "ifb", NULL);
+    return virtual_create(name, "ifb", NULL, -1);
 }
 
 int kernel_dummy_create(const char *name)
 {
-    return virtual_create(name, "dummy", NULL);
+    return virtual_create(name, "dummy", NULL, -1);
 }
 
 int kernel_veth_create(const char *name, const char *peer)
 {
     if (!peer)
         return -EINVAL;
-    return virtual_create(name, "veth", peer);
+    return virtual_create(name, "veth", peer, -1);
+}
+
+int kernel_wireguard_create(const char *name)
+{
+    return virtual_create(name, "wireguard", NULL, -1);
+}
+
+int kernel_ovpn_create(const char *name, enum lnmgr_ovpn_mode mode)
+{
+    if (mode != LNMGR_OVPN_P2P && mode != LNMGR_OVPN_MP)
+        return -EINVAL;
+    return virtual_create(name, "ovpn", NULL, mode);
 }

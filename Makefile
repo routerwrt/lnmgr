@@ -78,6 +78,7 @@ SRC = \
     src/features/features_macipvlan.c \
     src/features/features_peer.c \
     src/features/features_tuntap.c \
+    src/features/features_vpn.c \
     src/features/features_bond.c \
     src/features/features_vrf.c \
     src/features/features_tunnel.c \
@@ -114,7 +115,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn
 
 .PHONY: all clean test-protocol
 
@@ -262,3 +263,12 @@ test-basic-tuntap: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-basic-tuntap
 
 .PHONY: test-basic-tuntap
+
+test-basic-vpn: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-vpn tests/basic_vpn.c $^ \
+	    -Wl,--wrap=if_nametoindex,--wrap=kernel_rtnl_ack,--wrap=kernel_rtnl_getlink \
+	    -Wl,--wrap=kernel_link_set_updown,--wrap=kernel_address_add,--wrap=kernel_route_add
+	./build-test-basic-vpn
+	rm -f build-test-basic-vpn
+
+.PHONY: test-basic-vpn

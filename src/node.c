@@ -30,6 +30,8 @@ static const struct node_kind_desc kind_table[] = {
     { KIND_LINK_VTI6,      "vti6",       NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_XFRM,      "xfrm",       NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_IFB,       "ifb",        NODE_LINK, 0 },
+    { KIND_LINK_WIREGUARD, "wireguard",  NODE_LINK, NKF_PRODUCES_L3 },
+    { KIND_LINK_OVPN,      "ovpn",       NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_DUMMY,     "dummy",      NODE_LINK, NKF_PRODUCES_L2 },
     { KIND_LINK_VETH,      "veth",       NODE_LINK, NKF_PRODUCES_L2 },
     { KIND_LINK_MACVLAN,   "macvlan",    NODE_LINK, NKF_PRODUCES_L2 },

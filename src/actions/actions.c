@@ -118,6 +118,8 @@ static const struct action_ops *all_actions[] = {
     &action_tun_ops,
     &action_tap_ops,
     &action_ifb_ops,
+    &action_wireguard_ops,
+    &action_ovpn_ops,
     &action_veth_ops,
     &action_bridge_ops,
     &action_bond_ops,
