@@ -48,3 +48,24 @@ int kernel_tunnel_parse_linkinfo(const struct rtattr *info,
 
 int kernel_tunnel_create(const char *name, node_kind_t kind, const char *dev,
                          const struct tunnel_attrs *attrs);
+
+/* UDP encapsulated Ethernet overlays. Values are host order except addresses. */
+enum overlay_field {
+    OV_ID, OV_REMOTE, OV_PORT, OV_TTL, OV_TOS, OV_DF, OV_LABEL,
+    OV_CSUM, OV_ZERO_TX, OV_ZERO_RX,
+    OV_LOCAL, OV_DEV, OV_GROUP, OV_LEARNING, OV_AGEING, OV_LIMIT, OV_SRCPORT,
+    OV_COUNT
+};
+#define OV_FIELD(k) (1u << (k))
+#define OV_TTL_INHERIT 256u
+
+struct overlay_attrs {
+    uint32_t fields;
+    int family;
+    uint8_t remote[16], local[16];
+    uint32_t value[OV_COUNT];
+    uint16_t srcport[2];
+};
+
+int kernel_overlay_create(const char *name, node_kind_t kind, const char *dev,
+                          const struct overlay_attrs *attrs);

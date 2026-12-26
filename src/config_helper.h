@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* jsmn.h: declarations-only in headers */
 #ifndef JSMN_HEADER
@@ -16,6 +17,7 @@ struct l2_vlan_tmp;
 /* token helpers */
 char *tok_strdup(const char *js, const jsmntok_t *t);
 int   tok_bool(const char *js, const jsmntok_t *t, int *out);
+int   tok_uint32(const char *js, const jsmntok_t *t, uint32_t *value);
 int   tok_int(const char *js, const jsmntok_t *t, int *out);
 
 void tok_strncpy(const char *js,

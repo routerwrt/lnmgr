@@ -14,6 +14,7 @@
 #include "config.h"
 #include "graph.h"
 #include "features/features_tunnel.h"
+#include "features/features_overlay.h"
 #include "kernel/kernel_tunnel.h"
 #include "kernel/kernel_link.h"
 #include "kernel/kernel_virtual.h"
@@ -37,6 +38,11 @@ static struct link links[] = {
     {.name="lm6tnl6", .kind="ip6tnl"},
     {.name="lm6wan", .kind="veth"}, {.name="lm6peer", .kind="veth"},
     {.name="lm6br", .kind="bridge"},
+    {.name="lmovwan", .kind="veth"}, {.name="lmovpeer", .kind="veth"},
+    {.name="lmovbr", .kind="bridge"},
+    {.name="lmvx4", .kind="vxlan"}, {.name="lmvx6", .kind="vxlan"},
+    {.name="lmgeneve4", .kind="geneve"}, {.name="lmgeneve6", .kind="geneve"},
+    {.name="lmvxmc4", .kind="vxlan"}, {.name="lmvxmc6", .kind="vxlan"},
 };
 static unsigned int creates, attaches, addresses, routes;
 static int create_error;
@@ -132,6 +138,79 @@ static void verify_ipv6(struct link *l, struct rtattr *data)
     }
 }
 
+static bool overlay(struct link *l)
+{
+    return !strcmp(l->kind, "vxlan") || !strcmp(l->kind, "geneve");
+}
+
+static void verify_overlay(struct link *l, struct rtattr *data)
+{
+    bool vx = !strcmp(l->kind, "vxlan");
+    bool mc = !strncmp(l->name, "lmvxmc", 6);
+    bool ipv6 = l->name[strlen(l->name) - 1] == '6';
+    unsigned int id = mc ? 3000 : vx ? 1000 : 2000;
+    unsigned int port = vx ? (ipv6 && !mc ? 4790 : 4789) : ipv6 ? 6082 : 6081;
+#define V(v, g, n) val(data, vx ? IFLA_VXLAN_##v : IFLA_GENEVE_##g, n)
+    assert(V(ID, ID, 4) == id + ipv6);
+    assert(ntohs(V(PORT, PORT, 2)) == port);
+    unsigned int type = vx ? (ipv6 ? IFLA_VXLAN_GROUP6 : IFLA_VXLAN_GROUP) :
+                             (ipv6 ? IFLA_GENEVE_REMOTE6 : IFLA_GENEVE_REMOTE);
+    const char *remote = mc ? (ipv6 ? "ff05::100" : "239.1.1.100") :
+                              (ipv6 ? "fd00:80::20" : "192.0.2.20");
+    uint8_t addr[16];
+    int family = ipv6 ? AF_INET6 : AF_INET;
+    size_t len = ipv6 ? 16 : 4;
+    assert(inet_pton(family, remote, addr) == 1);
+    struct rtattr *r = nested(data, type);
+    assert(r && RTA_PAYLOAD(r) == len && !memcmp(RTA_DATA(r), addr, len));
+    if (vx) {
+        struct link *wan = byname("lmovwan");
+        assert(wan->up && wan->addressed);
+        assert(val(data, IFLA_VXLAN_LINK, 4) == wan->index);
+        assert(inet_pton(family, ipv6 ? "fd00:80::10" : "192.0.2.10", addr) == 1);
+        r = nested(data, ipv6 ? IFLA_VXLAN_LOCAL6 : IFLA_VXLAN_LOCAL);
+        assert(r && RTA_PAYLOAD(r) == len && !memcmp(RTA_DATA(r), addr, len));
+    }
+    if (vx) {
+        assert(V(TTL, TTL, 1) == (mc ? 16u : ipv6 ? 0u : 64u));
+        r = nested(data, IFLA_VXLAN_TTL_INHERIT);
+        if (!mc && ipv6)
+            assert(r && RTA_PAYLOAD(r) == 0);
+        else
+            assert(!r);
+    } else if (ipv6) {
+        assert(V(TTL, TTL, 1) == 32);
+        assert(!nested(data, IFLA_GENEVE_TTL_INHERIT));
+    } else {
+        assert(!nested(data, IFLA_GENEVE_TTL));
+        assert(V(TTL_INHERIT, TTL_INHERIT, 1) == 1);
+    }
+    if (mc)
+        return;
+    assert(V(TOS, TOS, 1) == (vx ? ipv6 ? 46u : 1u : ipv6 ? 1u : 16u));
+    if (ipv6) {
+        assert(ntohl(V(LABEL, LABEL, 4)) == (vx ? 74565u : 1048575u));
+        assert(V(UDP_ZERO_CSUM6_TX, UDP_ZERO_CSUM6_TX, 1) == 0);
+        assert(V(UDP_ZERO_CSUM6_RX, UDP_ZERO_CSUM6_RX, 1) == 0);
+    } else {
+        assert(V(DF, DF, 1) == (vx ? 2u : 1u));
+        assert(V(UDP_CSUM, UDP_CSUM, 1) == 1);
+    }
+    if (vx) {
+        assert(val(data, IFLA_VXLAN_LEARNING, 1) == !ipv6);
+        assert(val(data, IFLA_VXLAN_AGEING, 4) == (ipv6 ? 120u : 300u));
+        if (!ipv6) {
+            assert(val(data, IFLA_VXLAN_LIMIT, 4) == 256);
+            struct ifla_vxlan_port_range ports;
+            r = nested(data, IFLA_VXLAN_PORT_RANGE);
+            assert(r && RTA_PAYLOAD(r) == sizeof(ports));
+            memcpy(&ports, RTA_DATA(r), sizeof(ports));
+            assert(ntohs(ports.low) == 40000 && ntohs(ports.high) == 45000);
+        }
+    }
+#undef V
+}
+
 int __wrap_kernel_rtnl_ack(struct nlmsghdr *nh)
 {
     assert(nh->nlmsg_type == RTM_NEWLINK &&
@@ -147,6 +226,10 @@ int __wrap_kernel_rtnl_ack(struct nlmsghdr *nh)
     assert(!strcmp(RTA_DATA(nested(info, IFLA_INFO_KIND)), l->kind));
     struct rtattr *data = nested(info, IFLA_INFO_DATA);
     assert(data && (data->rta_type & NLA_F_NESTED));
+    if (overlay(l)) {
+        verify_overlay(l, data);
+        goto verified;
+    }
     if (!strncmp(l->kind, "ip6", 3)) {
         verify_ipv6(l, data);
         goto verified;
@@ -202,6 +285,52 @@ int __wrap_kernel_rtnl_getlink(int index, void *buf, size_t size)
             value |= IP6_TNL_F_USE_ORIG_FWMARK;
         memcpy(RTA_DATA(flags), &value, 4);
     }
+    if (!strcmp(l->kind, "vxlan")) {
+        /* Creation uses a flag, GETLINK reports a u8 (including false). */
+        struct rtattr *data = nested(info, IFLA_INFO_DATA);
+        struct rtattr *flag = nested(data, IFLA_VXLAN_TTL_INHERIT);
+        if (flag) {
+            assert(RTA_PAYLOAD(flag) == 0);
+            char *tail = (char *)flag + RTA_ALIGN(flag->rta_len);
+            memmove(tail + RTA_ALIGN(1), tail,
+                    (char *)nh + nh->nlmsg_len - tail);
+            nh->nlmsg_len += RTA_ALIGN(1);
+            data->rta_len += RTA_ALIGN(1);
+            info->rta_len += RTA_ALIGN(1);
+        } else {
+            flag = (void *)((char *)nh + NLMSG_ALIGN(nh->nlmsg_len));
+            nh->nlmsg_len += RTA_ALIGN(RTA_LENGTH(1));
+            data->rta_len += RTA_ALIGN(RTA_LENGTH(1));
+            info->rta_len += RTA_ALIGN(RTA_LENGTH(1));
+        }
+        flag->rta_type = IFLA_VXLAN_TTL_INHERIT;
+        flag->rta_len = RTA_LENGTH(1);
+        *(uint8_t *)RTA_DATA(flag) = !strcmp(l->name, "lmvx6");
+    }
+    if (!strcmp(l->kind, "geneve")) {
+        /* The kernel dump includes TTL and inheritance independently. */
+        struct rtattr *data = nested(info, IFLA_INFO_DATA);
+        struct rtattr *r = (void *)((char *)nh + NLMSG_ALIGN(nh->nlmsg_len));
+        bool inherited = nested(data, IFLA_GENEVE_TTL_INHERIT) != NULL;
+        r->rta_type = inherited ? IFLA_GENEVE_TTL : IFLA_GENEVE_TTL_INHERIT;
+        r->rta_len = RTA_LENGTH(1);
+        *(uint8_t *)RTA_DATA(r) = 0;
+        nh->nlmsg_len += RTA_ALIGN(r->rta_len);
+        data->rta_len += RTA_ALIGN(r->rta_len);
+        info->rta_len += RTA_ALIGN(r->rta_len);
+    }
+    if (overlay(l) && unsupported_flags) {
+        struct rtattr *data = nested(info, IFLA_INFO_DATA);
+        struct rtattr *r = (void *)((char *)nh + NLMSG_ALIGN(nh->nlmsg_len));
+        bool vx = !strcmp(l->kind, "vxlan");
+        r->rta_type = vx ? IFLA_VXLAN_COLLECT_METADATA : IFLA_GENEVE_COLLECT_METADATA;
+        r->rta_len = RTA_LENGTH(vx ? 1 : 0);
+        if (vx)
+            *(uint8_t *)RTA_DATA(r) = 1;
+        nh->nlmsg_len += RTA_ALIGN(r->rta_len);
+        data->rta_len += RTA_ALIGN(r->rta_len);
+        info->rta_len += RTA_ALIGN(r->rta_len);
+    }
     if (missing_data)
         nested(info, IFLA_INFO_DATA)->rta_type = IFLA_INFO_UNSPEC;
     return 0;
@@ -211,7 +340,8 @@ int __wrap_kernel_link_set_updown(const char *name, bool up)
 {
     struct link *l = byname(name);
     assert(up && l->index);
-    if (l == &links[1] || l == byname("lm6tap0"))
+    if (l == &links[1] || l == byname("lm6tap0") ||
+        (overlay(l) && strncmp(l->name, "lmvxmc", 6)))
         assert(l->master && l->vlans == 3);
     l->up = true;
     return 0;
@@ -352,6 +482,98 @@ static void test_ipv6(void)
     puts("basic native IPv6 tunnels: OK");
 }
 
+#define VX "{\"id\":\"lmvx4\",\"type\":\"vxlan\",\"auto\":true,\"vxlan\":{"
+#define GN "{\"id\":\"lmgeneve4\",\"type\":\"geneve\",\"auto\":true,\"geneve\":{"
+#define OVREMOTE "\"id\":1000,\"remote\":\"192.0.2.20\""
+static void test_overlays(void)
+{
+    assert(!valid(VX "\"id\":1000}}"));
+    assert(!valid(VX "\"remote\":\"192.0.2.20\"}}"));
+    assert(!valid(VX "\"id\":16777216,\"remote\":\"192.0.2.20\"}}"));
+    assert(!valid(VX "\"id\":1,\"remote\":\"239.1.1.1\"}}"));
+    assert(!valid(VX "\"id\":1,\"group\":\"239.1.1.1\"}}"));
+    assert(!valid(VX OVREMOTE ",\"group\":\"239.1.1.1\"}}"));
+    assert(!valid(VX OVREMOTE ",\"local\":\"fd00:80::1\"}}"));
+    assert(!valid(VX OVREMOTE ",\"local\":\"192.0.2.20\"}}"));
+    assert(!valid(VX OVREMOTE ",\"srcport\":[45000,40000]}}"));
+    assert(!valid(VX OVREMOTE ",\"srcport\":[40000,45000,45001]}}"));
+    assert(!valid(VX OVREMOTE ",\"srcport\":[0,65535]}}"));
+    assert(!valid(VX OVREMOTE ",\"dstport\":0}}"));
+    assert(!valid(VX OVREMOTE ",\"ttl\":256}}"));
+    assert(!valid(VX OVREMOTE ",\"df\":\"invalid\"}}"));
+    assert(!valid(VX OVREMOTE ",\"learning\":1}}"));
+    assert(!valid(VX OVREMOTE ",\"dev\":\"lmvx4\"}}"));
+    assert(!valid(VX OVREMOTE ",\"dev\":\"missing\"}}"));
+    assert(!valid(VX OVREMOTE ",\"flowlabel\":1}}"));
+    assert(!valid(GN OVREMOTE ",\"learning\":true}}"));
+    assert(!valid(GN OVREMOTE ",\"local\":\"192.0.2.10\"}}"));
+    assert(!valid(GN OVREMOTE ",\"dev\":\"lmovwan\"}}"));
+    assert(!valid(GN "\"id\":1,\"remote\":\"fe80::20\"}}"));
+    assert(!valid(GN "\"id\":1,\"remote\":\"fd00:80::20\",\"udpcsum\":true}}"));
+    assert(!valid("{\"id\":\"lmvx4\",\"type\":\"vxlan\",\"enabled\":true,\"auto\":true}"));
+    assert(!valid("{\"id\":\"lmvx4\",\"type\":\"geneve\",\"vxlan\":{" OVREMOTE "}}"));
+    assert(valid(VX "\"id\":0,\"remote\":\"192.0.2.20\",\"ttl\":\"auto\",\"maxaddress\":4294967295}}"));
+    assert(valid(VX OVREMOTE ",\"local\":\"any\",\"srcport\":[1,65535]}}"));
+    assert(valid(GN "\"id\":16777215,\"remote\":\"fd00:80::20\",\"flowlabel\":1048575,\"udp6zerocsumtx\":true}}"));
+    assert(valid("{\"id\":\"lmvx4\",\"type\":\"vxlan\",\"auto\":false}"));
+    assert(valid("{\"id\":\"lmgeneve4\",\"type\":\"geneve\",\"auto\":false}"));
+    assert(!valid(VX OVREMOTE ",\"dev\":\"lmovwan\"}},"
+                  "{\"id\":\"lmovwan\",\"type\":\"ethernet\",\"requires\":[\"lmvx4\"]}"));
+
+    unsigned int count = creates, ports = attaches, addr_count = addresses;
+    struct graph *g = load("examples/basic_overlays.json");
+    assert(g);
+    struct node *n = graph_find_node(g, "lmvx4");
+    assert(n && n->topo.parent && !strcmp(n->topo.parent->id, "lmovwan"));
+    assert(graph_del_node(g, "lmovwan") < 0);
+    graph_evaluate(g);
+    assert(creates == count + 6 && attaches == ports + 4 && addresses == addr_count + 2);
+    for (struct node *p = g->nodes; p; p = p->next)
+        assert(p->activated);
+    assert(byname("lmvx4")->vlans == 3 && byname("lmgeneve6")->vlans == 3);
+
+    char path[] = "/tmp/lnmgr-overlay-save-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && !graph_save_json(g, fd));
+    close(fd);
+    graph_destroy(g);
+    g = load(path);
+    assert(g);
+    unlink(path);
+    graph_evaluate(g);
+    assert(creates == count + 6 && attaches == ports + 4);
+    for (struct node *p = g->nodes; p; p = p->next)
+        assert(p->activated);
+    n = graph_find_node(g, "lmvx4");
+    const struct feat_overlay *f = feature_overlay_find(n);
+    assert(f && f->attrs.value[OV_PORT] == 4789 && !(f->attrs.fields & OV_FIELD(OV_PORT)));
+    struct overlay_attrs different = f->attrs;
+    different.value[OV_ID]++;
+    assert(kernel_overlay_create(n->id, n->kind, f->dev, &different) == -EINVAL);
+    different = f->attrs;
+    different.value[OV_TTL] = OV_TTL_INHERIT;
+    assert(kernel_overlay_create(n->id, n->kind, f->dev, &different) == -EINVAL);
+    n = graph_find_node(g, "lmvx6");
+    f = feature_overlay_find(n);
+    different = f->attrs;
+    different.value[OV_TTL] = 0;
+    assert(kernel_overlay_create(n->id, n->kind, f->dev, &different) == -EINVAL);
+    wrong_kind = true;
+    assert(kernel_overlay_create(n->id, n->kind, f->dev, &f->attrs) == -EINVAL);
+    wrong_kind = false;
+    missing_data = true;
+    assert(kernel_overlay_create(n->id, n->kind, f->dev, &f->attrs) == -EINVAL);
+    missing_data = false;
+    unsupported_flags = true;
+    assert(kernel_overlay_create(n->id, n->kind, f->dev, &f->attrs) == -EOPNOTSUPP);
+    n = graph_find_node(g, "lmgeneve6");
+    f = feature_overlay_find(n);
+    assert(kernel_overlay_create(n->id, n->kind, NULL, &f->attrs) == -EOPNOTSUPP);
+    unsupported_flags = false;
+    graph_destroy(g);
+    puts("basic native VXLAN/GENEVE: OK");
+}
+
 int main(void)
 {
     assert(!valid(GRE "\"tunnel\":{}}" ));
@@ -440,5 +662,6 @@ int main(void)
     puts("basic native tunnels: OK");
     create_error = 0;
     test_ipv6();
+    test_overlays();
     return 0;
 }

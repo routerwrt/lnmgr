@@ -43,21 +43,6 @@ static bool gre_kind(node_kind_t kind)
            kind == KIND_LINK_IP6GRE || kind == KIND_LINK_IP6GRETAP;
 }
 
-static int uint_value(const char *js, const jsmntok_t *t, uint32_t *value)
-{
-    uint32_t v = 0;
-    if (t->type != JSMN_PRIMITIVE || t->start >= t->end)
-        return -EINVAL;
-    for (int i = t->start; i < t->end; i++) {
-        unsigned int d = (unsigned int)(js[i] - '0');
-        if (d > 9 || v > (UINT32_MAX - d) / 10u)
-            return -EINVAL;
-        v = v * 10u + d;
-    }
-    *value = v;
-    return 0;
-}
-
 static int ipv4_value(const char *js, const jsmntok_t *t, uint32_t *value)
 {
     char buf[INET_ADDRSTRLEN];
@@ -158,7 +143,7 @@ static int parse(const char *js, const jsmntok_t *toks,
         case TOS:
             if (!jsoneq(js, val, "inherit"))
                 v = k == TTL ? 0 : 1;
-            else if (uint_value(js, val, &v) || v > 255)
+            else if (tok_uint32(js, val, &v) || v > 255)
                 goto invalid;
             if (k == TTL)
                 f->attrs.ttl = v;
@@ -168,7 +153,7 @@ static int parse(const char *js, const jsmntok_t *toks,
         case HOPLIMIT:
             if (!jsoneq(js, val, "inherit"))
                 v = 0;
-            else if (uint_value(js, val, &v) || v > 255)
+            else if (tok_uint32(js, val, &v) || v > 255)
                 goto invalid;
             f->ip6.hoplimit = v;
             break;
@@ -178,7 +163,7 @@ static int parse(const char *js, const jsmntok_t *toks,
                 f->ip6.flags |= k == TCLASS ? IP6_TNL_F_USE_ORIG_TCLASS :
                                              IP6_TNL_F_USE_ORIG_FLOWLABEL;
             } else {
-                if (uint_value(js, val, &v) || v > (k == TCLASS ? 255u : 0xfffffu))
+                if (tok_uint32(js, val, &v) || v > (k == TCLASS ? 255u : 0xfffffu))
                     goto invalid;
                 f->ip6.flowinfo |= k == TCLASS ? v << 20 : v;
             }
@@ -187,7 +172,7 @@ static int parse(const char *js, const jsmntok_t *toks,
             if (!jsoneq(js, val, "none"))
                 f->ip6.flags |= IP6_TNL_F_IGN_ENCAP_LIMIT;
             else {
-                if (uint_value(js, val, &v) || v > 255)
+                if (tok_uint32(js, val, &v) || v > 255)
                     goto invalid;
                 f->ip6.encaplimit = v;
             }
@@ -206,7 +191,7 @@ static int parse(const char *js, const jsmntok_t *toks,
             f->attrs.pmtudisc = b;
             break;
         case KEY: case IKEY: case OKEY:
-            if (uint_value(js, val, &v)) {
+            if (tok_uint32(js, val, &v)) {
                 if (ipv4_value(js, val, &v))
                     goto invalid;
                 v = ntohl(v);

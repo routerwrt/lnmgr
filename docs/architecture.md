@@ -546,3 +546,45 @@ and "none" distinguished by the kernel's flags. Partial reports omit
 unknown fields, and kernel-derived capability flag changes do not
 generate tunnel attribute events. Observations never change SAVE
 or trigger activation, and require no extra polling.
+
+## Native UDP overlays
+
+VXLAN and GENEVE are Ethernet link types with shared native RTNL
+creation/adoption. Each has a matching feature object (`vxlan` or
+`geneve`). They can be used as a bridge port, including explicit VLAN
+membership, and use the existing address, route and link attributes.
+
+Both feature objects accept:
+
+- `id`: VNI, 0–16777215 (required).
+- `remote`: fixed unicast IPv4 or IPv6 endpoint (required, except VXLAN group).
+- `dstport`: 1–65535 (default 4789 for VXLAN, 6081 for GENEVE).
+- `ttl`: 0–255, "auto" (zero), or "inherit".
+- `tos`: 0–255 or "inherit"; numeric 1 is the kernel inheritance sentinel.
+- `df`: "unset", "set" or "inherit".
+- `flowlabel`: 0–1048575 (IPv6).
+- `udpcsum`: boolean (IPv4); `udp6zerocsumtx` and
+  `udp6zerocsumrx`: booleans (IPv6).
+
+VXLAN additionally accepts `local` (same family, or "any"),
+`dev` (a graph underlay), `group` (multicast, instead of remote,
+requires dev), `learning` (boolean), `ageing` (seconds),
+`maxaddress` (FDB limit), and `srcport` (two-element inclusive
+port range). IPv6 link-local endpoints require an explicit underlay.
+GENEVE uses routing to select its underlay in this initial implementation.
+Unspecified optional tunables use kernel defaults. The default destination
+port is specified explicitly to avoid legacy VXLAN port defaults.
+
+On restart existing devices are adopted only if their kind, endpoint,
+port, VNI, applicable underlay and explicitly configured tunables
+match. Known unsupported modes are rejected. Unspecified tunables
+are not reconciled; mismatches do not delete or reconfigure devices.
+SAVE exports intent, not kernel defaults or observed attributes.
+Passive typed nodes may omit the feature object. Overlay-specific
+observation is deferred to a separate change.
+
+See `examples/basic_overlays.json` for IPv4/IPv6 unicast VXLAN and
+GENEVE in a VLAN-filtering bridge, plus two multicast VXLAN examples
+on an isolated veth underlay. This tests creation and port membership,
+not remote reachability. FDB management, metadata/external mode,
+GBP/GPE, and GENEVE option/control-plane management are not included.

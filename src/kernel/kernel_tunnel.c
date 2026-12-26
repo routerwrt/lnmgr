@@ -149,6 +149,33 @@ int kernel_tunnel_parse_linkinfo(const struct rtattr *info,
     return 0;
 }
 
+static int create_link(const char *name, const char *type,
+                       const struct field *fields, size_t count)
+{
+    struct {
+        struct nlmsghdr nh;
+        struct ifinfomsg ifi;
+        char attrs[256];
+    } req = {0};
+    req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifi));
+    req.nh.nlmsg_type = RTM_NEWLINK;
+    req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+    put(&req.nh, IFLA_IFNAME, name, strlen(name) + 1);
+    struct rtattr *info = put(&req.nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
+    put(&req.nh, IFLA_INFO_KIND, type, strlen(type) + 1);
+    struct rtattr *data = put(&req.nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
+    for (size_t i = 0; i < count; i++) {
+        const struct field *f = &fields[i];
+        if (!f->type)
+            continue;
+        put(&req.nh, f->type, f->value, f->size);
+    }
+    end(&req.nh, data);
+    end(&req.nh, info);
+    return kernel_rtnl_ack(&req.nh);
+}
+
+
 static int create_or_adopt(const char *name, const char *type, bool gre,
                            bool ipv6, uint32_t link,
                            const struct field *fields, size_t count)
@@ -201,29 +228,8 @@ static int create_or_adopt(const char *name, const char *type, bool gre,
     if (index != -ENODEV && index != -ENXIO)
         return index;
 
-    struct {
-        struct nlmsghdr nh;
-        struct ifinfomsg ifi;
-        char attrs[256];
-    } req = {0};
-    req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifi));
-    req.nh.nlmsg_type = RTM_NEWLINK;
-    req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
-    put(&req.nh, IFLA_IFNAME, name, strlen(name) + 1);
-    struct rtattr *info = put(&req.nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
-    put(&req.nh, IFLA_INFO_KIND, type, strlen(type) + 1);
-    struct rtattr *data = put(&req.nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
-    for (size_t i = 0; i < count; i++) {
-        const struct field *f = &fields[i];
-        if (!f->type)
-            continue;
-        put(&req.nh, f->type, f->value, f->size);
-    }
-    end(&req.nh, data);
-    end(&req.nh, info);
-    return kernel_rtnl_ack(&req.nh);
+    return create_link(name, type, fields, count);
 }
-
 int kernel_tunnel_create(const char *name, node_kind_t kind, const char *dev,
                          const struct tunnel_attrs *attrs)
 {
@@ -298,4 +304,119 @@ int kernel_tunnel6_create(const char *name, node_kind_t kind, const char *dev,
 #undef ATTR
     return create_or_adopt(name, node_kind_lookup(kind)->name, gre, true, link,
                            fields, ARRAY_SIZE(fields));
+}
+
+/* Shared fixed-endpoint UDP overlay encoder. Omitted tunables use the
+ * kernel defaults; identity and explicitly configured fields are compared
+ * on adoption. Do not silently adopt a different endpoint or device mode. */
+int kernel_overlay_create(const char *name, node_kind_t kind, const char *dev,
+                          const struct overlay_attrs *a)
+{
+    bool vx = kind == KIND_LINK_VXLAN;
+    if (!a || (!vx && kind != KIND_LINK_GENEVE) ||
+        !kernel_virtual_name_valid(name) ||
+        (a->family != AF_INET && a->family != AF_INET6) || (!vx && dev))
+        return -EINVAL;
+    int lower = dev ? kernel_link_get_ifindex(dev) : 0;
+    if (lower < 0)
+        return lower;
+    if (dev && !lower)
+        return -ENODEV;
+    uint32_t link = lower;
+    bool ipv6 = a->family == AF_INET6;
+    size_t addrlen = ipv6 ? 16 : 4;
+    uint16_t port = htons(a->value[OV_PORT]);
+    uint32_t label = htonl(a->value[OV_LABEL]);
+    uint8_t ttl = a->value[OV_TTL] == OV_TTL_INHERIT ? 0 : a->value[OV_TTL];
+    uint8_t inherit = a->value[OV_TTL] == OV_TTL_INHERIT;
+    uint8_t tos = a->value[OV_TOS], df = a->value[OV_DF];
+    uint8_t csum = a->value[OV_CSUM], zero_tx = a->value[OV_ZERO_TX];
+    uint8_t zero_rx = a->value[OV_ZERO_RX], learning = a->value[OV_LEARNING];
+    struct ifla_vxlan_port_range ports = {
+        .low = htons(a->srcport[0]), .high = htons(a->srcport[1]),
+    };
+#define ATTR(f, v, g, x) { (a->fields & OV_FIELD(f)) ? \
+                          (vx ? IFLA_VXLAN_##v : IFLA_GENEVE_##g) : 0, sizeof(x), &(x) }
+#define VX(f, v, x) { vx && (a->fields & OV_FIELD(f)) ? IFLA_VXLAN_##v : 0, sizeof(x), &(x) }
+    const struct field fields[] = {
+        {vx ? IFLA_VXLAN_ID : IFLA_GENEVE_ID, 4, &a->value[OV_ID]},
+        {vx ? (ipv6 ? IFLA_VXLAN_GROUP6 : IFLA_VXLAN_GROUP) :
+              (ipv6 ? IFLA_GENEVE_REMOTE6 : IFLA_GENEVE_REMOTE), addrlen, a->remote},
+        {vx ? IFLA_VXLAN_PORT : IFLA_GENEVE_PORT, sizeof(port), &port},
+        {vx && link ? IFLA_VXLAN_LINK : 0, sizeof(link), &link},
+        {vx ? (ipv6 ? IFLA_VXLAN_LOCAL6 : IFLA_VXLAN_LOCAL) : 0, addrlen, a->local},
+        /* GENEVE gives TTL_INHERIT precedence over TTL, even when false. */
+        {(a->fields & OV_FIELD(OV_TTL)) && (vx || !inherit) ?
+            (vx ? IFLA_VXLAN_TTL : IFLA_GENEVE_TTL) : 0, sizeof(ttl), &ttl},
+        /* VXLAN accepts an NLA_FLAG on creation, but dumps an NLA_U8. */
+        {(a->fields & OV_FIELD(OV_TTL)) && inherit ?
+            (vx ? IFLA_VXLAN_TTL_INHERIT : IFLA_GENEVE_TTL_INHERIT) : 0,
+            vx ? 0 : sizeof(inherit), &inherit},
+        ATTR(OV_TOS, TOS, TOS, tos),
+        ATTR(OV_DF, DF, DF, df),
+        ATTR(OV_LABEL, LABEL, LABEL, label),
+        ATTR(OV_CSUM, UDP_CSUM, UDP_CSUM, csum),
+        ATTR(OV_ZERO_TX, UDP_ZERO_CSUM6_TX, UDP_ZERO_CSUM6_TX, zero_tx),
+        ATTR(OV_ZERO_RX, UDP_ZERO_CSUM6_RX, UDP_ZERO_CSUM6_RX, zero_rx),
+        VX(OV_LEARNING, LEARNING, learning),
+        VX(OV_AGEING, AGEING, a->value[OV_AGEING]),
+        VX(OV_LIMIT, LIMIT, a->value[OV_LIMIT]),
+        VX(OV_SRCPORT, PORT_RANGE, ports),
+    };
+#undef ATTR
+#undef VX
+    const char *type = node_kind_lookup(kind)->name;
+    int index = kernel_link_get_ifindex(name);
+    if (index <= 0) {
+        if (index != -ENODEV && index != -ENXIO)
+            return index;
+        return create_link(name, type, fields, ARRAY_SIZE(fields));
+    }
+    union { struct nlmsghdr align; char buf[8192]; } reply;
+    int ret = kernel_rtnl_getlink(index, reply.buf, sizeof(reply.buf));
+    if (ret)
+        return ret;
+    struct nlmsghdr *nh = (void *)reply.buf;
+    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    const struct rtattr *info = find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINKINFO);
+    const struct rtattr *data = nested(info, IFLA_INFO_DATA);
+    if (!matches(nested(info, IFLA_INFO_KIND), type, strlen(type) + 1) || !data ||
+        find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINK_NETNSID))
+        return -EINVAL;
+    if (vx) {
+        static const uint16_t unsupported[] = {
+            IFLA_VXLAN_COLLECT_METADATA, IFLA_VXLAN_GBP, IFLA_VXLAN_GPE,
+            IFLA_VXLAN_PROXY, IFLA_VXLAN_RSC, IFLA_VXLAN_L2MISS, IFLA_VXLAN_L3MISS,
+            IFLA_VXLAN_REMCSUM_TX, IFLA_VXLAN_REMCSUM_RX, IFLA_VXLAN_REMCSUM_NOPARTIAL,
+            IFLA_VXLAN_VNIFILTER,
+        };
+        for (size_t i = 0; i < ARRAY_SIZE(unsupported); i++)
+            if (!zero_or_missing(nested(data, unsupported[i])))
+                return -EOPNOTSUPP;
+        if ((!link && !zero_or_missing(nested(data, IFLA_VXLAN_LINK))) ||
+            !zero_or_missing(nested(data, ipv6 ? IFLA_VXLAN_GROUP : IFLA_VXLAN_GROUP6)) ||
+            !zero_or_missing(nested(data, ipv6 ? IFLA_VXLAN_LOCAL : IFLA_VXLAN_LOCAL6)))
+            return -EINVAL;
+    } else if (nested(data, IFLA_GENEVE_COLLECT_METADATA) ||
+               nested(data, IFLA_GENEVE_INNER_PROTO_INHERIT)) {
+        return -EOPNOTSUPP;
+    }
+    unsigned int inherit_type = vx ? IFLA_VXLAN_TTL_INHERIT : IFLA_GENEVE_TTL_INHERIT;
+    if (a->fields & OV_FIELD(OV_TTL)) {
+        const struct rtattr *r = nested(data, inherit_type);
+        if (inherit ? !matches(r, &inherit, sizeof(inherit)) : !zero_or_missing(r))
+            return -EINVAL;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
+        const struct field *f = &fields[i];
+        if (!f->type || f->type == inherit_type)
+            continue;
+        const struct rtattr *r = nested(data, f->type);
+        /* Older dumps can omit an unspecified VXLAN local address. */
+        if (i == 4 && !r && !memcmp(a->local, (uint8_t[16]){0}, 16))
+            continue;
+        if (!matches(r, f->value, f->size))
+            return -EINVAL;
+    }
+    return 0;
 }

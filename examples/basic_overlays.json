@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "lmovwan", "type": "veth", "enabled": true, "auto": true,
+      "peer": "lmovpeer",
+      "addresses": ["192.0.2.10/24", "fd00:80::10/64"]
+    },
+    {
+      "id": "lmovpeer", "type": "veth", "enabled": true, "auto": true,
+      "peer": "lmovwan"
+    },
+    {
+      "id": "lmovbr", "type": "bridge", "enabled": true, "auto": true,
+      "bridge": {"vlan_filtering": true, "vlans": [{"vid": 100}]}
+    },
+    {
+      "id": "lmvx4", "type": "vxlan", "enabled": true, "auto": true,
+      "master": "lmovbr",
+      "vxlan": {
+        "id": 1000, "dev": "lmovwan",
+        "local": "192.0.2.10", "remote": "192.0.2.20",
+        "ttl": 64, "tos": "inherit", "df": "inherit", "udpcsum": true,
+        "learning": true, "ageing": 300, "maxaddress": 256,
+        "srcport": [40000, 45000]
+      },
+      "bridge-port": {"vlans": [{"vid": 100}, {"vid": 200}]}
+    },
+    {
+      "id": "lmvx6", "type": "vxlan", "enabled": true, "auto": true,
+      "master": "lmovbr",
+      "vxlan": {
+        "id": 1001, "dev": "lmovwan",
+        "local": "fd00:80::10", "remote": "fd00:80::20",
+        "dstport": 4790, "ttl": "inherit", "tos": 46, "flowlabel": 74565,
+        "udp6zerocsumtx": false, "udp6zerocsumrx": false,
+        "learning": false, "ageing": 120
+      },
+      "bridge-port": {"vlans": [{"vid": 100}, {"vid": 200}]}
+    },
+    {
+      "id": "lmgeneve4", "type": "geneve", "enabled": true, "auto": true,
+      "master": "lmovbr",
+      "geneve": {
+        "id": 2000, "remote": "192.0.2.20",
+        "ttl": "inherit", "tos": 16, "df": "set", "udpcsum": true
+      },
+      "bridge-port": {"vlans": [{"vid": 100}, {"vid": 200}]}
+    },
+    {
+      "id": "lmgeneve6", "type": "geneve", "enabled": true, "auto": true,
+      "master": "lmovbr",
+      "geneve": {
+        "id": 2001, "remote": "fd00:80::20", "dstport": 6082,
+        "ttl": 32, "tos": "inherit", "flowlabel": 1048575,
+        "udp6zerocsumtx": false, "udp6zerocsumrx": false
+      },
+      "bridge-port": {"vlans": [{"vid": 100}, {"vid": 200}]}
+    },
+    {
+      "id": "lmvxmc4", "type": "vxlan", "enabled": true, "auto": true,
+      "vxlan": {
+        "id": 3000, "dev": "lmovwan", "group": "239.1.1.100",
+        "local": "192.0.2.10", "ttl": 16
+      }
+    },
+    {
+      "id": "lmvxmc6", "type": "vxlan", "enabled": true, "auto": true,
+      "vxlan": {
+        "id": 3001, "dev": "lmovwan", "group": "ff05::100",
+        "local": "fd00:80::10", "ttl": 16
+      }
+    }
+  ]
+}

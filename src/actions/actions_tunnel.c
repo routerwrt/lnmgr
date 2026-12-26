@@ -3,6 +3,7 @@
 #include "graph.h"
 #include "actions/actions_tunnel.h"
 #include "features/features_tunnel.h"
+#include "features/features_overlay.h"
 #include "kernel/kernel_link.h"
 
 static action_result_t materialize(struct node *n)
@@ -32,3 +33,18 @@ TUN_OPS(sit, KIND_LINK_SIT);
 TUN_OPS(ip6gre, KIND_LINK_IP6GRE);
 TUN_OPS(ip6gretap, KIND_LINK_IP6GRETAP);
 TUN_OPS(ip6tnl, KIND_LINK_IP6TNL);
+
+static action_result_t overlay_materialize(struct node *n)
+{
+    const struct feat_overlay *f = feature_overlay_find(n);
+    return action_result(n, f ? kernel_overlay_create(n->id, n->kind,
+                         f->dev[0] ? f->dev : NULL, &f->attrs) : -EINVAL,
+                         "overlay_create", 0);
+}
+
+const struct action_ops action_vxlan_ops = {
+    .kind = KIND_LINK_VXLAN, .materialize = overlay_materialize, .activate = activate,
+};
+const struct action_ops action_geneve_ops = {
+    .kind = KIND_LINK_GENEVE, .materialize = overlay_materialize, .activate = activate,
+};

@@ -137,3 +137,17 @@ struct l2_vlan *l2_vlan_from_tmp(struct l2_vlan_tmp *t)
 
     return head;
 }
+int tok_uint32(const char *js, const jsmntok_t *t, uint32_t *value)
+{
+    uint32_t v = 0;
+    if (t->type != JSMN_PRIMITIVE || t->start >= t->end)
+        return -EINVAL;
+    for (int i = t->start; i < t->end; i++) {
+        unsigned int d = (unsigned int)(js[i] - '0');
+        if (d > 9 || v > (UINT32_MAX - d) / 10u)
+            return -EINVAL;
+        v = v * 10u + d;
+    }
+    *value = v;
+    return 0;
+}

@@ -24,6 +24,8 @@ static const struct node_kind_desc kind_table[] = {
     { KIND_LINK_IP6GRE,    "ip6gre",     NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_IP6GRETAP, "ip6gretap",  NODE_LINK, NKF_PRODUCES_L2 },
     { KIND_LINK_IP6TNL,    "ip6tnl",     NODE_LINK, NKF_PRODUCES_L3 },
+    { KIND_LINK_VXLAN,     "vxlan",      NODE_LINK, NKF_PRODUCES_L2 },
+    { KIND_LINK_GENEVE,    "geneve",     NODE_LINK, NKF_PRODUCES_L2 },
     { KIND_LINK_VTI,       "vti",        NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_XFRM,      "xfrm",       NODE_LINK, NKF_PRODUCES_L3 },
     { KIND_LINK_DUMMY,     "dummy",      NODE_LINK, NKF_PRODUCES_L2 },

@@ -79,6 +79,7 @@ SRC = \
     src/features/features_bond.c \
     src/features/features_vrf.c \
     src/features/features_tunnel.c \
+    src/features/features_overlay.c \
     src/features/features_bridge.c \
     src/features/features_bridge_port.c
 
