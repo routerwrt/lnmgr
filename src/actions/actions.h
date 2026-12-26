@@ -13,6 +13,9 @@ typedef enum {
 action_result_t action_result(struct node *n, int ret,
                              const char *operation, uint16_t vid);
 
+/* Apply optional link configuration after materialization, before UP. */
+action_result_t action_link_attrs_activate(struct node *n);
+
 /* Apply static local addresses after link-specific activation succeeds. */
 action_result_t action_addresses_activate(struct node *n);
 action_result_t action_routes_activate(struct node *n);

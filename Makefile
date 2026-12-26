@@ -53,6 +53,7 @@ SRC = \
     src/signal/signal_route.c \
     src/signal/signal_nl80211.c \
     src/kernel/kernel_link.c \
+    src/kernel/kernel_link_attrs.c \
     src/kernel/kernel_address.c \
     src/kernel/kernel_route.c \
     src/kernel/kernel_vlan.c \
@@ -61,6 +62,7 @@ SRC = \
     src/features/features.c \
     src/features/features_master.c \
     src/features/features_address.c \
+    src/features/features_link_attrs.c \
     src/features/features_route.c \
     src/features/features_vlan.c \
     src/features/features_peer.c \
@@ -96,7 +98,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes
 
 .PHONY: all clean test-protocol
 
@@ -181,3 +183,12 @@ test-basic-virtual: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-basic-virtual
 
 .PHONY: test-basic-virtual
+
+test-link-attributes: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-link-attributes tests/link_attributes.c $^ \
+	    -Wl,--wrap=if_nametoindex,--wrap=socket,--wrap=sendto,--wrap=recv,--wrap=close \
+	    -Wl,--wrap=kernel_dummy_create
+	./build-test-link-attributes
+	rm -f build-test-link-attributes
+
+.PHONY: test-link-attributes

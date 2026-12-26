@@ -225,3 +225,30 @@ automatic recreation. SAVE retains the declared peer, not observed state.
 See `examples/basic_virtual.json`. Kernel support for dummy/veth (built-in
 or available modules) is required. Network namespace placement and
 common link attributes are outside this milestone.
+
+## Common link attributes
+
+Optional per-netdevice fields use iproute2 names:
+
+- `mtu`: a positive integer in bytes. Actual device limits are checked by Linux.
+- `address`: a six-octet colon-separated Ethernet MAC address. The plural
+  `addresses` continues to mean configured IPv4/IPv6 addresses.
+- `alias`: interface description (up to 255 bytes), not an alternate name
+  or a graph identifier. `""` explicitly clears the alias; omission leaves it
+  unchanged. As elsewhere in the current configuration parser, JSON escape
+  sequences are not supported; plain spaces and raw UTF-8 are accepted.
+
+On an enabled auto-managed node, attributes are applied after materialization
+and before link-specific activation (including admin UP), then static IP
+addresses and routes. Existing-only nodes wait for the interface to appear.
+A passive node does not apply the attributes. Unsupported attributes or
+out-of-range values are kernel errors, not reasons to bring a device down.
+There is one ACK per changed attribute; a later error does not roll back
+earlier successful actions.
+
+The attributes are read once before applying them, so an unchanged MAC
+does not cause a redundant write on an already-up device. Manual changes
+are not corrected during normal monitoring. A new activation (including
+restart or explicit REPLACE) applies the configured differences again.
+SAVE retains only configured values. Attribute observation in STATUS/WATCH
+is not part of this milestone. See `examples/link_attributes.json`.

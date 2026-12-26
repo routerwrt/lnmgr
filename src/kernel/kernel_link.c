@@ -59,6 +59,62 @@ out:
     return ret;
 }
 
+/* Validated single-interface RTM_GETLINK response in aligned caller storage. */
+int kernel_rtnl_getlink(int index, void *buf, size_t size)
+{
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+    struct {
+        struct nlmsghdr nh;
+        struct ifinfomsg ifm;
+    } req = {
+        .nh = {
+            .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)),
+            .nlmsg_type = RTM_GETLINK,
+            .nlmsg_flags = NLM_F_REQUEST,
+        },
+        .ifm = { .ifi_index = index },
+    };
+
+    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (fd < 0)
+        return -errno;
+
+    if (sendto(fd, &req, req.nh.nlmsg_len, 0,
+               (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        int ret = -errno;
+        close(fd);
+        return ret;
+    }
+
+    ssize_t len;
+    do {
+        len = recv(fd, buf, size, 0);
+    } while (len < 0 && errno == EINTR);
+
+    int ret = len < 0 ? -errno : 0;
+    close(fd);
+    if (ret)
+        return ret;
+
+    struct nlmsghdr *nh = (struct nlmsghdr *)buf;
+    if (!NLMSG_OK(nh, len) || nh->nlmsg_seq != req.nh.nlmsg_seq)
+        return -EPROTO;
+    if (nh->nlmsg_type == NLMSG_ERROR &&
+        nh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+        const struct nlmsgerr *err = NLMSG_DATA(nh);
+        return err->error < 0 ? err->error : -EPROTO;
+    }
+    if (nh->nlmsg_type != RTM_NEWLINK ||
+        nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
+        return -EPROTO;
+
+    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    if (ifi->ifi_index != index)
+        return -EPROTO;
+
+    return 0;
+}
+
 static int rtnl_set_link_updown(const char *ifname, bool up)
 {
     int ifindex = kernel_link_get_ifindex(ifname);

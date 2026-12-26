@@ -1,8 +1,12 @@
 #include <stddef.h>
+#include <errno.h>
+#include <string.h>
 
 #include "actions.h"
 #include "graph.h"
 #include "features/features_address.h"
+#include "features/features_link_attrs.h"
+#include "kernel/kernel_link.h"
 #include "features/features_route.h"
 
 #include "actions/actions_device.h"
@@ -22,6 +26,47 @@ action_result_t action_result(struct node *n, int ret,
     n->action_operation = operation;
     n->action_vid = vid;
     return ACTION_FAIL;
+}
+
+action_result_t action_link_attrs_activate(struct node *n)
+{
+    const struct feat_mtu *mtu =
+        (const struct feat_mtu *)node_feature_find(n, FEAT_MTU);
+    const struct feat_link_address *address =
+        (const struct feat_link_address *)node_feature_find(n, FEAT_LINK_ADDRESS);
+    const struct feat_alias *alias =
+        (const struct feat_alias *)node_feature_find(n, FEAT_ALIAS);
+    if (!mtu && !address && !alias)
+        return ACTION_OK;
+
+    int index = kernel_link_get_ifindex(n->id);
+    if (index <= 0)
+        return action_result(n, index < 0 ? index : -ENODEV, "link_get", 0);
+
+    struct link_attrs observed;
+    int ret = kernel_link_get_attrs(index, &observed);
+    if (ret < 0)
+        return action_result(n, ret, "link_get", 0);
+
+    /* A restart or identical REPLACE must not attempt a redundant MAC
+     * change on an already-up device. Only touch configured differences. */
+    if (mtu && mtu->mtu != observed.mtu) {
+        ret = kernel_link_set_mtu(index, mtu->mtu);
+        if (ret < 0)
+            return action_result(n, ret, "link_set_mtu", 0);
+    }
+    if (address && (!observed.address_known ||
+                    memcmp(address->address, observed.address, LINK_ADDRESS_SIZE))) {
+        ret = kernel_link_set_address(index, address->address);
+        if (ret < 0)
+            return action_result(n, ret, "link_set_address", 0);
+    }
+    if (alias && strcmp(alias->alias, observed.alias)) {
+        ret = kernel_link_set_alias(index, alias->alias);
+        if (ret < 0)
+            return action_result(n, ret, "link_set_alias", 0);
+    }
+    return ACTION_OK;
 }
 
 action_result_t action_addresses_activate(struct node *n)

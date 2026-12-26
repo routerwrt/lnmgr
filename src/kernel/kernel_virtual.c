@@ -1,15 +1,14 @@
 #include <stdint.h>
 #include <errno.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <linux/if.h>
 #include <linux/if_link.h>
 #include <linux/rtnetlink.h>
 
-#include "kernel_link.h"
 #include <linux/veth.h>
+
+#include "kernel_link.h"
 
 #include "kernel_virtual.h"
 #include "protocol.h"
@@ -36,61 +35,15 @@ static void end_nest(struct nlmsghdr *nh, struct rtattr *rta)
 /* Never adopt an existing interface merely because its name matches. */
 static int virtual_matches(int index, const char *kind, int peer)
 {
-    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
-    struct {
-        struct nlmsghdr nh;
-        struct ifinfomsg ifm;
-    } req = {
-        .nh = {
-            .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)),
-            .nlmsg_type = RTM_GETLINK,
-            .nlmsg_flags = NLM_F_REQUEST,
-        },
-        .ifm = { .ifi_index = index },
-    };
-
-    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-    if (fd < 0)
-        return -errno;
-
-    if (sendto(fd, &req, req.nh.nlmsg_len, 0,
-               (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        int ret = -errno;
-        close(fd);
-        return ret;
-    }
-
     union {
         struct nlmsghdr align;
         char buf[4096];
     } reply;
-
-    ssize_t len;
-    do {
-        len = recv(fd, reply.buf, sizeof(reply.buf), 0);
-    } while (len < 0 && errno == EINTR);
-
-    int ret = len < 0 ? -errno : 0;
-    close(fd);
+    int ret = kernel_rtnl_getlink(index, reply.buf, sizeof(reply.buf));
     if (ret)
         return ret;
-
     struct nlmsghdr *nh = (struct nlmsghdr *)reply.buf;
-    if (!NLMSG_OK(nh, len) || nh->nlmsg_seq != req.nh.nlmsg_seq)
-        return -EPROTO;
-    if (nh->nlmsg_type == NLMSG_ERROR &&
-        nh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
-        const struct nlmsgerr *err = NLMSG_DATA(nh);
-        return err->error < 0 ? err->error : -EPROTO;
-    }
-    if (nh->nlmsg_type != RTM_NEWLINK ||
-        nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
-        return -EPROTO;
-
     struct ifinfomsg *ifi = NLMSG_DATA(nh);
-    if (ifi->ifi_index != index)
-        return -EPROTO;
-
 
     uint32_t lower = 0;
     bool remote = false;

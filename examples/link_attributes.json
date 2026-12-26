@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "dummy0",
+      "type": "dummy",
+      "enabled": true,
+      "auto": true,
+      "mtu": 1400,
+      "address": "02:00:00:00:00:10",
+      "alias": "Router test interface",
+      "addresses": ["192.0.2.10/32"]
+    },
+    {
+      "id": "veth0",
+      "type": "veth",
+      "peer": "veth1",
+      "enabled": true,
+      "auto": true,
+      "mtu": 1400,
+      "address": "02:00:00:00:00:20",
+      "alias": "Virtual link endpoint A"
+    },
+    {
+      "id": "veth1",
+      "type": "veth",
+      "peer": "veth0",
+      "enabled": true,
+      "auto": true,
+      "mtu": 1400,
+      "address": "02:00:00:00:00:21",
+      "alias": "Virtual link endpoint B"
+    }
+  ]
+}

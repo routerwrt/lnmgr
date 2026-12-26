@@ -2,9 +2,11 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 
 struct nlmsghdr;
 int kernel_rtnl_ack(struct nlmsghdr *nh);
+int kernel_rtnl_getlink(int index, void *buf, size_t size);
 
 int kernel_link_set_updown(const char *ifname, bool up);
 

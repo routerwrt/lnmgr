@@ -16,6 +16,7 @@
 #include "features/features_bridge.h"
 #include "features/features_bridge_port.h"
 #include "features/features_address.h"
+#include "features/features_link_attrs.h"
 #include "features/features_route.h"
 #include "signal/signal_address.h"
 #include "signal/signal_route.h"
@@ -538,7 +539,7 @@ static const struct action_ops *materialize_ops(struct node *n)
  */
 static bool activation_ready(struct node *n)
 {
-    /* An existing-only interface must have appeared before assigning
+    /* Existing-only interfaces must appear before applying link attributes,
      * addresses or routes. Materializers create their device in the same attempt. */
     const struct action_ops *ops = materialize_ops(n);
     if (!n->kernel_present && (!ops || !ops->materialize)) {
@@ -546,7 +547,7 @@ static bool activation_ready(struct node *n)
             (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);
         const struct feat_routes *r =
             (const struct feat_routes *)node_feature_find(n, FEAT_ROUTES);
-        if ((f && f->count) || (r && r->count))
+        if ((f && f->count) || (r && r->count) || feature_link_attrs_present(n))
             return false;
     }
 
@@ -587,6 +588,7 @@ static bool graph_activate_node(struct graph *g, struct node *n)
     clear_action_error(n);
     const struct action_ops *ops = materialize_ops(n);
     if ((ops && ops->materialize && ops->materialize(n) != ACTION_OK) ||
+        action_link_attrs_activate(n) != ACTION_OK ||
         (n->actions && n->actions->activate &&
          n->actions->activate(n) != ACTION_OK) ||
         action_addresses_activate(n) != ACTION_OK ||
@@ -823,6 +825,8 @@ int graph_save_json(struct graph *g, int fd)
             save_vlans(fd, n->topo.vlans);
             dprintf(fd, " }");
         }
+
+        feature_link_attrs_save(n, fd);
 
         const struct feat_addresses *addresses =
             (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);
