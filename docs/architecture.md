@@ -699,4 +699,12 @@ kernel link state, not authenticated VPN connectivity. OVPN p2p can
 lack carrier until a peer is installed, whereas mp has carrier even
 without peers. `activated` is useful for consumers waiting for device
 configuration. SAVE contains only configured mode, never protocol
-state. See examples/basic_vpn.json. OVPN mode observation is deferred.
+state. See examples/basic_vpn.json.
+
+STATUS and WATCH report actual OVPN mode as `"ovpn":{"mode":"p2p"}`
+or `"ovpn":{"mode":"mp"}`, including on a generic passive netdev node.
+Absent or unknown mode on an OVPN node is `"ovpn":null`. The mode is
+read from existing AF_UNSPEC RTNL link observations, with no new sockets,
+queries or timers. Duplicate observations are suppressed; removal or
+replacement clears stale mode state. WireGuard continues to use generic
+link observation only. SAVE remains configured intent.

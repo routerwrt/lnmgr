@@ -728,6 +728,17 @@ bool graph_observe_tuntap(struct node *n, const struct tuntap_observation *obs)
     return true;
 }
 
+bool graph_observe_ovpn(struct node *n, int mode)
+{
+    bool known = mode >= 0;
+    if (n->ovpn_mode_known == known && (!known || n->ovpn_mode == mode))
+        return false;
+    n->ovpn_mode_known = known;
+    n->ovpn_mode = known ? (uint8_t)mode : 0;
+    n->link_attr_revision++;
+    return true;
+}
+
 bool graph_clear_link_attrs(struct node *n)
 {
     bool changed = n->link_mtu_known || n->link_address_known ||
@@ -745,6 +756,7 @@ bool graph_clear_link_attrs(struct node *n)
     changed |= graph_observe_tunnel(n, NULL);
     changed |= graph_observe_overlay(n, NULL);
     changed |= graph_observe_tuntap(n, NULL);
+    changed |= graph_observe_ovpn(n, -1);
     return changed;
 }
 

@@ -24,6 +24,7 @@
 #include "features/features_tunnel.h"
 #include "features/features_overlay.h"
 #include "kernel/kernel_tuntap.h"
+#include "kernel/kernel_virtual.h"
 #include <linux/if_tun.h>
 #include <linux/if_link.h>
 #include <linux/ip6_tunnel.h>
@@ -927,6 +928,16 @@ static bool json_emit_tuntap(int fd, const struct node *n)
 #undef FLAG
 }
 
+static bool json_emit_ovpn(int fd, const struct node *n)
+{
+    if (!n->ovpn_mode_known && n->kind != KIND_LINK_OVPN)
+        return true;
+    if (!n->ovpn_mode_known || !link_attrs_visible(n))
+        return fd_printf_nb(fd, ", \"ovpn\": null");
+    return fd_printf_nb(fd, ", \"ovpn\": { \"mode\": \"%s\" }",
+                        n->ovpn_mode == LNMGR_OVPN_MP ? "mp" : "p2p");
+}
+
 static bool json_emit_vrf(int fd, const struct node *n)
 {
     bool relevant = n->vrf_ifindex || n->kind == KIND_L3_VRF ||
@@ -1165,7 +1176,8 @@ static bool json_emit_node_status(int fd, struct node *n,
            json_emit_routes(fd, n) && json_emit_link_attrs(fd, n) &&
            json_emit_bond(fd, n) && json_emit_macipvlan(fd, n) &&
            json_emit_vrf(fd, n) && json_emit_tunnel(fd, n) &&
-           json_emit_overlay(fd, n) && json_emit_tuntap(fd, n);
+           json_emit_overlay(fd, n) && json_emit_tuntap(fd, n) &&
+           json_emit_ovpn(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,

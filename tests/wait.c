@@ -1667,6 +1667,115 @@ static void test_tuntap_observation(void)
     puts("TUN/TAP observation and watch: OK");
 }
 
+/* Native OVPN mode is immutable for a device, but a passive node can
+ * see a different mode if the interface is recreated externally. */
+static bool observe_ovpn(struct graph *g, const char *name, uint32_t index,
+                         const char *kind, int mode, bool malformed)
+{
+    union { struct nlmsghdr nh; char buf[128]; } msg = {0};
+    struct nlmsghdr *nh = &msg.nh;
+    nh->nlmsg_type = RTM_NEWLINK;
+    nh->nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    ifi->ifi_index = index;
+    ifi->ifi_flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
+    bond_test_attr(nh, IFLA_IFNAME, name, strlen(name) + 1);
+    struct rtattr *info = bond_test_attr(nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
+    if (mode >= 0) {
+        struct rtattr *data = bond_test_attr(nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
+        uint8_t v = mode;
+        uint32_t wide = mode;
+        /* Stable upstream IFLA_OVPN_MODE u8, independent of host headers. */
+        bond_test_attr(nh, 1, malformed ? (void *)&wide : (void *)&v,
+                       malformed ? sizeof(wide) : sizeof(v));
+        bond_test_end(nh, data);
+    }
+    /* INFO_KIND deliberately follows INFO_DATA. */
+    bond_test_attr(nh, IFLA_INFO_KIND, kind, strlen(kind) + 1);
+    bond_test_end(nh, info);
+    assert(nh->nlmsg_len <= sizeof(msg));
+    return signal_netlink_apply(g, nh);
+}
+
+static void test_ovpn_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"id\":\"ov0\",\"type\":\"ovpn\",\"enabled\":true,"
+           "\"auto\":false,\"ovpn\":{\"mode\":\"mp\"}}"));
+    assert(!config_add_node_json(g, "{\"id\":\"ov1\",\"type\":\"netdev\",\"enabled\":true,\"auto\":false}"));
+    assert(!config_add_node_json(g, "{\"id\":\"wg0\",\"type\":\"wireguard\",\"enabled\":true,\"auto\":false}"));
+    struct node *n = graph_find_node(g, "ov0");
+    n->actions = &count_ops;
+    action_calls = 0;
+    int w = request(g, "SUBSCRIBE ov0\n", SOCKET_KEEP);
+    expect_line_contains(w, "\"ovpn\": null");
+
+    assert(observe_ovpn(g, "ov0", 40, "ovpn", 0, false));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"ovpn\": { \"mode\": \"p2p\" }");
+    int fd = request(g, "STATUS ov0\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"ovpn\": { \"mode\": \"p2p\" }");
+    close(fd);
+    assert(n->ovpn_mode_known && n->ovpn_mode == 0 && !n->activated);
+
+    /* Identical snapshots and malformed data cannot generate mode events. */
+    assert(!observe_ovpn(g, "ov0", 40, "ovpn", 0, false));
+    assert(!observe_ovpn(g, "ov0", 40, "ovpn", 1, true));
+    assert(!observe_ovpn(g, "ov0", 40, "ovpn", 2, false));
+    socket_notify_subscribers(g, true);
+    expect_pending(w);
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"ovpn\": { \"mode\": \"mp\" }", "\"mode\": \"p2p\"");
+    close(fd);
+
+    /* Generic nodes also observe actual OVPN kind, not graph intent. */
+    assert(observe_ovpn(g, "ov1", 41, "ovpn", 1, false));
+    fd = request(g, "SUBSCRIBE ov1\n", SOCKET_KEEP);
+    expect_line_contains(fd, "\"ovpn\": { \"mode\": \"mp\" }");
+    close(fd);
+    reap_disconnected();
+    assert(observe_ovpn(g, "wg0", 42, "wireguard", -1, false));
+    fd = request(g, "STATUS wg0\n", SOCKET_CLOSE);
+    expect_line_filtered(fd, "\"id\": \"wg0\"", "\"ovpn\"");
+    close(fd);
+    fd = request(g, "STATUS\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"ovpn\": { \"mode\": \"mp\" }");
+    close(fd);
+
+    /* Missing mode -> unknown, not p2p; loss of sync hides cached data. */
+    assert(observe_ovpn(g, "ov0", 40, "ovpn", -1, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"ovpn\": null");
+    assert(observe_ovpn(g, "ov0", 40, "ovpn", 0, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"ovpn\": { \"mode\": \"p2p\" }");
+    signal_netlink_invalidate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"ovpn\": null");
+    assert(observe_ovpn(g, "ov0", 40, "ovpn", 0, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"ovpn\": { \"mode\": \"p2p\" }");
+
+    /* Delete and re-create with same name, new ifindex and different mode. */
+    assert(observe_link(g, "ov0", 40, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"ovpn\": null");
+    assert(!n->ovpn_mode_known);
+    assert(observe_ovpn(g, "ov0", 50, "ovpn", 1, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"ovpn\": { \"mode\": \"mp\" }");
+    assert(observe_ovpn(g, "ov0", 51, "dummy", -1, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"ovpn\": null");
+    assert(!n->ovpn_mode_known && !action_calls);
+    close(w);
+    reap_disconnected();
+    graph_destroy(g);
+    puts("OVPN mode observation and watch: OK");
+}
+
 static void test_link_attribute_observation(void)
 {
     struct graph *g = graph_create();
@@ -3213,6 +3322,7 @@ int main(void)
     test_overlay_observation();
     test_ipsec_observation();
     test_tuntap_observation();
+    test_ovpn_observation();
     test_route_observation();
     test_vrf_observation();
     test_external_netdevs();

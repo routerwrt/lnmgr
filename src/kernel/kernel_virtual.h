@@ -8,6 +8,9 @@ enum lnmgr_ovpn_mode {
     LNMGR_OVPN_P2P = 0,
     LNMGR_OVPN_MP = 1
 };
+struct rtattr;
+/* mode = -1 when absent/unknown, otherwise enum lnmgr_ovpn_mode. */
+int kernel_ovpn_parse_linkinfo(const struct rtattr *info, int *mode);
 int kernel_wireguard_create(const char *name);
 int kernel_ovpn_create(const char *name, enum lnmgr_ovpn_mode mode);
 int kernel_ifb_create(const char *name);

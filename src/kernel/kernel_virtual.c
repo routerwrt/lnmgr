@@ -39,8 +39,8 @@ static void end_nest(struct nlmsghdr *nh, struct rtattr *rta)
 static int ovpn_read_mode(const struct rtattr *data)
 {
     if (!data)
-        return -EINVAL;
-    int len = RTA_PAYLOAD(data), mode = -EINVAL;
+        return -ENODATA;
+    int len = RTA_PAYLOAD(data), mode = -ENODATA;
     for (const struct rtattr *a = RTA_DATA(data); RTA_OK(a, len);
          a = RTA_NEXT(a, len)) {
         if ((a->rta_type & NLA_TYPE_MASK) != LNMGR_IFLA_OVPN_MODE)
@@ -52,6 +52,39 @@ static int ovpn_read_mode(const struct rtattr *data)
             return -EINVAL;
     }
     return len ? -EINVAL : mode;
+}
+
+/* The same decoder is used for adoption and passive observation.
+ * A missing mode is unknown, never an implicit p2p observation. */
+int kernel_ovpn_parse_linkinfo(const struct rtattr *info, int *mode)
+{
+    *mode = -1;
+    const struct rtattr *data = NULL;
+    bool ovpn = false;
+    int len = RTA_PAYLOAD(info);
+    for (const struct rtattr *a = RTA_DATA(info); RTA_OK(a, len);
+         a = RTA_NEXT(a, len)) {
+        switch (a->rta_type & NLA_TYPE_MASK) {
+        case IFLA_INFO_KIND:
+            ovpn = RTA_PAYLOAD(a) == sizeof("ovpn") &&
+                   !memcmp(RTA_DATA(a), "ovpn", sizeof("ovpn"));
+            break;
+        case IFLA_INFO_DATA:
+            data = a;
+            break;
+        }
+    }
+    if (!ovpn)
+        return 0;
+    if (len)
+        return -EINVAL;
+    int v = ovpn_read_mode(data);
+    if (v == -ENODATA)
+        return 0;
+    if (v < 0)
+        return v;
+    *mode = v;
+    return 0;
 }
 
 /* Never adopt an existing interface merely because its name matches. */
