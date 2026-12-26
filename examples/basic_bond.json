@@ -1,0 +1,60 @@
+{
+    "version": 1,
+    "nodes": [
+        {
+            "id": "lmbond0",
+            "type": "bond",
+            "enabled": true,
+            "auto": true,
+            "bond": { "mode": "active-backup", "miimon": 100 }
+        },
+        {
+            "id": "lmb0a",
+            "type": "veth",
+            "peer": "lmb0p",
+            "enabled": true,
+            "auto": true,
+            "master": "lmbond0"
+        },
+        {
+            "id": "lmb1a",
+            "type": "veth",
+            "peer": "lmb1p",
+            "enabled": true,
+            "auto": true,
+            "master": "lmbond0"
+        },
+        {
+            "id": "lmbond0.100",
+            "type": "vlan",
+            "parent": "lmbond0",
+            "vid": 100,
+            "enabled": true,
+            "auto": true,
+            "addresses": ["192.0.2.10/24", "fd00:100::10/64"]
+        },
+        {
+            "id": "lmbond1",
+            "type": "bond",
+            "enabled": true,
+            "auto": true,
+            "bond": { "mode": "active-backup", "miimon": 100 },
+            "master": "lmbr0"
+        },
+        {
+            "id": "lmb2a",
+            "type": "veth",
+            "peer": "lmb2p",
+            "enabled": true,
+            "auto": true,
+            "master": "lmbond1"
+        },
+        {
+            "id": "lmbr0",
+            "type": "bridge",
+            "enabled": true,
+            "auto": true,
+            "addresses": ["198.51.100.10/24"]
+        }
+    ]
+}

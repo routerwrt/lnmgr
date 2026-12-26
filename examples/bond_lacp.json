@@ -1,0 +1,34 @@
+{
+    "version": 1,
+    "nodes": [
+        {
+            "id": "lmlacp0",
+            "type": "bond",
+            "enabled": true,
+            "auto": true,
+            "bond": {
+                "mode": "802.3ad",
+                "miimon": 100,
+                "xmit_hash_policy": "layer2+3",
+                "lacp_rate": "fast",
+                "min_links": 1
+            }
+        },
+        {
+            "id": "lmlacp0a",
+            "type": "veth",
+            "peer": "lmlacp0p",
+            "enabled": true,
+            "auto": true,
+            "master": "lmlacp0"
+        },
+        {
+            "id": "lmlacp1a",
+            "type": "veth",
+            "peer": "lmlacp1p",
+            "enabled": true,
+            "auto": true,
+            "master": "lmlacp0"
+        }
+    ]
+}

@@ -40,6 +40,7 @@ SRC = \
     src/actions/actions_device.c \
     src/actions/actions_vlan.c \
     src/actions/actions_virtual.c \
+    src/actions/actions_bond.c \
     src/actions/actions_bridge.c \
     src/actions/actions_bridge_port.c \
     src/lnmgr_status.c \
@@ -58,6 +59,7 @@ SRC = \
     src/kernel/kernel_route.c \
     src/kernel/kernel_vlan.c \
     src/kernel/kernel_virtual.c \
+    src/kernel/kernel_bond.c \
     src/kernel/kernel_bridge.c \
     src/features/features.c \
     src/features/features_master.c \
@@ -66,6 +68,7 @@ SRC = \
     src/features/features_route.c \
     src/features/features_vlan.c \
     src/features/features_peer.c \
+    src/features/features_bond.c \
     src/features/features_bridge.c \
     src/features/features_bridge_port.c
 
@@ -98,7 +101,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond
 
 .PHONY: all clean test-protocol
 
@@ -192,3 +195,13 @@ test-link-attributes: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-link-attributes
 
 .PHONY: test-link-attributes
+
+test-basic-bond: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-bond tests/basic_bond.c $^ \
+	    -Wl,--wrap=if_nametoindex,--wrap=kernel_rtnl_ack,--wrap=kernel_rtnl_getlink \
+	    -Wl,--wrap=kernel_link_set_updown,--wrap=kernel_veth_create,--wrap=kernel_bridge_create \
+	    -Wl,--wrap=kernel_bridge_add_port,--wrap=kernel_vlan_create,--wrap=kernel_address_add
+	./build-test-basic-bond
+	rm -f build-test-basic-bond
+
+.PHONY: test-basic-bond

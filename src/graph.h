@@ -101,6 +101,7 @@ struct node {
     uint32_t route_epoch, route_revision;
     uint32_t default4_revision, default6_revision;
     uint32_t intent_revision; /* successful runtime REPLACE */
+    bool bond_prepared;  /* configured bond pending bridge attachment */
     bool auto_latched;   /* auto-up already attempted this lifecycle */
     bool                activated;
 

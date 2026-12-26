@@ -7,6 +7,9 @@
 #include "graph.h"
 #include "actions/actions.h"
 #include "actions/actions_bridge_port.h"
+#include "actions/actions_bond.h"
+#include "features/features_bond.h"
+#include "kernel/kernel_virtual.h"
 #include "enum_str.h"
 
 #include "features/features.h"
@@ -421,6 +424,7 @@ int graph_disable_node(struct graph *g, const char *id)
     }
 
     n->enabled = false;
+    n->bond_prepared = false;
     n->state = NODE_INACTIVE;
     n->activated = false;
 
@@ -570,13 +574,30 @@ bool graph_clear_link_attrs(struct node *n)
     return changed;
 }
 
-/* Bridge port activation handles membership; the underlying virtual
+/* Master port activation handles membership; the underlying virtual
  * device still needs its own materializer before attachment. */
 static const struct action_ops *materialize_ops(struct node *n)
 {
-    if (n->topo.is_bridge_port && n->actions == &action_bridge_port_ops)
+    if (n->actions == &action_bridge_port_ops || n->actions == &action_bond_port_ops)
         return action_ops_for_kind(n->kind);
     return n->actions;
+}
+
+/* Linux bonds can start with an all-zero address until the first
+ * enslavement. A bridge port or VLAN upper needs a usable Ethernet MAC.
+ * Use existing link notifications; no carrier requirement or timer. */
+static bool bond_address_ready(const struct node *n)
+{
+    static const uint8_t zero[LINK_ADDRESS_SIZE];
+    return n->kernel_present && n->link_address_known &&
+           !(n->link_address[0] & 1) &&
+           memcmp(n->link_address, zero, sizeof(zero));
+}
+
+static bool lower_address_ready(const struct node *n)
+{
+    return !n->topo.parent || n->topo.parent->kind != KIND_L2_BOND ||
+           bond_address_ready(n->topo.parent);
 }
 
 /* An Ethernet port can be attached without carrier; lnmgr owns admin UP.
@@ -584,10 +605,14 @@ static const struct action_ops *materialize_ops(struct node *n)
  */
 static bool activation_ready(struct node *n)
 {
+    if (!lower_address_ready(n))
+        return false;
     /* Existing-only interfaces must appear before applying link attributes,
      * addresses or routes. Materializers create their device in the same attempt. */
     const struct action_ops *ops = materialize_ops(n);
     if (!n->kernel_present && (!ops || !ops->materialize)) {
+        if (n->actions == &action_bond_port_ops)
+            return false;
         const struct feat_addresses *f =
             (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);
         const struct feat_routes *r =
@@ -626,15 +651,27 @@ static void clear_action_error(struct node *n)
     n->action_route = NULL;
 }
 
+static bool prepare_link(struct node *n)
+{
+    clear_action_error(n);
+    const struct action_ops *ops = materialize_ops(n);
+    if ((ops && ops->materialize && ops->materialize(n) != ACTION_OK) ||
+        action_link_attrs_activate(n) != ACTION_OK) {
+        n->state = NODE_FAILED;
+        n->fail_reason = FAIL_ACTION;
+        return false;
+    }
+    return true;
+}
+
 static bool graph_activate_node(struct graph *g, struct node *n)
 {
     (void)g;
 
-    clear_action_error(n);
-    const struct action_ops *ops = materialize_ops(n);
-    if ((ops && ops->materialize && ops->materialize(n) != ACTION_OK) ||
-        action_link_attrs_activate(n) != ACTION_OK ||
-        (n->actions && n->actions->activate &&
+    if (!n->bond_prepared && !prepare_link(n))
+        return false;
+
+    if ((n->actions && n->actions->activate &&
          n->actions->activate(n) != ACTION_OK) ||
         action_addresses_activate(n) != ACTION_OK ||
         action_routes_activate(n) != ACTION_OK) {
@@ -657,6 +694,17 @@ static bool topology_ready(const struct node *n)
                   (n->activated || (!n->auto_up && n->kernel_present)));
 }
 
+/* A bond joining a bridge has a two-phase activation. Its members
+ * may attach once it is materialized/configured, even before the bond
+ * itself has a usable address and can join the bridge. */
+static bool master_ready(const struct node *n)
+{
+    const struct node *m = n->topo.master;
+    return topology_ready(m) ||
+           (m && m->kind == KIND_L2_BOND && m->enabled &&
+            m->state != NODE_FAILED && m->bond_prepared);
+}
+
 bool graph_state_machine(struct graph *g)
 {
     bool changed = false;
@@ -674,9 +722,23 @@ bool graph_state_machine(struct graph *g)
              */
             if (n->auto_up && !n->auto_latched && !n->activated &&
                 n->present && requirements_met(n) &&
-                topology_ready(n->topo.master) &&
+                master_ready(n) &&
                 topology_ready(n->topo.parent) &&
                 activation_ready(n)) {
+
+                if (n->kind == KIND_L2_BOND && n->topo.is_bridge_port) {
+                    if (!n->bond_prepared) {
+                        if (!prepare_link(n)) {
+                            n->auto_latched = true;
+                            changed = progress = true;
+                            continue;
+                        }
+                        n->bond_prepared = true;
+                        changed = progress = true;
+                    }
+                    if (!bond_address_ready(n))
+                        goto observed_state;
+                }
 
                 n->auto_latched = true;
                 if (!graph_activate_node(g, n)) {
@@ -690,6 +752,7 @@ bool graph_state_machine(struct graph *g)
                 changed = progress = true;
             }
 
+observed_state: ;
             /* Observed readiness applies equally to manual and auto nodes.
              * Configured topology is not an implicit readiness requirement:
              * a manual nomaster still reports the actual link state.
@@ -753,14 +816,15 @@ struct explain graph_explain_node(struct graph *g, const char *id)
     if (n->state == NODE_WAITING) {
 
         /* Lower-link activation is structural, not carrier readiness. */
-        if (n->auto_up && !n->auto_latched && !topology_ready(n->topo.parent)) {
+        if (n->auto_up && !n->auto_latched &&
+            (!topology_ready(n->topo.parent) || !lower_address_ready(n))) {
             e.type = EXPLAIN_BLOCKED;
             e.detail = n->topo.parent->id;
             return e;
         }
 
         /* Master activation is structural, not carrier readiness. */
-        if (n->auto_up && !n->auto_latched && !topology_ready(n->topo.master)) {
+        if (n->auto_up && !n->auto_latched && !master_ready(n)) {
             e.type = EXPLAIN_BLOCKED;
             e.detail = n->topo.master->id;
             return e;
@@ -871,6 +935,7 @@ int graph_save_json(struct graph *g, int fd)
             dprintf(fd, " }");
         }
 
+        feature_bond_save(n, fd);
         feature_link_attrs_save(n, fd);
 
         const struct feat_addresses *addresses =
@@ -963,6 +1028,8 @@ static int graph_build_node_topology(struct node *n)
             !find_signal(n, "ap_mode") &&
             node_add_signal(n, "ap_mode", false) < 0)
             return -ENOMEM;
+    } else if (fm->master->kind == KIND_L2_BOND) {
+        n->actions = &action_bond_port_ops;
     }
     return 0;
 }
@@ -1022,16 +1089,20 @@ static int graph_validate_node_topology(struct graph *g, struct node *n)
         return -EINVAL;
     }
 
-    /* A node with a master must be a bridge port */
-    if (n->topo.master && !n->topo.is_bridge_port) {
+    if (n->kind == KIND_L2_BOND && !kernel_virtual_name_valid(n->id)) {
         n->fail_reason = FAIL_TOPOLOGY;
         return -EINVAL;
     }
 
-    /* A bridge port’s master must be a bridge */
-    if (n->topo.master && !n->topo.master->topo.is_bridge) {
-        n->fail_reason = FAIL_TOPOLOGY;
-        return -EINVAL;
+    /* Initial bond members are Ethernet-like links, including veth.
+     * Wi-Fi, nested bonds and VLAN members need separate semantics. */
+    if (n->topo.master && !n->topo.is_bridge_port) {
+        if (n->topo.master->kind != KIND_L2_BOND ||
+            !(node_kind_lookup(n->kind)->flags & NKF_PRODUCES_L2) ||
+            n->kind == KIND_LINK_WIFI || n->kind == KIND_L2_BOND) {
+            n->fail_reason = FAIL_TOPOLOGY;
+            return -EINVAL;
+        }
     }
     return 0;
 }
@@ -1240,6 +1311,7 @@ int graph_install_node(struct graph *g, struct node *candidate, struct node *old
     if (old->enabled && old->auto_up && candidate->present)
         old->present = true;
     old->auto_latched = false;
+    old->bond_prepared = false;
     old->activated = false;
     old->state = old->enabled ? NODE_WAITING : NODE_INACTIVE;
     old->fail_reason = FAIL_NONE;

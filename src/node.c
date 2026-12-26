@@ -28,7 +28,7 @@ static const struct node_kind_desc kind_table[] = {
     { KIND_L2_BRIDGE,      "bridge",     NODE_L2_AGGREGATE,
         NKF_HAS_PORTS | NKF_HAS_VLANS },
     { KIND_L2_BOND,        "bond",       NODE_L2_AGGREGATE,
-        NKF_HAS_PORTS },
+        NKF_HAS_PORTS | NKF_PRODUCES_L2 },
     { KIND_L2_TEAM,        "team",       NODE_L2_AGGREGATE,
         NKF_HAS_PORTS },
     { KIND_L2_LAG,         "lag",        NODE_L2_AGGREGATE,
@@ -90,6 +90,7 @@ void node_on_present(struct node *n)
      * New lifecycle starts.
      * Auto-up is allowed again exactly once.
      */
+    n->bond_prepared = false;
     n->auto_latched = false;
     n->activated    = false;
 
@@ -113,6 +114,7 @@ void node_on_absent(struct node *n)
      * recreate a deleted virtual device: only its next observed presence
      * re-arms auto activation.
      */
+    n->bond_prepared = false;
     n->auto_latched = false;
     n->activated    = false;
     n->state        = NODE_INACTIVE;

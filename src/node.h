@@ -112,6 +112,7 @@ typedef enum {
     FEAT_ADDRESSES,       /* static local IPv4/IPv6 addresses */
     FEAT_ROUTES,          /* static main-table IPv4/IPv6 routes */
 
+    FEAT_BOND,
     FEAT_MAX
 } node_feature_type_t;
 

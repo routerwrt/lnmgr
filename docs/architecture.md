@@ -274,3 +274,39 @@ actual observations. Attribute changes neither alter readiness nor trigger
 activation, and are never copied into SAVE. An operation that changes a
 kernel attribute without emitting a full RTNL link notification can only
 be seen on a later notification or existing resync.
+
+## Bonding
+
+A `bond` node creates a native Linux bonding device. Members name it with
+`master`, just like bridge ports. The bond is an L2 producer: a VLAN may
+use it as its parent, and a bond may itself be a bridge port (including
+explicit bridge VLAN membership). Members can be Ethernet-like devices
+or virtual veths; nested bonds, Wi-Fi and VLAN members are outside this
+initial scope.
+
+The optional `bond` intent object accepts the seven iproute2 mode names,
+`miimon` (milliseconds), `xmit_hash_policy`, `lacp_rate` and `min_links`.
+Unspecified settings use kernel defaults; save only emits configured
+attributes. The kernel handles monitoring, member selection, distribution
+and LACP. No new polling or daemon timers are used. Configure an LACP peer
+for operational 802.3ad; physical carrier alone does not establish LACP.
+
+Creation is exclusive. An already existing bond is adopted only if its
+kernel kind and explicitly configured attributes match. A conflicting
+live configuration fails instead of silently taking the bond down or
+changing its mode. Member attachment is idempotent and refuses to detach
+an existing foreign master; the kernel decides whether the unattached
+member can be enslaved. The daemon does not force the member down.
+A new bond can initially have an all-zero MAC. VLAN uppers wait for a
+usable MAC from existing link observations. For a bond joining a bridge,
+materialization and generic attributes happen first, so bond members may
+attach before the bond itself joins the bridge. Neither step requires
+carrier.
+
+Normal `auto`, graph-only deletion, explicit replacement and action-error
+semantics apply. Bond-specific observed details are not yet exposed;
+generic link/carrier/master observation still works.
+
+See `examples/basic_bond.json` (independent veth pairs, VLAN on a bond,
+and a separate bond in a bridge) and `examples/bond_lacp.json`. Kernel
+bonding support (built in or available as a module) is required.
