@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "lmsecwan", "type": "veth", "enabled": true, "auto": true,
+      "peer": "lmsecpeer",
+      "addresses": ["192.0.2.10/24", "fd00:90::10/64"]
+    },
+    {
+      "id": "lmsecpeer", "type": "veth", "enabled": true, "auto": true,
+      "peer": "lmsecwan"
+    },
+    {
+      "id": "lmsecvrf", "type": "vrf", "enabled": true, "auto": true,
+      "vrf": {"table": 9000}
+    },
+    {
+      "id": "lmvti0", "type": "vti", "enabled": true, "auto": true,
+      "tunnel": {"local": "192.0.2.10", "remote": "192.0.2.20",
+                 "dev": "lmsecwan", "key": 100, "fwmark": 42},
+      "addresses": ["10.210.0.1/30"]
+    },
+    {
+      "id": "lmvti6", "type": "vti6", "enabled": true, "auto": true,
+      "tunnel": {"local": "fd00:90::10", "remote": "fd00:90::20",
+                 "dev": "lmsecwan", "ikey": 200, "okey": 201, "fwmark": 43},
+      "addresses": ["fd00:210::1/64"]
+    },
+    {
+      "id": "lmxfrm0", "type": "xfrm", "enabled": true, "auto": true,
+      "xfrm": {"if_id": 300, "dev": "lmsecwan", "external": false},
+      "addresses": ["10.211.0.1/30", "fd00:211::1/64"]
+    },
+    {
+      "id": "lmxfrm1", "type": "xfrm", "enabled": true, "auto": true,
+      "master": "lmsecvrf", "xfrm": {"if_id": 301},
+      "addresses": ["10.212.0.1/30", "fd00:212::1/64"],
+      "routes": [{"dst": "203.0.113.0/24", "table": 9000},
+                 {"dst": "2001:db8:212::/64", "table": 9000}]
+    },
+    {
+      "id": "lmxfrmext", "type": "xfrm", "enabled": true, "auto": true,
+      "xfrm": {"external": true}
+    }
+  ]
+}

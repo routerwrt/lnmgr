@@ -43,7 +43,7 @@ static const struct rtattr *nested(const struct rtattr *a, unsigned int type)
 
 static bool matches(const struct rtattr *a, const void *value, size_t len)
 {
-    return a && RTA_PAYLOAD(a) == len && !memcmp(RTA_DATA(a), value, len);
+    return a && RTA_PAYLOAD(a) == len && (!len || !memcmp(RTA_DATA(a), value, len));
 }
 
 static bool zero_or_missing(const struct rtattr *a)
@@ -533,4 +533,95 @@ int kernel_overlay_parse_linkinfo(const struct rtattr *info,
         a->fields |= OV_FIELD(OV_GROUP);
     }
     return 0;
+}
+
+/* VTI and XFRM use their own UAPI attribute namespaces, not GRE flags.
+ * Adopt only matching devices; never change a live tunnel implicitly. */
+static int ipsec_create_or_adopt(const char *name, const char *type,
+                                 const struct field *fields, size_t count,
+                                 bool xfrm, bool external)
+{
+    int index = kernel_link_get_ifindex(name);
+    if (index == -ENODEV || index == -ENXIO)
+        return create_link(name, type, fields, count);
+    if (index <= 0)
+        return index ? index : -ENODEV;
+
+    union { struct nlmsghdr align; char buf[8192]; } reply;
+    int ret = kernel_rtnl_getlink(index, reply.buf, sizeof(reply.buf));
+    if (ret)
+        return ret;
+    struct nlmsghdr *nh = (void *)reply.buf;
+    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    const struct rtattr *info = find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINKINFO);
+    const struct rtattr *data = nested(info, IFLA_INFO_DATA);
+    if (!matches(nested(info, IFLA_INFO_KIND), type, strlen(type) + 1) || !data ||
+        find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINK_NETNSID))
+        return -EINVAL;
+    if (xfrm && !!nested(data, IFLA_XFRM_COLLECT_METADATA) != external)
+        return -EINVAL;
+    for (size_t i = 0; i < count; i++) {
+        const struct field *f = &fields[i];
+        if (!f->type)
+            continue;
+        const struct rtattr *a = nested(data, f->type);
+        /* Some kernels omit zero-valued optional attributes. */
+        if (!a && f->size) {
+            const uint8_t *p = f->value;
+            bool zero = true;
+            for (size_t j = 0; j < f->size; j++)
+                zero &= !p[j];
+            if (zero)
+                continue;
+        }
+        if (!matches(a, f->value, f->size))
+            return -EINVAL;
+    }
+    return 0;
+}
+
+int kernel_vti_create(const char *name, node_kind_t kind, const char *dev,
+                      const struct tunnel_attrs *attrs,
+                      const struct tunnel6_attrs *ip6)
+{
+    bool ipv6 = kind == KIND_LINK_VTI6;
+    if (!attrs || (ipv6 && !ip6) || (!ipv6 && kind != KIND_LINK_VTI) ||
+        !kernel_virtual_name_valid(name))
+        return -EINVAL;
+    int lower = dev ? kernel_link_get_ifindex(dev) : 0;
+    if (lower < 0 || (dev && !lower))
+        return lower < 0 ? lower : -ENODEV;
+    uint32_t link = lower;
+    uint32_t ikey = htonl(attrs->ikey), okey = htonl(attrs->okey);
+    const struct field fields[] = {
+        {IFLA_VTI_LINK, sizeof(link), &link},
+        {IFLA_VTI_LOCAL, ipv6 ? 16 : 4,
+         ipv6 ? (const void *)ip6->local : (const void *)&attrs->local},
+        {IFLA_VTI_REMOTE, ipv6 ? 16 : 4,
+         ipv6 ? (const void *)ip6->remote : (const void *)&attrs->remote},
+        {IFLA_VTI_IKEY, sizeof(ikey), &ikey},
+        {IFLA_VTI_OKEY, sizeof(okey), &okey},
+        {IFLA_VTI_FWMARK, sizeof(attrs->fwmark), &attrs->fwmark},
+    };
+    return ipsec_create_or_adopt(name, ipv6 ? "vti6" : "vti", fields,
+                                 ARRAY_SIZE(fields), false, false);
+}
+
+int kernel_xfrm_create(const char *name, const char *dev, uint32_t if_id,
+                       bool external)
+{
+    if (!kernel_virtual_name_valid(name) ||
+        (external ? (dev || if_id) : !if_id))
+        return -EINVAL;
+    int lower = dev ? kernel_link_get_ifindex(dev) : 0;
+    if (lower < 0 || (dev && !lower))
+        return lower < 0 ? lower : -ENODEV;
+    uint32_t link = lower;
+    const struct field fields[] = {
+        {IFLA_XFRM_LINK, sizeof(link), &link},
+        {IFLA_XFRM_IF_ID, sizeof(if_id), &if_id},
+        {external ? IFLA_XFRM_COLLECT_METADATA : 0, 0, NULL},
+    };
+    return ipsec_create_or_adopt(name, "xfrm", fields, ARRAY_SIZE(fields),
+                                 true, external);
 }

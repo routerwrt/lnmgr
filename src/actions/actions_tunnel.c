@@ -12,7 +12,9 @@ static action_result_t materialize(struct node *n)
     if (!f)
         return action_result(n, -EINVAL, "tunnel_create", 0);
     const char *dev = f->dev[0] ? f->dev : NULL;
-    int ret = feature_tunnel6_kind(n->kind) ?
+    int ret = feature_vti_kind(n->kind) ?
+        kernel_vti_create(n->id, n->kind, dev, &f->attrs, &f->ip6) :
+        feature_tunnel6_kind(n->kind) ?
         kernel_tunnel6_create(n->id, n->kind, dev, &f->attrs, &f->ip6) :
         kernel_tunnel_create(n->id, n->kind, dev, &f->attrs);
     return action_result(n, ret, "tunnel_create", 0);
@@ -33,6 +35,19 @@ TUN_OPS(sit, KIND_LINK_SIT);
 TUN_OPS(ip6gre, KIND_LINK_IP6GRE);
 TUN_OPS(ip6gretap, KIND_LINK_IP6GRETAP);
 TUN_OPS(ip6tnl, KIND_LINK_IP6TNL);
+TUN_OPS(vti, KIND_LINK_VTI);
+TUN_OPS(vti6, KIND_LINK_VTI6);
+
+static action_result_t xfrm_materialize(struct node *n)
+{
+    const struct feat_xfrm *f = (const struct feat_xfrm *)node_feature_find(n, FEAT_XFRM);
+    return action_result(n, f ? kernel_xfrm_create(n->id, f->dev[0] ? f->dev : NULL,
+                         f->if_id, f->external) : -EINVAL, "xfrm_create", 0);
+}
+
+const struct action_ops action_xfrm_ops = {
+    .kind = KIND_LINK_XFRM, .materialize = xfrm_materialize, .activate = activate,
+};
 
 static action_result_t overlay_materialize(struct node *n)
 {

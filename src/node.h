@@ -38,6 +38,7 @@ typedef enum {
     KIND_LINK_VXLAN,
     KIND_LINK_GENEVE,
     KIND_LINK_VTI,
+    KIND_LINK_VTI6,
     KIND_LINK_XFRM,
     KIND_LINK_VLAN,
     KIND_LINK_PPP,
@@ -129,6 +130,7 @@ typedef enum {
     FEAT_TUNNEL,
     FEAT_VXLAN,
     FEAT_GENEVE,
+    FEAT_XFRM,
     FEAT_MAX
 } node_feature_type_t;
 

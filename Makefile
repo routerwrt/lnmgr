@@ -244,7 +244,8 @@ test-basic-tunnels: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	    -Wl,--wrap=if_nametoindex,--wrap=kernel_rtnl_ack,--wrap=kernel_rtnl_getlink \
 	    -Wl,--wrap=kernel_link_set_updown,--wrap=kernel_veth_create \
 	    -Wl,--wrap=kernel_bridge_create,--wrap=kernel_bridge_add_port,--wrap=kernel_bridge_vlan_add \
-	    -Wl,--wrap=kernel_address_add,--wrap=kernel_route_add
+	    -Wl,--wrap=kernel_address_add,--wrap=kernel_route_add \
+	    -Wl,--wrap=kernel_vrf_create,--wrap=kernel_vrf_add_port
 	./build-test-basic-tunnels
 	rm -f build-test-basic-tunnels
 

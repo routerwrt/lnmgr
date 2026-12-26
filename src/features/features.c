@@ -34,6 +34,7 @@ static const struct node_feature_ops *all_features[] = {
     &feature_bond_ops,
     &feature_vrf_ops,
     &feature_tunnel_ops,
+    &feature_xfrm_ops,
     &feature_vxlan_ops,
     &feature_geneve_ops,
     &feature_bridge_port_ops,

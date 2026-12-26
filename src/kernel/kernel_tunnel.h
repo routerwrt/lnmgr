@@ -5,7 +5,7 @@
 
 /* IPv4 endpoints in network byte order; keys and GRE flags in host order. */
 struct tunnel_attrs {
-    uint32_t local, remote, ikey, okey;
+    uint32_t local, remote, ikey, okey, fwmark;
     uint16_t iflags, oflags;
     uint8_t ttl, tos, pmtudisc;
 };
@@ -80,3 +80,9 @@ struct overlay_observation {
 
 int kernel_overlay_parse_linkinfo(const struct rtattr *info,
                                   struct overlay_observation *obs);
+
+int kernel_vti_create(const char *name, node_kind_t kind, const char *dev,
+                      const struct tunnel_attrs *attrs,
+                      const struct tunnel6_attrs *ip6);
+int kernel_xfrm_create(const char *name, const char *dev, uint32_t if_id,
+                       bool external);

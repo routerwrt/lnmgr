@@ -43,6 +43,10 @@ static struct link links[] = {
     {.name="lmvx4", .kind="vxlan"}, {.name="lmvx6", .kind="vxlan"},
     {.name="lmgeneve4", .kind="geneve"}, {.name="lmgeneve6", .kind="geneve"},
     {.name="lmvxmc4", .kind="vxlan"}, {.name="lmvxmc6", .kind="vxlan"},
+    {.name="lmsecwan", .kind="veth"}, {.name="lmsecpeer", .kind="veth"},
+    {.name="lmsecvrf", .kind="vrf"}, {.name="lmvti0", .kind="vti"},
+    {.name="lmvti6", .kind="vti6"}, {.name="lmxfrm0", .kind="xfrm"},
+    {.name="lmxfrm1", .kind="xfrm"}, {.name="lmxfrmext", .kind="xfrm"},
 };
 static unsigned int creates, attaches, addresses, routes;
 static int create_error;
@@ -57,6 +61,8 @@ int __wrap_kernel_bridge_add_port(const char *name, const char *port);
 int __wrap_kernel_bridge_vlan_add(const char *name, uint16_t vid,
                                   bool untagged, bool pvid, bool self);
 int __wrap_kernel_address_add(const char *name, const struct ip_address *addr);
+int __wrap_kernel_vrf_create(const char *name, uint32_t table);
+int __wrap_kernel_vrf_add_port(const char *vrf, uint32_t table, const char *port);
 int __wrap_kernel_route_add(const char *name, const struct ip_route *route);
 
 static struct link *byname(const char *name)
@@ -211,6 +217,40 @@ static void verify_overlay(struct link *l, struct rtattr *data)
 #undef V
 }
 
+static void verify_ipsec(struct link *l, struct rtattr *data)
+{
+    struct link *wan = byname("lmsecwan");
+    if (!strcmp(l->kind, "xfrm")) {
+        bool external = !strcmp(l->name, "lmxfrmext");
+        bool bound = !strcmp(l->name, "lmxfrm0");
+        assert(val(data, IFLA_XFRM_IF_ID, 4) == (external ? 0u : bound ? 300u : 301u));
+        assert(val(data, IFLA_XFRM_LINK, 4) == (bound ? wan->index : 0));
+        struct rtattr *flag = nested(data, IFLA_XFRM_COLLECT_METADATA);
+        assert(external ? flag && !RTA_PAYLOAD(flag) : !flag);
+        if (bound)
+            assert(wan->up && wan->addressed);
+        return;
+    }
+    bool ipv6 = !strcmp(l->kind, "vti6");
+    assert(wan->up && wan->addressed);
+    assert(val(data, IFLA_VTI_LINK, 4) == wan->index);
+    assert(ntohl(val(data, IFLA_VTI_IKEY, 4)) == (ipv6 ? 200u : 100u));
+    assert(ntohl(val(data, IFLA_VTI_OKEY, 4)) == (ipv6 ? 201u : 100u));
+    assert(val(data, IFLA_VTI_FWMARK, 4) == (ipv6 ? 43u : 42u));
+    if (ipv6) {
+        struct in6_addr a;
+        assert(inet_pton(AF_INET6, "fd00:90::10", &a) == 1);
+        struct rtattr *r = nested(data, IFLA_VTI_LOCAL);
+        assert(r && RTA_PAYLOAD(r) == 16 && !memcmp(RTA_DATA(r), &a, 16));
+        assert(inet_pton(AF_INET6, "fd00:90::20", &a) == 1);
+        r = nested(data, IFLA_VTI_REMOTE);
+        assert(r && RTA_PAYLOAD(r) == 16 && !memcmp(RTA_DATA(r), &a, 16));
+    } else {
+        assert(val(data, IFLA_VTI_LOCAL, 4) == inet_addr("192.0.2.10"));
+        assert(val(data, IFLA_VTI_REMOTE, 4) == inet_addr("192.0.2.20"));
+    }
+}
+
 int __wrap_kernel_rtnl_ack(struct nlmsghdr *nh)
 {
     assert(nh->nlmsg_type == RTM_NEWLINK &&
@@ -226,6 +266,10 @@ int __wrap_kernel_rtnl_ack(struct nlmsghdr *nh)
     assert(!strcmp(RTA_DATA(nested(info, IFLA_INFO_KIND)), l->kind));
     struct rtattr *data = nested(info, IFLA_INFO_DATA);
     assert(data && (data->rta_type & NLA_F_NESTED));
+    if (!strcmp(l->kind, "xfrm") || !strncmp(l->kind, "vti", 3)) {
+        verify_ipsec(l, data);
+        goto verified;
+    }
     if (overlay(l)) {
         verify_overlay(l, data);
         goto verified;
@@ -273,7 +317,7 @@ int __wrap_kernel_rtnl_getlink(int index, void *buf, size_t size)
     ifi->ifi_index = index;
     struct rtattr *info = find(IFLA_RTA(ifi), IFLA_PAYLOAD(nh), IFLA_LINKINFO);
     if (wrong_kind)
-        ((char *)RTA_DATA(nested(info, IFLA_INFO_KIND)))[0] = 'x';
+        ((char *)RTA_DATA(nested(info, IFLA_INFO_KIND)))[0] = '!';
     if (!strncmp(l->kind, "ip6", 3)) {
         struct rtattr *flags = nested(nested(info, IFLA_INFO_DATA),
             !strcmp(l->kind, "ip6tnl") ? IFLA_IPTUN_FLAGS : IFLA_GRE_FLAGS);
@@ -372,6 +416,18 @@ int __wrap_kernel_bridge_vlan_add(const char *name, uint16_t vid,
     l->vlans |= vid == 100 ? 1 : 2;
     return 0;
 }
+int __wrap_kernel_vrf_create(const char *name, uint32_t table)
+{
+    assert(table == 9000);
+    create(byname(name));
+    return 0;
+}
+int __wrap_kernel_vrf_add_port(const char *vrf, uint32_t table, const char *port)
+{
+    assert(table == 9000);
+    return __wrap_kernel_bridge_add_port(vrf, port);
+}
+
 int __wrap_kernel_address_add(const char *name, const struct ip_address *addr)
 {
     struct link *l = byname(name);
@@ -574,6 +630,95 @@ static void test_overlays(void)
     puts("basic native VXLAN/GENEVE: OK");
 }
 
+
+#define VTI "{\"id\":\"lmvti0\",\"type\":\"vti\",\"auto\":true,\"tunnel\":{"
+#define VTI6 "{\"id\":\"lmvti6\",\"type\":\"vti6\",\"auto\":true,\"tunnel\":{"
+#define XFRM "{\"id\":\"lmxfrm0\",\"type\":\"xfrm\",\"auto\":true,\"xfrm\":{"
+static void test_ipsec(void)
+{
+    assert(valid(VTI REMOTE "}}"));
+    assert(valid(VTI6 "\"local\":\"any\",\"remote\":\"any\",\"key\":4294967295}}"));
+    assert(valid(VTI6 "\"remote\":\"::\",\"ikey\":0,\"okey\":1}}"));
+    assert(!valid(VTI REMOTE6 "}}"));
+    assert(!valid(VTI6 REMOTE "}}"));
+    assert(!valid(VTI REMOTE ",\"ttl\":64}}"));
+    assert(!valid(VTI REMOTE ",\"key\":1,\"ikey\":2}}"));
+    assert(!valid(VTI REMOTE ",\"fwmark\":4294967296}}"));
+    assert(!valid(TUN ",\"fwmark\":1}}"));
+    assert(!valid(VTI REMOTE ",\"dev\":\"lmvti0\"}}"));
+    assert(!valid(VTI REMOTE ",\"dev\":\"missing\"}}"));
+    assert(!valid(XFRM "}}"));
+    assert(!valid(XFRM "\"if_id\":0}}"));
+    assert(!valid(XFRM "\"if_id\":4294967296}}"));
+    assert(!valid(XFRM "\"if_id\":1,\"external\":true}}"));
+    assert(!valid(XFRM "\"external\":true,\"dev\":\"lmsecwan\"}}"));
+    assert(!valid(XFRM "\"if_id\":1,\"dev\":\"lmxfrm0\"}}"));
+    assert(!valid(XFRM "\"if_id\":1,\"dev\":\"missing\"}}"));
+    assert(!valid(XFRM "\"if_id\":1,\"if_id\":2}}"));
+    assert(valid(XFRM "\"if_id\":4294967295,\"external\":false}}"));
+    assert(valid(XFRM "\"external\":true}}"));
+    assert(valid("{\"id\":\"lmxfrm0\",\"type\":\"xfrm\",\"auto\":false}"));
+    assert(!valid("{\"id\":\"lmxfrm0\",\"type\":\"xfrm\",\"enabled\":true,\"auto\":true}"));
+    assert(!valid("{\"id\":\"lmxfrm0\",\"type\":\"xfrm\",\"auto\":true,"
+                  "\"xfrm\":{\"if_id\":1},\"master\":\"lmtunbr\"},"
+                  "{\"id\":\"lmtunbr\",\"type\":\"bridge\"}"));
+    assert(!valid(XFRM "\"if_id\":1,\"dev\":\"lmsecwan\"}},"
+                  "{\"id\":\"lmsecwan\",\"type\":\"ethernet\",\"requires\":[\"lmxfrm0\"]}"));
+
+    unsigned int count = creates, ports = attaches, addr_count = addresses, route_count = routes;
+    struct graph *g = load("examples/basic_ipsec.json");
+    assert(g);
+    struct node *n = graph_find_node(g, "lmxfrm0");
+    assert(n && n->topo.parent && !strcmp(n->topo.parent->id, "lmsecwan"));
+    assert(graph_del_node(g, "lmsecwan") < 0);
+    graph_evaluate(g);
+    assert(creates == count + 5 && attaches == ports + 1 &&
+           addresses == addr_count + 8 && routes == route_count + 2);
+    for (struct node *p = g->nodes; p; p = p->next)
+        assert(p->activated);
+    assert(byname("lmxfrm1")->master == byname("lmsecvrf")->index);
+    char path[] = "/tmp/lnmgr-ipsec-save-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && !graph_save_json(g, fd));
+    close(fd);
+    graph_destroy(g);
+    g = load(path);
+    assert(g);
+    unlink(path);
+    graph_evaluate(g);
+    assert(creates == count + 5 && attaches == ports + 1);
+    for (struct node *p = g->nodes; p; p = p->next)
+        assert(p->activated);
+    n = graph_find_node(g, "lmvti6");
+    const struct feat_tunnel *f = (const struct feat_tunnel *)node_feature_find(n, FEAT_TUNNEL);
+    assert(f && f->attrs.fwmark == 43 && f->attrs.ikey == 200 && f->attrs.okey == 201);
+    struct tunnel_attrs different = f->attrs;
+    different.fwmark++;
+    assert(kernel_vti_create(n->id, n->kind, f->dev, &different, &f->ip6) == -EINVAL);
+    assert(kernel_xfrm_create("lmxfrm0", "lmsecwan", 999, false) == -EINVAL);
+    assert(kernel_xfrm_create("lmxfrm0", NULL, 300, false) == -EINVAL);
+    assert(kernel_xfrm_create("lmxfrmext", NULL, 300, false) == -EINVAL);
+    wrong_kind = true;
+    assert(kernel_xfrm_create("lmxfrm1", NULL, 301, false) == -EINVAL);
+    wrong_kind = false;
+    missing_data = true;
+    assert(kernel_xfrm_create("lmxfrm1", NULL, 301, false) == -EINVAL);
+    missing_data = false;
+    graph_destroy(g);
+
+    byname("lmxfrm0")->index = 0;
+    create_error = -EOPNOTSUPP;
+    g = load("examples/basic_ipsec.json");
+    assert(g);
+    graph_evaluate(g);
+    n = graph_find_node(g, "lmxfrm0");
+    assert(n->state == NODE_FAILED && n->action_errno == EOPNOTSUPP &&
+           !strcmp(n->action_operation, "xfrm_create") && !n->activated);
+    graph_destroy(g);
+    create_error = 0;
+    puts("basic native VTI/VTI6/XFRM: OK");
+}
+
 int main(void)
 {
     assert(!valid(GRE "\"tunnel\":{}}" ));
@@ -663,5 +808,6 @@ int main(void)
     create_error = 0;
     test_ipv6();
     test_overlays();
+    test_ipsec();
     return 0;
 }

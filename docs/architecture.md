@@ -606,3 +606,34 @@ Typed absent or invalidated nodes report null; removal clears the
 observation. Identical notifications do not emit duplicate events.
 No polling, FDB monitoring, or reconciliation is added. SAVE retains
 the original intent, regardless of observed values.
+
+## IPsec-related netdevs
+
+The native `vti` and `vti6` types reuse the `tunnel` feature, with IPv4
+and IPv6 outer endpoints respectively. Supported fields are `local`,
+`remote`, `dev`, `key` (or separate `ikey`/`okey`) and `fwmark`.
+Unspecified endpoints (including `"any"`) use the kernel's zero endpoint;
+the kernel decides whether the requested combination can be created.
+The VTI keys are policy lookup marks, not cryptographic material.
+GRE-specific and other tunnel options are rejected for VTI devices.
+
+An `xfrm` node uses an `xfrm` object containing a nonzero `if_id` and
+optional `dev`, or `"external": true` without either of those fields.
+A configured lower device is a graph dependency, not a carrier
+requirement. Normal XFRM interfaces need no configured endpoint and
+can carry both IPv4 and IPv6. External metadata mode requires kernel
+support and an external producer of per-packet metadata.
+
+All three types use RTM_NEWLINK and check matching existing devices
+with RTM_GETLINK. They support generic link attributes (except Ethernet
+MAC), addresses, routes and VRF membership. A mismatching existing link
+is rejected without changing or deleting it. Passive nodes may omit
+their creation feature. SAVE preserves configured attributes; the
+kind-specific runtime observer is a separate step.
+
+See `examples/basic_ipsec.json`: the independent veth underlay, VTI/VTI6,
+bound and unbound XFRM interfaces, external mode and explicit VRF routes
+can be tested without an IPsec peer. No XFRM policies, SAs, IKE, or
+cryptographic material are installed. An interface being up does not
+imply an established encrypted session; the IPsec daemon owns that
+state. Use matching interface IDs in its CHILD_SA configuration.
