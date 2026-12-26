@@ -209,7 +209,17 @@ int graph_del_node(struct graph *g, const char *id)
     return 0;
 }
 
-static int node_add_signal(struct node *n, const char *signal)
+static bool implicit_signal(const struct node *n, const char *name)
+{
+    if (n->type != NODE_LINK && n->type != NODE_L2_AGGREGATE)
+        return false;
+    return !strcmp(name, "carrier") || !strcmp(name, "admin_up") ||
+           !strcmp(name, "running") ||
+           (n->kind == KIND_LINK_WIFI && n->topo.is_bridge_port &&
+            !strcmp(name, "ap_mode"));
+}
+
+static int node_add_signal(struct node *n, const char *signal, bool configured)
 {
     if (!n || !signal)
         return -1;
@@ -228,7 +238,8 @@ static int node_add_signal(struct node *n, const char *signal)
         return -1;
     }
     s->value = false;
-    s->required = true;
+    s->configured = configured;
+    s->required = configured || implicit_signal(n, signal);
     s->next = n->signals;
     n->signals = s;
 
@@ -237,7 +248,7 @@ static int node_add_signal(struct node *n, const char *signal)
 
 int graph_add_signal(struct graph *g, const char *node_id, const char *signal)
 {
-    return node_add_signal(graph_find_node(g, node_id), signal);
+    return node_add_signal(graph_find_node(g, node_id), signal, true);
 }
 
 /*
@@ -273,7 +284,7 @@ bool graph_set_signal(struct graph *g,
         }
 
         s->value = value;
-        s->required = true;
+        s->required = implicit_signal(n, signal);
         s->observed = true;
         s->next = n->signals;
         n->signals = s;
@@ -807,7 +818,7 @@ int graph_save_json(struct graph *g, int fd)
         dprintf(fd, ", \"signals\": [");
         bool sfirst = true;
         for (struct signal *s = n->signals; s; s = s->next) {
-            if (!s->required)
+            if (!s->configured)
                 continue;
             if (!sfirst)
                 dprintf(fd, ",");
@@ -859,7 +870,7 @@ static int graph_build_node_topology(struct node *n)
         n->actions = &action_bridge_port_ops;
         if (n->kind == KIND_LINK_WIFI &&
             !find_signal(n, "ap_mode") &&
-            node_add_signal(n, "ap_mode") < 0)
+            node_add_signal(n, "ap_mode", false) < 0)
             return -ENOMEM;
     }
     return 0;
@@ -1053,15 +1064,6 @@ static int replacement_cycle(struct graph *g, struct node *candidate,
     return cycle ? -ELOOP : 0;
 }
 
-static bool implicit_signal(const struct node *n, const char *name)
-{
-    if (n->type != NODE_LINK && n->type != NODE_L2_AGGREGATE)
-        return false;
-    return !strcmp(name, "carrier") || !strcmp(name, "admin_up") ||
-           !strcmp(name, "running") ||
-           (n->kind == KIND_LINK_WIFI && n->topo.is_bridge_port &&
-            !strcmp(name, "ap_mode"));
-}
 
 /* Keep actual observations, not the previous list of configured
  * requirements. Kernel link signals remain implicit readiness signals.
@@ -1078,10 +1080,9 @@ static int preserve_signals(struct node *candidate, struct node *old)
             continue;
         struct signal *dst = find_signal(candidate, s->name);
         if (!dst) {
-            if (node_add_signal(candidate, s->name))
+            if (node_add_signal(candidate, s->name, false))
                 return -ENOMEM;
             dst = find_signal(candidate, s->name);
-            dst->required = implicit_signal(candidate, s->name);
         }
         dst->value = s->value;
         dst->observed = true;

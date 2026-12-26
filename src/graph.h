@@ -45,7 +45,8 @@ struct explain {
 struct signal {
     const char *name;
     bool value;
-    bool required; /* readiness requirement, not merely an observation */
+    bool required; /* explicit or implicit readiness requirement */
+    bool configured; /* explicitly listed in node intent (SAVE) */
     bool observed; /* value supplied by an observation/signal update */
     struct signal *next;
 };

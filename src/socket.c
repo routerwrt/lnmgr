@@ -35,6 +35,7 @@ struct listener {
 struct signal_state {
     char *name;
     bool value;
+    bool initialized;
     struct signal_state *next;
 };
 
@@ -639,7 +640,8 @@ signals_changed(struct node_state *ns, struct node *n)
         if (!ss)
             continue;
 
-        if (ss->value != s->value) {
+        if (!ss->initialized || ss->value != s->value) {
+            ss->initialized = true;
             ss->value = s->value;
             changed = true;
         }

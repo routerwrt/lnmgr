@@ -10,8 +10,7 @@
     {
       "id": "eth0",
       "type": "ethernet",
-      "enabled": true,
-      "signals": ["carrier"]
+      "enabled": true
     }
   ]
 }

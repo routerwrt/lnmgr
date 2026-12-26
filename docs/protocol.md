@@ -100,6 +100,13 @@ condition is `up`. It checks the current state and, if necessary, retains
 the connection until a later graph/signal update satisfies the condition.
 It does not activate or alter the node.
 
+The optional node `signals` array specifies explicit readiness
+requirements. Standard link signals and AP mode on Wi-Fi bridge ports
+remain implicit requirements. A newly observed custom signal is not a
+readiness requirement unless explicitly configured. STATUS, WATCH and
+WAIT still observe it. SAVE emits only explicitly configured signal
+names, not implicit requirements or discovered observations.
+
 ### Level conditions (positive and negative)
 
 | Condition | Meaning |

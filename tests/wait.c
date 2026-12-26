@@ -891,6 +891,90 @@ static void test_route_observation(void)
     puts("route observation and wait: OK");
 }
 
+static void test_signal_intent(void)
+{
+    struct graph *g = graph_create();
+    assert(g && graph_prepare(g) == 0 && config_add_node_json(g, "{\"id\":\"wan\",\"type\":\"ethernet\","
+           "\"enabled\":true,\"auto\":false}") == 0);
+    struct node *wan = graph_find_node(g, "wan");
+    assert(wan);
+    observe_link(g, "wan", 2, 0, IFF_UP | IFF_LOWER_UP | IFF_RUNNING,
+                 AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(wan->state == NODE_ACTIVE && !wan->activated);
+
+    int watch = request(g, "SUBSCRIBE wan\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"carrier\": true");
+    int waiting = request(g, "WAIT wan gateway_reachable\n", SOCKET_KEEP);
+    assert(graph_set_signal(g, "wan", "gateway_reachable", false));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"gateway_reachable\": false");
+    assert(wan->state == NODE_ACTIVE);
+    expect_pending(waiting);
+    int save = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(save, "\"signals\": []", "gateway_reachable");
+    close(save);
+
+    /* A replacement can explicitly require an existing observed signal.
+     * SAVE preserves only this intent, even if the value is false. */
+    assert(config_replace_node_json(g, "{\"id\":\"wan\",\"type\":\"ethernet\","
+           "\"enabled\":true,\"auto\":false,\"signals\":[\"gateway_reachable\"]}") == 0);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    assert(wan->state == NODE_WAITING);
+    expect_line_contains(watch, "\"gateway_reachable\": false");
+    save = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(save, "\"signals\": [\"gateway_reachable\"]", "\"carrier\"");
+    close(save);
+
+    assert(graph_set_signal(g, "wan", "gateway_reachable", true));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    assert(wan->state == NODE_ACTIVE);
+    expect(waiting, ok);
+    expect_line_contains(watch, "\"gateway_reachable\": true");
+
+    /* Removing intent preserves the observed value, not its readiness role. */
+    assert(config_replace_node_json(g, "{\"id\":\"wan\",\"type\":\"ethernet\","
+           "\"enabled\":true,\"auto\":false}") == 0);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"gateway_reachable\": true");
+    graph_set_signal(g, "wan", "gateway_reachable", false);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"gateway_reachable\": false");
+    assert(wan->state == NODE_ACTIVE);
+
+    /* Kernel signals remain implicit readiness requirements after REPLACE. */
+    observe_link(g, "wan", 2, 0, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    assert(wan->state == NODE_WAITING);
+    expect_line_contains(watch, "\"carrier\": false");
+    save = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(save, "\"signals\": []", "\"carrier\"");
+    close(save);
+    close(watch);
+    assert(reap_disconnected() == 1);
+    graph_destroy(g);
+
+    /* Auto-generated AP requirements are not configuration intent. */
+    g = graph_create();
+    assert(g && graph_prepare(g) == 0 && config_add_node_json(g, "{\"id\":\"br-lan\",\"type\":\"bridge\"}") == 0);
+    assert(config_add_node_json(g, "{\"id\":\"wlan0\",\"type\":\"wifi\","
+           "\"master\":\"br-lan\",\"enabled\":true}") == 0);
+    struct node *wlan = graph_find_node(g, "wlan0");
+    assert(wlan && wlan->signals && !strcmp(wlan->signals->name, "ap_mode") &&
+           wlan->signals->required && !wlan->signals->configured);
+    save = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(save, "\"signals\": []", "\"ap_mode\"");
+    close(save);
+    graph_destroy(g);
+    puts("signal intent and observation: OK");
+}
+
 static void test_runtime_nodes(void)
 {
     struct graph *g = graph_create();
@@ -1087,6 +1171,7 @@ static void test_runtime_replace(void)
     graph_evaluate(g);
     assert(wan->activated && vlan->activated);
     assert(graph_add_signal(g, vlan->id, "unobserved") == 0);
+    assert(graph_add_signal(g, vlan->id, "ready") == 0);
     graph_set_signal(g, vlan->id, "ready", false);
     graph_evaluate(g);
     assert(vlan->state == NODE_WAITING);
@@ -1556,6 +1641,7 @@ int main(void)
     test_wait_conditions();
     test_address_observation();
     test_route_observation();
+    test_signal_intent();
     reap_disconnected();
     test_runtime_nodes();
     test_runtime_replace();
