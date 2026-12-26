@@ -359,7 +359,7 @@ static void test_graph(void)
         "{\"dst\":\"198.51.100.0/24\"},"
         "{\"dst\":\"default\",\"via\":\"fe80::1\"},"
         "{\"dst\":\"2001:db8:8::/64\",\"metric\":4294967295}]},"
-        "{\"id\":\"ppp0\",\"type\":\"link\",\"enabled\":true,\"auto\":true,"
+        "{\"id\":\"ppp0\",\"type\":\"ppp\",\"enabled\":true,\"auto\":true,"
         "\"routes\":[{\"dst\":\"192.0.2.0/24\"}]},"
         "{\"id\":\"passive\",\"type\":\"ethernet\",\"enabled\":true,"
         "\"routes\":[{\"dst\":\"::/0\"}]},"
@@ -399,7 +399,7 @@ static void test_graph(void)
 
     observe_link(g, "ppp0", 9, 0, 0, AF_UNSPEC, RTM_NEWLINK);
     graph_evaluate(g);
-    assert(routes[9] == 1 && graph_find_node(g, "ppp0")->activated);
+    assert(routes[9] == 1 && !up[9] && graph_find_node(g, "ppp0")->activated);
     observe_link(g, "wan", 2, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP, AF_UNSPEC, RTM_NEWLINK);
     graph_evaluate(g);
     observe_link(g, "wan", 2, 0, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
@@ -409,7 +409,7 @@ static void test_graph(void)
     graph_evaluate(g);
     observe_link(g, "ppp0", 9, 0, 0, AF_UNSPEC, RTM_NEWLINK);
     graph_evaluate(g);
-    assert(routes[9] == 2);
+    assert(routes[9] == 2 && !up[9]);
 
     char path[] = "/tmp/lnmgr-saved-routes-XXXXXX";
     int fd = mkstemp(path);
@@ -430,20 +430,20 @@ static void test_graph(void)
 
     /* A passive replacement is graph-only and does not change kernel routes. */
     unsigned int before = routes[9];
-    assert(config_replace_node_json(g, "{\"id\":\"ppp0\",\"type\":\"link\","
+    assert(config_replace_node_json(g, "{\"id\":\"ppp0\",\"type\":\"ppp\","
           "\"enabled\":true,\"auto\":false,\"routes\":[{\"dst\":\"::/0\"}]}") == 0);
     graph_evaluate(g);
     assert(routes[9] == before && !graph_find_node(g, "ppp0")->activated);
 
     /* A new explicit active intent adds only the new requested route. */
-    assert(config_replace_node_json(g, "{\"id\":\"ppp0\",\"type\":\"link\","
+    assert(config_replace_node_json(g, "{\"id\":\"ppp0\",\"type\":\"ppp\","
           "\"enabled\":true,\"auto\":true,\"routes\":[{\"dst\":\"::/0\"}]}") == 0);
     graph_evaluate(g);
     assert(routes[9] == before + 1 && graph_find_node(g, "ppp0")->activated);
     assert(graph_del_node(g, "ppp0") == 0);
     graph_evaluate(g);
     assert(routes[9] == before + 1);
-    assert(config_add_node_json(g, "{\"id\":\"ppp0\",\"type\":\"link\","
+    assert(config_add_node_json(g, "{\"id\":\"ppp0\",\"type\":\"ppp\","
           "\"enabled\":true,\"auto\":false,\"routes\":[{\"dst\":\"::/0\"}]}") == 0);
     graph_evaluate(g);
     assert(routes[9] == before + 1);

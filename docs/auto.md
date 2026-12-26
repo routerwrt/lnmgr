@@ -43,7 +43,10 @@ correctly for routers, hot-plug devices, and long-running systems.
 
 Auto-up only applies to nodes that are currently **present**.
 
-Externally provided physical devices must exist in the kernel first.
+Externally provided physical devices, generic `netdev` nodes and
+`ppp` nodes must exist in the kernel first. For the latter two, auto
+permits configured static address/route actions only, not netdevice
+creation or administrative link-up.
 Configured bridges and VLANs are eligible for materialization before
 their netdevices exist.
 

@@ -227,7 +227,7 @@ static void test_passive(void)
     assert(f);
     fputs("{\"version\":1,\"nodes\":["
           "{\"id\":\"eth0\",\"type\":\"ethernet\",\"enabled\":true},"
-          "{\"id\":\"ppp0\",\"type\":\"link\",\"enabled\":true,\"auto\":false}]}", f);
+          "{\"id\":\"ppp0\",\"type\":\"ppp\",\"enabled\":true,\"auto\":false}]}", f);
     assert(fclose(f) == 0);
 
     struct graph *g = graph_create();
@@ -293,7 +293,7 @@ static void test_passive(void)
     expect_line_contains(watch, ready);
     expect(wait_eth, ok);
 
-    /* An externally created generic netdevice can be monitored identically. */
+    /* An externally created PPP netdevice can be monitored identically. */
     observe_link(g, "ppp0", 12, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
                  AF_UNSPEC, RTM_NEWLINK);
     graph_evaluate(g);
@@ -774,6 +774,104 @@ static bool observe_route(struct graph *g, unsigned int type, int family,
         msg.nh.nlmsg_len = NLMSG_ALIGN(msg.nh.nlmsg_len) + RTA_ALIGN(a->rta_len);
     }
     return signal_route_apply(g, &msg.nh, snapshot);
+}
+
+static void test_external_netdevs(void)
+{
+    struct graph *g = graph_create();
+    assert(g && config_load_file(g, "examples/external_netdevs.json") == 0 &&
+           graph_prepare(g) == 0);
+    graph_init_presence(g);
+    struct node *generic = graph_find_node(g, "usb-eth");
+    struct node *ppp = graph_find_node(g, "ppp0");
+    assert(generic && generic->kind == KIND_LINK_GENERIC && !generic->actions);
+    assert(ppp && ppp->kind == KIND_LINK_PPP && !ppp->actions);
+    assert(!generic->present && !ppp->present);
+
+    /* A legacy name is still accepted; SAVE uses the canonical name. */
+    assert(node_kind_lookup_name("link") == node_kind_lookup_name("netdev"));
+    int save = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_contains(save, "\"type\": \"netdev\"");
+    close(save);
+    save = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_contains(save, "\"type\": \"ppp\"");
+    close(save);
+
+    /* Even opt-in activation waits for actual presence, at startup and
+     * after ADD/REPLACE. No materialization or link-up action exists. */
+    assert(config_add_node_json(g, "{\"id\":\"late\",\"type\":\"netdev\","
+           "\"enabled\":true,\"auto\":true}") == 0);
+    struct node *late = graph_find_node(g, "late");
+    assert(late && !late->present && !late->actions);
+    graph_evaluate(g);
+    assert(!late->activated && late->state == NODE_WAITING);
+    assert(config_replace_node_json(g, "{\"id\":\"ppp0\",\"type\":\"ppp\","
+           "\"enabled\":true,\"auto\":true}") == 0);
+    graph_evaluate(g);
+    assert(!ppp->present && !ppp->activated);
+    assert(config_replace_node_json(g, "{\"id\":\"ppp0\",\"type\":\"ppp\","
+           "\"enabled\":true,\"auto\":false}") == 0);
+
+    const unsigned int flags = IFF_UP | IFF_LOWER_UP | IFF_RUNNING;
+    struct node *nodes[] = {generic, ppp};
+    for (unsigned int i = 0; i < ARRAY_SIZE(nodes); i++) {
+        struct node *n = nodes[i];
+        unsigned int index = 20 + i;
+        char cmd[128];
+        snprintf(cmd, sizeof(cmd), "SUBSCRIBE %s\n", n->id);
+        int watch = request(g, cmd, SOCKET_KEEP);
+        expect_line_contains(watch, "\"present\": false");
+        snprintf(cmd, sizeof(cmd), "WAIT %s present\n", n->id);
+        int present = request(g, cmd, SOCKET_KEEP);
+        snprintf(cmd, sizeof(cmd), "WAIT %s up\n", n->id);
+        int up = request(g, cmd, SOCKET_KEEP);
+        snprintf(cmd, sizeof(cmd), "WAIT %s ipv4\n", n->id);
+        int ipv4 = request(g, cmd, SOCKET_KEEP);
+        snprintf(cmd, sizeof(cmd), "WAIT %s default4\n", n->id);
+        int def4 = request(g, cmd, SOCKET_KEEP);
+        observe_link(g, n->id, index, 0, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
+        graph_evaluate(g);
+        socket_notify_subscribers(g, true);
+        expect(present, ok);
+        expect_line_contains(watch, "\"state\": \"waiting\"");
+        expect_pending(up);
+        observe_link(g, n->id, index, 0, flags, AF_UNSPEC, RTM_NEWLINK);
+        graph_evaluate(g);
+        socket_notify_subscribers(g, true);
+        expect(up, ok);
+        expect_line_contains(watch, "\"activated\": false");
+        expect_pending(ipv4);
+        expect_pending(def4);
+        signal_address_dump_begin(g);
+        assert(observe_address(g, index, RTM_NEWADDR, AF_INET, "192.0.2.2", 32,
+                               RT_SCOPE_UNIVERSE, 0, NULL));
+        signal_address_dump_end(g, true);
+        socket_notify_subscribers(g, true);
+        expect(ipv4, ok);
+        expect_line_contains(watch, "\"192.0.2.2/32\"");
+        signal_route_dump_begin(g);
+        assert(observe_route(g, RTM_NEWROUTE, AF_INET, index, "0.0.0.0/0", NULL,
+                             RT_TABLE_MAIN, 100, true));
+        assert(signal_route_dump_end(g, true));
+        socket_notify_subscribers(g, true);
+        expect(def4, ok);
+        expect_line_contains(watch, "\"default4\": true");
+        observe_link(g, n->id, index, 0, 0, AF_UNSPEC, RTM_DELLINK);
+        graph_evaluate(g);
+        socket_notify_subscribers(g, true);
+        expect_line_contains(watch, "\"present\": false");
+        assert(!n->activated && !n->present && !n->observed_addresses &&
+               !n->observed_routes);
+        observe_link(g, n->id, index + 10, 0, flags, AF_UNSPEC, RTM_NEWLINK);
+        graph_evaluate(g);
+        socket_notify_subscribers(g, true);
+        expect_line_contains(watch, "\"activated\": false");
+        assert(n->state == NODE_ACTIVE && !n->activated);
+        close(watch);
+        assert(reap_disconnected() == 1);
+    }
+    graph_destroy(g);
+    puts("external netdev and PPP observation: OK");
 }
 
 static void test_route_observation(void)
@@ -1802,6 +1900,7 @@ int main(void)
     test_wait_conditions();
     test_address_observation();
     test_route_observation();
+    test_external_netdevs();
     test_signal_intent();
     test_signal_protocol();
     reap_disconnected();

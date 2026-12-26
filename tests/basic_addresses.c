@@ -253,7 +253,7 @@ static void test_graph(void)
         "\"addresses\":[\"192.168.1.1/24\",\"192.168.2.1/24\",\"fd00:100::1/64\"]},"
         "{\"id\":\"br-lan.100\",\"type\":\"vlan\",\"enabled\":true,\"auto\":true,"
         "\"parent\":\"br-lan\",\"vid\":100,\"addresses\":[\"198.51.100.1/25\"]},"
-        "{\"id\":\"ppp0\",\"type\":\"link\",\"enabled\":true,\"auto\":true,"
+        "{\"id\":\"ppp0\",\"type\":\"ppp\",\"enabled\":true,\"auto\":true,"
         "\"addresses\":[\"2001:0db8::1/128\"]},"
         "{\"id\":\"lan2\",\"type\":\"ethernet\",\"enabled\":true,"
         "\"addresses\":[\"192.0.2.4/24\"]},"
@@ -298,7 +298,7 @@ static void test_graph(void)
     /* Observe an external link appearing: address assignment, no carrier needed. */
     observe_link(g, "ppp0", 9, 0, 0, AF_UNSPEC, RTM_NEWLINK);
     graph_evaluate(g);
-    assert(calls[9] == 1 && graph_find_node(g, "ppp0")->activated);
+    assert(calls[9] == 1 && !up[9] && graph_find_node(g, "ppp0")->activated);
 
     observe_link(g, "wan", 2, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP, AF_UNSPEC, RTM_NEWLINK);
     graph_evaluate(g);
@@ -317,7 +317,7 @@ static void test_graph(void)
     assert(calls[9] == 1);
     observe_link(g, "ppp0", 9, 0, 0, AF_UNSPEC, RTM_NEWLINK);
     graph_evaluate(g);
-    assert(calls[9] == 2);
+    assert(calls[9] == 2 && !up[9]);
 
     /* A deleted virtual device is not automatically recreated. Reappearance
      * re-arms its address intent. */

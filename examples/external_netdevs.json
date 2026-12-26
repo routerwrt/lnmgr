@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "usb-eth",
+      "type": "netdev",
+      "enabled": true,
+      "auto": false
+    },
+    {
+      "id": "ppp0",
+      "type": "ppp",
+      "enabled": true,
+      "auto": false
+    }
+  ]
+}

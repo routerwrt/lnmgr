@@ -9,7 +9,8 @@
 /* authoritative table */
 static const struct node_kind_desc kind_table[] = {
     /* ---------------- LINK ---------------- */
-    { KIND_LINK_GENERIC,   "link",       NODE_LINK, 0 },
+    { KIND_LINK_GENERIC,   "netdev",     NODE_LINK, NKF_EXTERNAL },
+    { KIND_LINK_PPP,       "ppp",        NODE_LINK, NKF_EXTERNAL | NKF_PRODUCES_L3 },
     { KIND_LINK_LOOPBACK,  "loopback",   NODE_LINK, 0 },
     { KIND_LINK_ETHERNET,  "ethernet",   NODE_LINK, NKF_PHYSICAL | NKF_PRODUCES_L2 },
     { KIND_LINK_WIFI,      "wifi",       NODE_LINK, NKF_PHYSICAL | NKF_PRODUCES_L2 },
@@ -61,6 +62,10 @@ const struct node_kind_desc *node_kind_lookup_name(const char *name)
 {
     if (!name)
         return NULL;
+
+    /* The original generic name remains readable; SAVE uses netdev. */
+    if (!strcmp(name, "link"))
+        return node_kind_lookup(KIND_LINK_GENERIC);
 
     for (size_t i = 0; i < KIND_TABLE_LEN; i++) {
         if (strcmp(kind_table[i].name, name) == 0)

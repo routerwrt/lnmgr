@@ -32,6 +32,7 @@ typedef enum {
     KIND_LINK_VTI,
     KIND_LINK_XFRM,
     KIND_LINK_VLAN,
+    KIND_LINK_PPP,
 
     /* L2 */
     KIND_L2_BRIDGE,
@@ -65,6 +66,7 @@ typedef enum {
 #define NKF_PRODUCES_L2 (1U << 3)
 #define NKF_PRODUCES_L3 (1U << 4)
 #define NKF_PHYSICAL    (1U << 5)
+#define NKF_EXTERNAL    (1U << 6) /* created/administered outside lnmgr */
 
 enum node_kind_flags {
     KF_NONE            = 0,

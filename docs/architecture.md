@@ -75,6 +75,28 @@ They must never cause administrative state changes.
 
 If these boundaries blur, bugs follow.
 
+## Externally created netdevices
+
+Type `netdev` observes any existing kernel netdevice by its configured
+interface name, without requiring a type-specific driver or protocol
+implementation. The old type name `link` is accepted as an alias; SAVE
+writes `netdev`. Type `ppp` uses the same lifecycle and observation
+mechanism for PPP interfaces. It does not negotiate PPP, create devices,
+or start pppd. Neither type asserts the actual kernel link kind.
+
+Typically these nodes use `enabled: true, auto: false`. Presence,
+administrative state, carrier, addresses, routes, actual master and
+custom signals work through the existing observation and WAIT/WATCH
+interfaces. Deletion clears the old kernel observations; reappearance
+starts a new lifecycle, even if the interface name is reused.
+
+An explicit `auto: true` permits configured static address and route
+actions once the external interface appears, but does not bring it up
+administratively or create it. The producer owns its administrative
+state. Use a typed L2 node for configured bridge or VLAN-parent intent;
+the generic type does not promise Ethernet capability. See
+`examples/external_netdevs.json`.
+
 ## VLAN interfaces
 
 A node of type `vlan` specifies a configured lower-link `parent` and

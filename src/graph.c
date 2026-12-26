@@ -1039,7 +1039,7 @@ static int graph_prepare_candidate(struct graph *g, struct node *n)
         graph_validate_node_vlans(n))
         return -EINVAL;
 
-    if (!(node_kind_lookup(n->kind)->flags & NKF_PHYSICAL))
+    if (!(node_kind_lookup(n->kind)->flags & (NKF_PHYSICAL | NKF_EXTERNAL)))
         n->present = true;
     return 0;
 }
@@ -1188,7 +1188,7 @@ void graph_init_presence(struct graph *g)
         const struct node_kind_desc *kd =
             node_kind_lookup(n->kind);
 
-        if (!(kd->flags & NKF_PHYSICAL)) {
+        if (!(kd->flags & (NKF_PHYSICAL | NKF_EXTERNAL))) {
             n->present = true;
         }
     }
@@ -1249,7 +1249,7 @@ int graph_prepare(struct graph *g)
         const struct node_kind_desc *kd =
             node_kind_lookup(n->kind);
 
-        if (!(kd->flags & NKF_PHYSICAL)) {
+        if (!(kd->flags & (NKF_PHYSICAL | NKF_EXTERNAL))) {
             DPRINTF("set present: %s\n", n->id);
             n->present = true;
         }
