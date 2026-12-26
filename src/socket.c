@@ -23,6 +23,7 @@
 #include "features/features_macipvlan.h"
 #include "features/features_tunnel.h"
 #include <linux/if_link.h>
+#include <linux/ip6_tunnel.h>
 #include "signal/signal_address.h"
 #include "signal/signal_route.h"
 
@@ -681,14 +682,19 @@ static bool json_emit_tunnel(int fd, const struct node *n)
                       node_kind_lookup(t->kind)->name))
         return false;
     const struct tunnel_attrs *a = &t->attrs;
+    const struct tunnel6_attrs *ip6 = &t->ip6;
+    bool ipv6 = feature_tunnel6_kind(t->kind);
 #define KNOWN(f) (t->mask & (1u << (f)))
-    char buf[INET_ADDRSTRLEN];
+    int family = ipv6 ? AF_INET6 : AF_INET;
+    char buf[INET6_ADDRSTRLEN];
     if (KNOWN(TUN_LOCAL) &&
-        (!inet_ntop(AF_INET, &a->local, buf, sizeof(buf)) ||
+        (!inet_ntop(family, ipv6 ? (const void *)ip6->local : (const void *)&a->local,
+                    buf, sizeof(buf)) ||
          !fd_printf_nb(fd, ", \"local\": \"%s\"", buf)))
         return false;
     if (KNOWN(TUN_REMOTE) &&
-        (!inet_ntop(AF_INET, &a->remote, buf, sizeof(buf)) ||
+        (!inet_ntop(family, ipv6 ? (const void *)ip6->remote : (const void *)&a->remote,
+                    buf, sizeof(buf)) ||
          !fd_printf_nb(fd, ", \"remote\": \"%s\"", buf)))
         return false;
     if (KNOWN(TUN_DEV) && t->dev_ifindex) {
@@ -697,17 +703,57 @@ static bool json_emit_tunnel(int fd, const struct node *n)
     } else if (!fd_printf_nb(fd, ", \"dev_ifindex\": null")) {
         return false;
     }
-    if (KNOWN(TUN_TTL) &&
-        !(a->ttl ? fd_printf_nb(fd, ", \"ttl\": %u", (unsigned int)a->ttl) :
-                    fd_printf_nb(fd, ", \"ttl\": \"inherit\"")))
-        return false;
-    if (KNOWN(TUN_TOS) &&
-        !(a->tos == 1 ? fd_printf_nb(fd, ", \"tos\": \"inherit\"") :
-                       fd_printf_nb(fd, ", \"tos\": %u", (unsigned int)a->tos)))
-        return false;
-    if (KNOWN(TUN_PMTUDISC) &&
-        !fd_printf_nb(fd, ", \"pmtudisc\": %s", a->pmtudisc ? "true" : "false"))
-        return false;
+    if (ipv6) {
+        if (KNOWN(TUN_TTL) &&
+            !(ip6->hoplimit ? fd_printf_nb(fd, ", \"hoplimit\": %u", (unsigned int)ip6->hoplimit) :
+                              fd_printf_nb(fd, ", \"hoplimit\": \"inherit\"")))
+            return false;
+        /* Inheritance flags are required to distinguish fixed from inherited
+         * values. Do not invent a default from a partial report. */
+        if (KNOWN(TUN_FLAGS)) {
+            if (ip6->flags & IP6_TNL_F_USE_ORIG_TCLASS) {
+                if (!fd_printf_nb(fd, ", \"tclass\": \"inherit\""))
+                    return false;
+            } else if (KNOWN(TUN_FLOWINFO) &&
+                       !fd_printf_nb(fd, ", \"tclass\": %u", (ip6->flowinfo >> 20) & 0xffu))
+                return false;
+            if (ip6->flags & IP6_TNL_F_USE_ORIG_FLOWLABEL) {
+                if (!fd_printf_nb(fd, ", \"flowlabel\": \"inherit\""))
+                    return false;
+            } else if (KNOWN(TUN_FLOWINFO) &&
+                       !fd_printf_nb(fd, ", \"flowlabel\": %u", ip6->flowinfo & 0xfffffu))
+                return false;
+            if (ip6->flags & IP6_TNL_F_IGN_ENCAP_LIMIT) {
+                if (!fd_printf_nb(fd, ", \"encaplimit\": \"none\""))
+                    return false;
+            } else if (KNOWN(TUN_ENCAPLIMIT) &&
+                       !fd_printf_nb(fd, ", \"encaplimit\": %u", (unsigned int)ip6->encaplimit))
+                return false;
+            if ((ip6->flags & ~(IP6_TNL_F_USE_ORIG_TCLASS |
+                                IP6_TNL_F_USE_ORIG_FLOWLABEL | IP6_TNL_F_IGN_ENCAP_LIMIT)) &&
+                !fd_printf_nb(fd, ", \"flags\": %u", ip6->flags))
+                return false;
+        }
+        if (KNOWN(TUN_PROTO)) {
+            const char *mode = t->proto == IPPROTO_IPIP ? "ipip6" :
+                               t->proto == IPPROTO_IPV6 ? "ip6ip6" :
+                               t->proto == 0 ? "any" : NULL;
+            if (mode && !fd_printf_nb(fd, ", \"mode\": \"%s\"", mode))
+                return false;
+        }
+    } else {
+        if (KNOWN(TUN_TTL) &&
+            !(a->ttl ? fd_printf_nb(fd, ", \"ttl\": %u", (unsigned int)a->ttl) :
+                        fd_printf_nb(fd, ", \"ttl\": \"inherit\"")))
+            return false;
+        if (KNOWN(TUN_TOS) &&
+            !(a->tos == 1 ? fd_printf_nb(fd, ", \"tos\": \"inherit\"") :
+                           fd_printf_nb(fd, ", \"tos\": %u", (unsigned int)a->tos)))
+            return false;
+        if (KNOWN(TUN_PMTUDISC) &&
+            !fd_printf_nb(fd, ", \"pmtudisc\": %s", a->pmtudisc ? "true" : "false"))
+            return false;
+    }
     if (KNOWN(TUN_PROTO) &&
         !fd_printf_nb(fd, ", \"proto\": %u", (unsigned int)t->proto))
         return false;

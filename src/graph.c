@@ -647,7 +647,13 @@ bool graph_observe_tunnel(struct node *n, const struct tunnel_observation *obs)
             old->attrs.ttl == a->ttl && old->attrs.tos == a->tos &&
             old->attrs.pmtudisc == a->pmtudisc && old->attrs.iflags == a->iflags &&
             old->attrs.oflags == a->oflags && old->attrs.ikey == a->ikey &&
-            old->attrs.okey == a->okey)
+            old->attrs.okey == a->okey &&
+            !memcmp(old->ip6.local, obs->ip6.local, sizeof(obs->ip6.local)) &&
+            !memcmp(old->ip6.remote, obs->ip6.remote, sizeof(obs->ip6.remote)) &&
+            old->ip6.hoplimit == obs->ip6.hoplimit &&
+            old->ip6.encaplimit == obs->ip6.encaplimit &&
+            old->ip6.flowinfo == obs->ip6.flowinfo &&
+            old->ip6.flags == obs->ip6.flags)
             return false;
         if (!old) {
             old = malloc(sizeof(*old));

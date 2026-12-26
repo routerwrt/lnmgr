@@ -27,6 +27,7 @@
 #include "kernel/kernel_macipvlan.h"
 #include "kernel/kernel_tunnel.h"
 #include <linux/if_tunnel.h>
+#include <linux/ip6_tunnel.h>
 
 /* Deterministically exercise the kernel credential gate, even when the
  * tests run without privileges. The normal case still uses SO_PEERCRED. */
@@ -869,15 +870,27 @@ static bool observe_tunnel(struct graph *g, const char *name, uint32_t index,
     struct rtattr *info = bond_test_attr(nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
     bond_test_attr(nh, IFLA_INFO_KIND, kind, strlen(kind) + 1);
     struct rtattr *data = bond_test_attr(nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
-    bool gre = !strcmp(kind, "gre") || !strcmp(kind, "gretap");
+    bool ipv6 = !strncmp(kind, "ip6", 3);
+    bool gre = !strcmp(kind, "gre") || !strcmp(kind, "gretap") ||
+               !strcmp(kind, "ip6gre") || !strcmp(kind, "ip6gretap");
 #define ATTR(f, g, i, v) do { if (t->mask & (1u << TUN_##f)) \
     bond_test_attr(nh, gre ? IFLA_GRE_##g : IFLA_IPTUN_##i, &(v), sizeof(v)); } while (0)
     ATTR(DEV, LINK, LINK, t->dev_ifindex);
-    ATTR(LOCAL, LOCAL, LOCAL, t->attrs.local);
-    ATTR(REMOTE, REMOTE, REMOTE, t->attrs.remote);
-    ATTR(TTL, TTL, TTL, t->attrs.ttl);
-    ATTR(TOS, TOS, TOS, t->attrs.tos);
-    ATTR(PMTUDISC, PMTUDISC, PMTUDISC, t->attrs.pmtudisc);
+    if (ipv6) {
+        uint32_t flowinfo = htonl(t->ip6.flowinfo);
+        ATTR(LOCAL, LOCAL, LOCAL, t->ip6.local);
+        ATTR(REMOTE, REMOTE, REMOTE, t->ip6.remote);
+        ATTR(TTL, TTL, TTL, t->ip6.hoplimit);
+        ATTR(ENCAPLIMIT, ENCAP_LIMIT, ENCAP_LIMIT, t->ip6.encaplimit);
+        ATTR(FLOWINFO, FLOWINFO, FLOWINFO, flowinfo);
+        ATTR(FLAGS, FLAGS, FLAGS, t->ip6.flags);
+    } else {
+        ATTR(LOCAL, LOCAL, LOCAL, t->attrs.local);
+        ATTR(REMOTE, REMOTE, REMOTE, t->attrs.remote);
+        ATTR(TTL, TTL, TTL, t->attrs.ttl);
+        ATTR(TOS, TOS, TOS, t->attrs.tos);
+        ATTR(PMTUDISC, PMTUDISC, PMTUDISC, t->attrs.pmtudisc);
+    }
     if (gre) {
         uint16_t iflags = htons(t->attrs.iflags), oflags = htons(t->attrs.oflags);
         uint32_t ikey = htonl(t->attrs.ikey), okey = htonl(t->attrs.okey);
@@ -1024,6 +1037,130 @@ static void test_tunnel_observation(void)
     reap_disconnected();
     graph_destroy(g);
     puts("tunnel observation and watch: OK");
+}
+
+static void test_tunnel6_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"id\":\"gre6\",\"type\":\"ip6gre\","
+           "\"enabled\":true,\"auto\":false,\"tunnel\":{\"remote\":\"fd00:60::20\","
+           "\"hoplimit\":64,\"tclass\":46,\"flowlabel\":74565,\"encaplimit\":4,\"key\":100}}"));
+    assert(!config_add_node_json(g, "{\"id\":\"tap6\",\"type\":\"ip6gretap\",\"auto\":false,\"enabled\":true}"));
+    assert(!config_add_node_json(g, "{\"id\":\"tnl6\",\"type\":\"netdev\",\"auto\":false,\"enabled\":true}"));
+    static const char *const names[] = {"gre6", "tap6", "tnl6"};
+    static const char *const kinds[] = {"ip6gre", "ip6gretap", "ip6tnl"};
+    const uint16_t common = (1u << TUN_DEV) | (1u << TUN_LOCAL) | (1u << TUN_REMOTE) |
+                            (1u << TUN_TTL) | (1u << TUN_ENCAPLIMIT) |
+                            (1u << TUN_FLOWINFO) | (1u << TUN_FLAGS);
+    const uint16_t gre = (1u << TUN_IFLAGS) | (1u << TUN_OFLAGS) |
+                         (1u << TUN_IKEY) | (1u << TUN_OKEY);
+    int w[3];
+    struct tunnel_observation t = {
+        .mask = common | gre, .dev_ifindex = 5,
+        .attrs = { .iflags = TUN_GRE_KEY | TUN_GRE_CSUM,
+                   .oflags = TUN_GRE_KEY | TUN_GRE_SEQ,
+                   .ikey = 0, .okey = 0x12345678 },
+        .ip6 = { .hoplimit = 64, .encaplimit = 4,
+                 .flowinfo = (46u << 20) | 74565u, .flags = 0x30000u }
+    };
+    assert(inet_pton(AF_INET6, "fd00:60::10", t.ip6.local) == 1);
+    assert(inet_pton(AF_INET6, "fd00:60::20", t.ip6.remote) == 1);
+    action_calls = 0;
+    for (unsigned int i = 0; i < ARRAY_SIZE(names); i++) {
+        struct node *n = graph_find_node(g, names[i]);
+        assert(n);
+        n->actions = &count_ops;
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "SUBSCRIBE %s\n", names[i]);
+        w[i] = request(g, cmd, SOCKET_KEEP);
+        expect_line_contains(w[i], i == 2 ? "\"type\": \"snapshot\"" : "\"tunnel\": null");
+        if (i == 1) {
+            t.ip6.hoplimit = 0;
+            t.ip6.flags |= IP6_TNL_F_USE_ORIG_TCLASS |
+                           IP6_TNL_F_USE_ORIG_FLOWLABEL | IP6_TNL_F_IGN_ENCAP_LIMIT;
+        } else if (i == 2) {
+            t.mask = common | (1u << TUN_PROTO);
+            t.ip6.flags = 0x30000u;
+            t.ip6.hoplimit = 32;
+            t.ip6.encaplimit = 0;
+            t.proto = IPPROTO_IPIP;
+        }
+        assert(observe_tunnel(g, names[i], i + 30, kinds[i], &t, false, false));
+        graph_evaluate(g);
+        socket_notify_subscribers(g, true);
+        expect_line_contains(w[i], i == 0 ?
+            "\"hoplimit\": 64, \"tclass\": 46, \"flowlabel\": 74565, \"encaplimit\": 4, \"ikey\": 0, \"icsum\": true, \"iseq\": false, \"okey\": 305419896" :
+            i == 1 ? "\"hoplimit\": \"inherit\", \"tclass\": \"inherit\", \"flowlabel\": \"inherit\", \"encaplimit\": \"none\"" :
+            "\"hoplimit\": 32, \"tclass\": 46, \"flowlabel\": 74565, \"encaplimit\": 0, \"mode\": \"ipip6\", \"proto\": 4");
+        assert(n->state == NODE_ACTIVE && !n->activated);
+        assert(!observe_tunnel(g, names[i], i + 30, kinds[i], &t, false, false));
+        socket_notify_subscribers(g, true);
+        expect_pending(w[i]);
+    }
+    int fd = request(g, "STATUS gre6\n", SOCKET_CLOSE);
+    expect_line_filtered(fd, "\"kind\": \"ip6gre\", \"local\": \"fd00:60::10\", \"remote\": \"fd00:60::20\", \"dev_ifindex\": 5", "\"ttl\"");
+    close(fd);
+    fd = request(g, "STATUS\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"kind\": \"ip6gretap\"");
+    close(fd);
+
+    t.proto = IPPROTO_IPV6;
+    assert(observe_tunnel(g, "tnl6", 32, "ip6tnl", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[2], "\"mode\": \"ip6ip6\", \"proto\": 41");
+    t.proto = 0;
+    assert(observe_tunnel(g, "tnl6", 32, "ip6tnl", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[2], "\"mode\": \"any\", \"proto\": 0");
+    t.ip6.flags ^= 0x70000u;
+    assert(!observe_tunnel(g, "tnl6", 32, "ip6tnl", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_pending(w[2]);
+
+    t.mask = common | gre;
+    t.ip6.flags = IP6_TNL_F_USE_ORIG_FLOWLABEL;
+    t.ip6.flowinfo = 16u << 20;
+    t.ip6.hoplimit = 32;
+    assert(inet_pton(AF_INET6, "fd00:60::30", t.ip6.remote) == 1);
+    assert(observe_tunnel(g, "gre6", 30, "ip6gre", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"remote\": \"fd00:60::30\", \"dev_ifindex\": 5, \"hoplimit\": 32, \"tclass\": 16, \"flowlabel\": \"inherit\", \"encaplimit\": 0");
+    assert(!observe_tunnel(g, "gre6", 30, "ip6gre", &t, false, true));
+    expect_pending(w[0]);
+    assert(observe_tunnel(g, "tap6", 31, "ip6gretap", &t, true, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[1], "\"dev_ifindex\": null, \"hoplimit\": 32");
+
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"remote\": \"fd00:60::20\", \"key\": 100, \"hoplimit\": 64, \"tclass\": 46, \"flowlabel\": 74565, \"encaplimit\": 4", "fd00:60::30");
+    close(fd);
+
+    /* A partial report cannot imply IPv6 inheritance or numeric defaults. */
+    t.mask = (1u << TUN_FLOWINFO) | (1u << TUN_ENCAPLIMIT);
+    assert(observe_tunnel(g, "gre6", 30, "ip6gre", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"tunnel\": { \"kind\": \"ip6gre\", \"dev_ifindex\": null }");
+    t.mask = 1u << TUN_FLAGS;
+    t.ip6.flags = IP6_TNL_F_IGN_ENCAP_LIMIT;
+    assert(observe_tunnel(g, "gre6", 30, "ip6gre", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"tunnel\": { \"kind\": \"ip6gre\", \"dev_ifindex\": null, \"encaplimit\": \"none\" }");
+    signal_netlink_invalidate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"tunnel\": null");
+    assert(observe_tunnel(g, "gre6", 30, "ip6gre", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"kind\": \"ip6gre\"");
+    assert(observe_link(g, "gre6", 30, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"tunnel\": null");
+    assert(!graph_find_node(g, "gre6")->tunnel_observed && !action_calls);
+    for (unsigned int i = 0; i < ARRAY_SIZE(w); i++)
+        close(w[i]);
+    reap_disconnected();
+    graph_destroy(g);
+    puts("IPv6 tunnel observation and watch: OK");
 }
 
 static void test_link_attribute_observation(void)
@@ -2568,6 +2705,7 @@ int main(void)
     test_bond_observation();
     test_macipvlan_observation();
     test_tunnel_observation();
+    test_tunnel6_observation();
     test_route_observation();
     test_vrf_observation();
     test_external_netdevs();

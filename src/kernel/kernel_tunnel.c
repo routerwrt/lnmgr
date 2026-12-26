@@ -4,6 +4,9 @@
 #include <linux/rtnetlink.h>
 #include <linux/if_tunnel.h>
 
+/* Internal kernel capability bits, not tunnel configuration. */
+#define TUN6_CAP_MASK 0x70000u
+
 #include "kernel/kernel_link.h"
 #include "kernel/kernel_virtual.h"
 #include "kernel/kernel_tunnel.h"
@@ -72,7 +75,8 @@ int kernel_tunnel_parse_linkinfo(const struct rtattr *info,
     const struct rtattr *type = nested(info, IFLA_INFO_KIND);
     const struct rtattr *data = nested(info, IFLA_INFO_DATA);
     static const node_kind_t kinds[] = {
-        KIND_LINK_GRE, KIND_LINK_GRETAP, KIND_LINK_IPIP, KIND_LINK_SIT
+        KIND_LINK_GRE, KIND_LINK_GRETAP, KIND_LINK_IPIP, KIND_LINK_SIT,
+        KIND_LINK_IP6GRE, KIND_LINK_IP6GRETAP, KIND_LINK_IP6TNL
     };
     for (size_t i = 0; i < ARRAY_SIZE(kinds); i++) {
         const char *name = node_kind_lookup(kinds[i])->name;
@@ -84,8 +88,12 @@ int kernel_tunnel_parse_linkinfo(const struct rtattr *info,
     if (!obs->kind || !data)
         return 0;
 
-    bool gre = obs->kind == KIND_LINK_GRE || obs->kind == KIND_LINK_GRETAP;
+    bool ipv6 = obs->kind == KIND_LINK_IP6GRE ||
+                obs->kind == KIND_LINK_IP6GRETAP || obs->kind == KIND_LINK_IP6TNL;
+    bool gre = obs->kind == KIND_LINK_GRE || obs->kind == KIND_LINK_GRETAP ||
+               obs->kind == KIND_LINK_IP6GRE || obs->kind == KIND_LINK_IP6GRETAP;
     struct tunnel_attrs *a = &obs->attrs;
+    struct tunnel6_attrs *ip6 = &obs->ip6;
     const struct {
         unsigned int type;
         size_t size;
@@ -93,11 +101,19 @@ int kernel_tunnel_parse_linkinfo(const struct rtattr *info,
     } fields[] = {
 #define ATTR(g, i, v) { gre ? IFLA_GRE_##g : IFLA_IPTUN_##i, sizeof(v), &(v) }
         [TUN_DEV] = ATTR(LINK, LINK, obs->dev_ifindex),
-        [TUN_LOCAL] = ATTR(LOCAL, LOCAL, a->local),
-        [TUN_REMOTE] = ATTR(REMOTE, REMOTE, a->remote),
-        [TUN_TTL] = ATTR(TTL, TTL, a->ttl),
+        [TUN_LOCAL] = {gre ? IFLA_GRE_LOCAL : IFLA_IPTUN_LOCAL,
+                       ipv6 ? sizeof(ip6->local) : sizeof(a->local),
+                       ipv6 ? (void *)ip6->local : (void *)&a->local},
+        [TUN_REMOTE] = {gre ? IFLA_GRE_REMOTE : IFLA_IPTUN_REMOTE,
+                        ipv6 ? sizeof(ip6->remote) : sizeof(a->remote),
+                        ipv6 ? (void *)ip6->remote : (void *)&a->remote},
+        [TUN_TTL] = {gre ? IFLA_GRE_TTL : IFLA_IPTUN_TTL, sizeof(uint8_t),
+                     ipv6 ? &ip6->hoplimit : &a->ttl},
         [TUN_TOS] = ATTR(TOS, TOS, a->tos),
         [TUN_PMTUDISC] = ATTR(PMTUDISC, PMTUDISC, a->pmtudisc),
+        [TUN_ENCAPLIMIT] = ATTR(ENCAP_LIMIT, ENCAP_LIMIT, ip6->encaplimit),
+        [TUN_FLOWINFO] = ATTR(FLOWINFO, FLOWINFO, ip6->flowinfo),
+        [TUN_FLAGS] = ATTR(FLAGS, FLAGS, ip6->flags),
 #undef ATTR
         [TUN_IFLAGS] = {IFLA_GRE_IFLAGS, sizeof(a->iflags), &a->iflags},
         [TUN_OFLAGS] = {IFLA_GRE_OFLAGS, sizeof(a->oflags), &a->oflags},
@@ -108,7 +124,10 @@ int kernel_tunnel_parse_linkinfo(const struct rtattr *info,
     int len = RTA_PAYLOAD(data);
     for (const struct rtattr *r = RTA_DATA(data); RTA_OK(r, len); r = RTA_NEXT(r, len)) {
         for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
-            if ((gre && i == TUN_PROTO) || (!gre && i >= TUN_IFLAGS && i <= TUN_OKEY))
+            if ((gre && i == TUN_PROTO) ||
+                (!gre && i >= TUN_IFLAGS && i <= TUN_OKEY) ||
+                (ipv6 && (i == TUN_TOS || i == TUN_PMTUDISC)) ||
+                (!ipv6 && i >= TUN_ENCAPLIMIT))
                 continue;
             if ((r->rta_type & NLA_TYPE_MASK) != fields[i].type)
                 continue;
@@ -125,6 +144,8 @@ int kernel_tunnel_parse_linkinfo(const struct rtattr *info,
     a->oflags = ntohs(a->oflags);
     a->ikey = ntohl(a->ikey);
     a->okey = ntohl(a->okey);
+    ip6->flowinfo = ntohl(ip6->flowinfo);
+    ip6->flags &= ~TUN6_CAP_MASK;
     return 0;
 }
 
@@ -169,7 +190,7 @@ static int create_or_adopt(const char *name, const char *type, bool gre,
                     return -EINVAL;
                 memcpy(&observed, RTA_DATA(a), sizeof(observed));
                 memcpy(&expected, f->value, sizeof(expected));
-                if ((observed & ~0x70000u) != expected)
+                if ((observed & ~TUN6_CAP_MASK) != expected)
                     return -EINVAL;
             } else if (!matches(a, f->value, f->size)) {
                 return -EINVAL;

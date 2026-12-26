@@ -535,6 +535,14 @@ an existing mismatched tunnel. SAVE preserves explicit intent.
 See `examples/basic_tunnels6.json` for IPv6 GRE, tagged IP6GRETAP
 bridge membership, and all three IP6TNL payload modes.
 As with IPv4 tunnels, no remote peer is required for activation;
-this does not verify connectivity. IPv6-specific observation is
-deferred to a separate change (existing generic link/address/route
-monitoring continues to work).
+this does not verify connectivity.
+
+STATUS and WATCH use the same event-driven observer as IPv4 tunnels.
+The observed `tunnel` object reports actual IPv6 endpoints, underlay
+ifindex, hoplimit, traffic class, flow label, encapsulation limit and
+directional GRE options. IP6TNL reports the named `mode` when recognized
+and the numeric `proto`. Numeric values are decimal, with "inherit"
+and "none" distinguished by the kernel's flags. Partial reports omit
+unknown fields, and kernel-derived capability flag changes do not
+generate tunnel attribute events. Observations never change SAVE
+or trigger activation, and require no extra polling.
