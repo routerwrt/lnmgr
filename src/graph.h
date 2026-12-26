@@ -178,6 +178,9 @@ bool graph_set_signal(struct graph *g,
                      const char *signal,
                      bool value);
 
+/* Withdraw a custom observation; retain any configured requirement. */
+bool graph_unset_signal(struct graph *g, const char *node_id, const char *signal);
+
 int graph_flush(struct graph *g);
 
 int graph_save_json(struct graph *g, int fd);

@@ -300,6 +300,32 @@ bool graph_set_signal(struct graph *g,
     return true;
 }
 
+bool graph_unset_signal(struct graph *g, const char *node_id, const char *signal)
+{
+    struct node *n = graph_find_node(g, node_id);
+    if (!n || !signal)
+        return false;
+
+    struct signal **pp = &n->signals;
+    while (*pp && strcmp((*pp)->name, signal))
+        pp = &(*pp)->next;
+    struct signal *s = *pp;
+    if (!s)
+        return false;
+
+    if (s->required) {
+        bool changed = s->observed;
+        s->observed = false;
+        s->value = false;
+        return changed;
+    }
+
+    *pp = s->next;
+    free((char *)s->name);
+    free(s);
+    return true;
+}
+
 int graph_flush(struct graph *g)
 {
     /* Disable everything first (deactivate where appropriate) */
@@ -528,7 +554,7 @@ static bool signals_met(struct node *n)
         return false;
 
     for (struct signal *s = n->signals; s; s = s->next) {
-        if (s->required && !s->value)
+        if (s->required && (!s->observed || !s->value))
             return false;
     }
     return true;
@@ -700,7 +726,7 @@ struct explain graph_explain_node(struct graph *g, const char *id)
         }
 
         for (struct signal *s = n->signals; s; s = s->next) {
-            if (s->required && !s->value) {
+            if (s->required && (!s->observed || !s->value)) {
                 e.type = EXPLAIN_SIGNAL;
                 e.detail = s->name;
                 return e;

@@ -10,7 +10,8 @@ current observations are distinct.
 - `running`: IFF_RUNNING
 - `ap_mode`: AP interface type (nl80211, currently Wi-Fi bridge ports)
 
-These do not need to be listed in configuration.
+These do not need to be listed in configuration. They are read-only
+for external producers: only the kernel observers may update them.
 
 ## Read-only observations
 
@@ -35,6 +36,30 @@ SAVE emits only names explicitly declared in configuration. Discovered
 link signals, AP-mode prerequisites and runtime custom signals do not
 become intent. REPLACE may add or remove a custom readiness requirement
 without losing its current observation.
+
+## Publishing a custom signal
+
+External monitors can publish a boolean observation without managing the
+link themselves:
+
+```sh
+lnmgr signal wan gateway_reachable true
+lnmgr signal wan gateway_reachable false
+lnmgr signal wan gateway_reachable unset
+lnmgr wait wan gateway_reachable
+lnmgr watch wan
+```
+
+Publishing requires the daemon's effective UID (normally root), checked
+using Unix socket peer credentials. Reading observations via STATUS,
+WATCH and WAIT remains available to other users. The kernel-derived
+signals and built-in WAIT predicate names are reserved even for root.
+Only `true`, `false` and `unset` are accepted. Unset withdraws the
+observation rather than reporting false. A runtime-only signal is
+removed from STATUS and WATCH; a configured requirement remains
+with value null (unknown) and readiness waits for a new true value.
+Repeated identical updates or unsets succeed without another event.
+Custom values are runtime observations, never persisted by SAVE.
 
 ## Future signal producers
 

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
 #include <signal.h>
@@ -17,6 +18,26 @@
 #include "protocol.h"
 #include "signal/signal_address.h"
 #include "signal/signal_route.h"
+
+/* Deterministically exercise the kernel credential gate, even when the
+ * tests run without privileges. The normal case still uses SO_PEERCRED. */
+static bool reject_peer;
+static bool fail_peer;
+int __real_getsockopt(int fd, int level, int option, void *value, socklen_t *len);
+int __wrap_getsockopt(int fd, int level, int option, void *value, socklen_t *len);
+int __wrap_getsockopt(int fd, int level, int option, void *value, socklen_t *len)
+{
+    if (level == SOL_SOCKET && option == SO_PEERCRED && fail_peer) {
+        errno = EACCES;
+        return -1;
+    }
+    int ret = __real_getsockopt(fd, level, option, value, len);
+    if (!ret && level == SOL_SOCKET && option == SO_PEERCRED && reject_peer) {
+        assert(*len == sizeof(struct ucred));
+        ((struct ucred *)value)->uid = geteuid() == 0 ? 1 : 0;
+    }
+    return ret;
+}
 
 static int epfd;
 
@@ -975,6 +996,146 @@ static void test_signal_intent(void)
     puts("signal intent and observation: OK");
 }
 
+static void test_signal_protocol(void)
+{
+    struct graph *g = graph_create();
+    assert(g && graph_prepare(g) == 0);
+    assert(config_add_node_json(g, "{\"id\":\"wan\",\"type\":\"ethernet\","
+           "\"enabled\":true,\"auto\":false}") == 0);
+    struct node *wan = graph_find_node(g, "wan");
+    observe_link(g, "wan", 2, 0, IFF_UP | IFF_LOWER_UP | IFF_RUNNING,
+                 AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(wan->state == NODE_ACTIVE && !wan->activated);
+
+    reject_peer = true;
+    int watch = request(g, "SUBSCRIBE wan\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"carrier\": true");
+    int waiting = request(g, "WAIT wan gateway_reachable\n", SOCKET_KEEP);
+    expect(request(g, "SIGNAL wan gateway_reachable true\n", SOCKET_CLOSE),
+           "{ \"error\": \"permission denied\" }\n");
+    expect(request(g, "SIGNAL missing gateway_reachable true\n", SOCKET_CLOSE),
+           "{ \"error\": \"permission denied\" }\n");
+    expect(request(g, "SIGNAL wan gateway_reachable unset\n", SOCKET_CLOSE),
+           "{ \"error\": \"permission denied\" }\n");
+    expect_pending(waiting);
+    expect_pending(watch);
+    int status = request(g, "STATUS wan\n", SOCKET_CLOSE);
+    expect_line_filtered(status, "\"carrier\": true", "gateway_reachable");
+    close(status);
+    int save = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(save, "\"signals\": []", "gateway_reachable");
+    close(save);
+    expect(request(g, "WAIT wan carrier\n", SOCKET_CLOSE), ok);
+
+    reject_peer = false;
+    fail_peer = true;
+    expect(request(g, "SIGNAL wan gateway_reachable true\n", SOCKET_CLOSE),
+           "{ \"error\": \"permission denied\" }\n");
+    fail_peer = false;
+
+    const char *reserved[] = {
+        "running", "admin_up", "carrier", "ap_mode",
+        "ipv4", "ipv6", "default4", "default6", "present", "up", "routes_changed"
+    };
+    for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
+        char cmd[128];
+        snprintf(cmd, sizeof(cmd), "SIGNAL wan %s unset\n", reserved[i]);
+        expect(request(g, cmd, SOCKET_CLOSE), "{ \"error\": \"read-only signal\" }\n");
+    }
+
+    const char *bad_syntax[] = {
+        "SIGNAL\n", "SIGNAL wan\n", "SIGNAL wan custom\n",
+        "SIGNAL wan custom true extra\n", "SIGNAL wan bad\"name true\n",
+        "SIGNAL wan bad\\name true\n",
+        "SIGNAL wan aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa true\n"
+    };
+    for (size_t i = 0; i < sizeof(bad_syntax) / sizeof(bad_syntax[0]); i++)
+        expect(request(g, bad_syntax[i], SOCKET_CLOSE), "{ \"error\": \"invalid syntax\" }\n");
+    const char *bad_values[] = {"0", "1", "2", "-1", "+1", "01", "truejunk", "TRUE", "null"};
+    for (size_t i = 0; i < sizeof(bad_values) / sizeof(bad_values[0]); i++) {
+        char cmd[128];
+        snprintf(cmd, sizeof(cmd), "SIGNAL wan custom %s\n", bad_values[i]);
+        expect(request(g, cmd, SOCKET_CLOSE), "{ \"error\": \"invalid value\" }\n");
+    }
+    expect(request(g, "SIGNAL missing custom true\n", SOCKET_CLOSE),
+           "{ \"error\": \"unknown node\" }\n");
+    expect_pending(waiting);
+    expect_pending(watch);
+
+    expect(request(g, "SIGNAL wan gateway_reachable false\n", SOCKET_CLOSE),
+           "{ \"type\": \"signal\", \"node\": \"wan\", \"signal\": \"gateway_reachable\", \"value\": false, \"changed\": true }\n");
+    expect_line_contains(watch, "\"gateway_reachable\": false");
+    expect_pending(waiting);
+    expect(request(g, "SIGNAL wan gateway_reachable true\n", SOCKET_CLOSE),
+           "{ \"type\": \"signal\", \"node\": \"wan\", \"signal\": \"gateway_reachable\", \"value\": true, \"changed\": true }\n");
+    expect(waiting, ok);
+    expect_line_contains(watch, "\"gateway_reachable\": true");
+    expect(request(g, "SIGNAL wan gateway_reachable true\n", SOCKET_CLOSE),
+           "{ \"type\": \"signal\", \"node\": \"wan\", \"signal\": \"gateway_reachable\", \"value\": true, \"changed\": false }\n");
+    expect_pending(watch);
+
+    expect(request(g, "SIGNAL wan gateway_reachable unset\n", SOCKET_CLOSE),
+           "{ \"type\": \"signal\", \"node\": \"wan\", \"signal\": \"gateway_reachable\", \"value\": null, \"changed\": true }\n");
+    expect_line_filtered(watch, "\"state\": \"up\"", "gateway_reachable");
+    status = request(g, "STATUS wan\n", SOCKET_CLOSE);
+    expect_line_filtered(status, "\"state\": \"up\"", "gateway_reachable");
+    close(status);
+    waiting = request(g, "WAIT wan gateway_reachable\n", SOCKET_KEEP);
+    expect(request(g, "SIGNAL wan gateway_reachable unset\n", SOCKET_CLOSE),
+           "{ \"type\": \"signal\", \"node\": \"wan\", \"signal\": \"gateway_reachable\", \"value\": null, \"changed\": false }\n");
+    expect_pending(watch);
+    expect_pending(waiting);
+
+    /* Re-publishing the previous value must emit an event, not hit a
+     * stale subscriber cache entry. */
+    expect(request(g, "SIGNAL wan gateway_reachable true\n", SOCKET_CLOSE),
+           "{ \"type\": \"signal\", \"node\": \"wan\", \"signal\": \"gateway_reachable\", \"value\": true, \"changed\": true }\n");
+    expect_line_contains(watch, "\"gateway_reachable\": true");
+    expect(waiting, ok);
+    assert(wan->state == NODE_ACTIVE && !wan->activated);
+
+    /* A configured requirement survives withdrawal and blocks readiness. */
+    assert(config_replace_node_json(g, "{\"id\":\"wan\",\"type\":\"ethernet\","
+           "\"enabled\":true,\"auto\":false,\"signals\":[\"gateway_reachable\"]}") == 0);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"gateway_reachable\": true");
+    expect(request(g, "SIGNAL wan gateway_reachable unset\n", SOCKET_CLOSE),
+           "{ \"type\": \"signal\", \"node\": \"wan\", \"signal\": \"gateway_reachable\", \"value\": null, \"changed\": true }\n");
+    expect_line_contains(watch, "\"gateway_reachable\": null");
+    assert(wan->state == NODE_WAITING);
+    save = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_contains(save, "\"signals\": [\"gateway_reachable\"]");
+    close(save);
+    status = request(g, "STATUS wan\n", SOCKET_CLOSE);
+    expect_line_contains(status, "\"gateway_reachable\": null");
+    close(status);
+
+    waiting = request(g, "WAIT wan gateway_reachable\n", SOCKET_KEEP);
+    expect(request(g, "SIGNAL wan gateway_reachable false\n", SOCKET_CLOSE),
+           "{ \"type\": \"signal\", \"node\": \"wan\", \"signal\": \"gateway_reachable\", \"value\": false, \"changed\": true }\n");
+    expect_line_contains(watch, "\"gateway_reachable\": false");
+    expect_pending(waiting);
+    assert(wan->state == NODE_WAITING);
+    expect(request(g, "SIGNAL wan gateway_reachable unset\n", SOCKET_CLOSE),
+           "{ \"type\": \"signal\", \"node\": \"wan\", \"signal\": \"gateway_reachable\", \"value\": null, \"changed\": true }\n");
+    expect_line_contains(watch, "\"gateway_reachable\": null");
+    expect_pending(waiting);
+    expect(request(g, "SIGNAL wan gateway_reachable unset\n", SOCKET_CLOSE),
+           "{ \"type\": \"signal\", \"node\": \"wan\", \"signal\": \"gateway_reachable\", \"value\": null, \"changed\": false }\n");
+    expect_pending(watch);
+    expect(request(g, "SIGNAL wan gateway_reachable true\n", SOCKET_CLOSE),
+           "{ \"type\": \"signal\", \"node\": \"wan\", \"signal\": \"gateway_reachable\", \"value\": true, \"changed\": true }\n");
+    expect_line_contains(watch, "\"gateway_reachable\": true");
+    expect(waiting, ok);
+    assert(wan->state == NODE_ACTIVE && !wan->activated);
+    close(watch);
+    assert(reap_disconnected() == 1);
+    graph_destroy(g);
+    puts("signal authorization and protocol: OK");
+}
+
 static void test_runtime_nodes(void)
 {
     struct graph *g = graph_create();
@@ -1642,6 +1803,7 @@ int main(void)
     test_address_observation();
     test_route_observation();
     test_signal_intent();
+    test_signal_protocol();
     reap_disconnected();
     test_runtime_nodes();
     test_runtime_replace();

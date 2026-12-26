@@ -82,10 +82,11 @@ static void read_one_message(int fd, bool print)
     }
 }
 
-/* WAIT has a single, fixed success reply. EOF is never success. */
-static int read_result(int fd, const char *expected, bool print)
+/* Require a complete matching acknowledgement. EOF is never success. */
+static int read_result(int fd, const char *expected,
+                       const char *alternate, bool print)
 {
-    char buf[128];
+    char buf[256];
     size_t i = 0;
     while (i + 1 < sizeof(buf)) {
         ssize_t n = read(fd, buf + i, 1);
@@ -95,7 +96,7 @@ static int read_result(int fd, const char *expected, bool print)
             break;
         if (buf[i++] == '\n') {
             buf[i] = '\0';
-            if (!strcmp(buf, expected)) {
+            if (!strcmp(buf, expected) || (alternate && !strcmp(buf, alternate))) {
                 if (print)
                     fputs(buf, stdout);
                 return 0;
@@ -157,8 +158,9 @@ static void usage(const char *argv0)
         "  %s add '{JSON node}'\n"
         "  %s delete <node>\n"
         "  %s replace '{JSON node}'\n"
+        "  %s signal <node> <signal> <true|false|unset>\n"
         "  %s check <config.json>\n",
-        argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+        argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv)
@@ -168,7 +170,8 @@ int main(int argc, char **argv)
     bool show_hello = false;
     char cmd[256];
     char *large_cmd = NULL;
-    const char *expected = NULL;
+    const char *expected = NULL, *alternate = NULL;
+    char signal_reply[256], signal_unchanged[256];
 
     if (argc < 2) {
         usage(argv[0]);
@@ -270,6 +273,22 @@ int main(int argc, char **argv)
         }
         expected = replace ? LNMGR_REPLACE_OK : LNMGR_ADD_OK;
 
+    } else if (!strcmp(argv[1], "signal")) {
+        if (argc != 5 || !lnmgr_valid_name(argv[2]) ||
+            !lnmgr_valid_name(argv[3]) ||
+            !lnmgr_signal_value(argv[4])) {
+            usage(argv[0]);
+            return 1;
+        }
+        snprintf(cmd, sizeof(cmd), "SIGNAL %s %s %s", argv[2], argv[3], argv[4]);
+        const char *value = lnmgr_signal_value(argv[4]);
+        snprintf(signal_reply, sizeof(signal_reply), LNMGR_SIGNAL_REPLY,
+                 argv[2], argv[3], value, "true");
+        snprintf(signal_unchanged, sizeof(signal_unchanged), LNMGR_SIGNAL_REPLY,
+                 argv[2], argv[3], value, "false");
+        expected = signal_reply;
+        alternate = signal_unchanged;
+
     } else if (strcmp(argv[1], "delete") == 0) {
         if (argc != 3 || !valid_arg(argv[2]) ||
             strlen(argv[2]) > sizeof(cmd) - 8) {
@@ -324,7 +343,7 @@ int main(int argc, char **argv)
     if (want_wait || expected) {
         int result = read_result(fd, expected ? expected :
                                  "{ \"type\": \"wait\", \"result\": \"ok\" }\n",
-                                 expected != NULL);
+                                 alternate, expected != NULL);
         close(fd);
         return result;
     }

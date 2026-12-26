@@ -73,3 +73,39 @@ for args in (["wan", "wan.35"], [""], ["a b"], ["a" * 64]):
                           capture_output=True, timeout=3)
     assert proc.returncode != 0 and b"usage:" in proc.stderr, proc.stderr
 print("selective watch CLI: OK")
+
+
+def signal_reply(node, name, value, changed):
+    return ('{ "type": "signal", "node": "%s", "signal": "%s", "value": %s, "changed": %s }\n'
+            % (node, name, value, changed)).encode()
+
+args = ["wan", "gateway_reachable", "true"]
+cmd = b"SIGNAL wan gateway_reachable true\n"
+reply = signal_reply("wan", "gateway_reachable", "true", "true")
+test(args, cmd, reply, True, "signal")
+test(args, cmd, signal_reply("wan", "gateway_reachable", "true", "false"), True, "signal")
+test(["wan", "gateway_reachable", "false"], b"SIGNAL wan gateway_reachable false\n",
+     signal_reply("wan", "gateway_reachable", "false", "true"), True, "signal")
+test(args, cmd, b'{ "error": "permission denied" }\n', False, "signal")
+test(args, cmd, b'{ "error": "read-only signal" }\n', False, "signal")
+test(args, cmd, b"", False, "signal")
+test(args, cmd, reply[:-1], False, "signal")
+test(args, cmd, signal_reply("other", "gateway_reachable", "true", "true"), False, "signal")
+test(args, cmd, signal_reply("wan", "gateway_reachable", "false", "true"), False, "signal")
+node, name = "a" * 63, "b" * 63
+test([node, name, "true"], ("SIGNAL %s %s true\n" % (node, name)).encode(),
+     signal_reply(node, name, "true", "true"), True, "signal")
+for changed in ("true", "false"):
+    test(["wan", "gateway_reachable", "unset"], b"SIGNAL wan gateway_reachable unset\n",
+         signal_reply("wan", "gateway_reachable", "null", changed), True, "signal")
+test(["wan", "gateway_reachable", "unset"], b"SIGNAL wan gateway_reachable unset\n",
+     signal_reply("wan", "gateway_reachable", "false", "true"), False, "signal")
+for args in (["wan", "custom"], ["wan", "custom", "01"], ["wan", "custom", "0"],
+             ["wan", "custom", "1"], ["wan", "custom", "null"],
+             ["wan", "custom", "true", "extra"], ["wan", "bad name", "true"],
+             ["wan", 'bad"name', "true"], ["wan", "bad\\name", "true"],
+             ["wan", "a" * 64, "true"], ["", "custom", "true"]):
+    proc = subprocess.run(["./build-test-wait-cli", "signal", *args],
+                          capture_output=True, timeout=3)
+    assert proc.returncode != 0 and b"usage:" in proc.stderr, proc.stderr
+print("signal CLI: OK")

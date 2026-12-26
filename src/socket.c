@@ -36,6 +36,8 @@ struct signal_state {
     char *name;
     bool value;
     bool initialized;
+    bool observed;
+    bool seen;
     struct signal_state *next;
 };
 
@@ -519,7 +521,7 @@ static bool json_emit_signals_nb(int fd, struct node *n)
         int len = snprintf(buf, sizeof(buf),
             "\"%s\": %s",
             s->name,
-            s->value ? "true" : "false");
+            !s->observed ? "null" : s->value ? "true" : "false");
 
         if (len < 0 || len >= (int)sizeof(buf))
             return false;
@@ -640,13 +642,31 @@ signals_changed(struct node_state *ns, struct node *n)
         if (!ss)
             continue;
 
-        if (!ss->initialized || ss->value != s->value) {
+        ss->seen = true;
+        if (!ss->initialized || ss->observed != s->observed ||
+            ss->value != s->value) {
             ss->initialized = true;
+            ss->observed = s->observed;
             ss->value = s->value;
             changed = true;
         }
     }
 
+    /* Remove stale cache entries too: the next publish of the same name
+     * is a new observation, even if its value equals the previous one. */
+    struct signal_state **pp = &ns->signals;
+    while (*pp) {
+        struct signal_state *ss = *pp;
+        if (ss->seen) {
+            ss->seen = false;
+            pp = &ss->next;
+        } else {
+            *pp = ss->next;
+            free(ss->name);
+            free(ss);
+            changed = true;
+        }
+    }
     return changed;
 }
 
@@ -808,20 +828,9 @@ static bool subscriber_init_states(struct subscriber *s, struct graph *g)
  * They may be disconnected at any time.
  * Reconnection + snapshot is the only recovery mechanism.
  */
-static bool valid_watch_id(const char *id)
-{
-    if (!*id || strlen(id) > 63)
-        return false;
-    for (; *id; id++)
-        if ((unsigned char)*id <= 32 || (unsigned char)*id >= 127 ||
-            *id == '"' || *id == '\\')
-            return false;
-    return true;
-}
-
 static int add_subscriber(int fd, struct graph *g, const char *filter)
 {
-    if (filter && !valid_watch_id(filter)) {
+    if (filter && !lnmgr_valid_name(filter)) {
         wait_reply(fd, "invalid syntax");
         return SOCKET_CLOSE;
     }
@@ -1030,59 +1039,8 @@ static bool reply_save(int fd, struct graph *g)
     return true;
 }
 
-static bool handle_signal_cmd(int fd, struct graph *g, char *args)
-{
-    char node[64], sig[64];
-    int val;
-
-    if (sscanf(args, "%63s %63s %d", node, sig, &val) != 3) {
-        if (!fd_printf_nb(fd, "{ \"error\": \"invalid syntax\" }\n"))
-            return false;
-
-        return true;
-    }
-
-    if (val != 0 && val != 1) {
-        if (!fd_printf_nb(fd, "{ \"error\": \"invalid value\" }\n"))
-            return false;
-
-        return true;
-    }
-
-    if (!graph_find_node(g, node)) {
-        if (!fd_printf_nb(fd, "{ \"error\": \"unknown node\" }\n"))
-            return false;
-
-        return true;
-    }
-
-    if (signal_address_family(sig) != AF_UNSPEC || signal_route_family(sig) != AF_UNSPEC)
-        return fd_printf_nb(fd, "{ \"error\": \"read-only signal\" }\n");
-
-    bool changed = graph_set_signal(g, node, sig, val);
-
-    if (changed) {
-        graph_evaluate(g);
-        socket_notify_subscribers(g, /* admin_up = */ true);
-    }
-
-    if (!fd_printf_nb(fd,
-        "{ \"type\": \"signal\", "
-        "\"node\": \"%s\", "
-        "\"signal\": \"%s\", "
-        "\"value\": %s, "
-        "\"changed\": %s }\n",
-        node,
-        sig,
-        val ? "true" : "false",
-        changed ? "true" : "false"))
-        return false;
-    
-    return true;
-}
-
 /* Mutating the graph can initiate privileged kernel operations. Keep
- * read-only observers accessible, but authorize new mutation commands
+ * read-only observers accessible, but authorize mutation commands
  * using the kernel-supplied Unix peer credentials. */
 static bool can_mutate(int fd)
 {
@@ -1090,6 +1048,85 @@ static bool can_mutate(int fd)
     socklen_t len = sizeof(cred);
     return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0 &&
            len == sizeof(cred) && cred.uid == geteuid();
+}
+
+/* External producers cannot impersonate kernel observations or shadow
+ * built-in WAIT predicates. Internal netlink producers are unchanged. */
+static bool reserved_signal(const char *name)
+{
+    static const char *const reserved[] = {
+        "running", "admin_up", "carrier", "ap_mode",
+        "ipv4", "ipv6", "default4", "default6",
+        "up", "activated", "present", "absent", "admin_down", "no_carrier",
+        "no_ipv4", "no_ipv6", "no_default4", "no_default6",
+        "present_changed", "carrier_changed", "master_changed", "state_changed",
+        "ipv4_changed", "ipv6_changed", "default4_changed", "default6_changed",
+        "routes_changed"
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(reserved); i++)
+        if (!strcmp(name, reserved[i]))
+            return true;
+    return false;
+}
+
+static int handle_signal_cmd(int fd, struct graph *g, char *args)
+{
+    const char *error = NULL;
+    if (!can_mutate(fd)) {
+        error = "permission denied";
+        goto fail;
+    }
+
+    char *saveptr;
+    const char *node = strtok_r(args, " \t", &saveptr);
+    const char *sig = strtok_r(NULL, " \t", &saveptr);
+    const char *value = strtok_r(NULL, " \t", &saveptr);
+    if (!node || !sig || !value || strtok_r(NULL, " \t", &saveptr) ||
+        !lnmgr_valid_name(node) || !lnmgr_valid_name(sig)) {
+        error = "invalid syntax";
+        goto fail;
+    }
+    const char *json_value = lnmgr_signal_value(value);
+    if (!json_value) {
+        error = "invalid value";
+        goto fail;
+    }
+    struct node *n = graph_find_node(g, node);
+    if (!n) {
+        error = "unknown node";
+        goto fail;
+    }
+    if (reserved_signal(sig)) {
+        error = "read-only signal";
+        goto fail;
+    }
+
+    bool unset = !strcmp(value, "unset");
+    bool val = !strcmp(value, "true");
+    bool changed = unset ? graph_unset_signal(g, node, sig) :
+                           graph_set_signal(g, node, sig, val);
+    if (!unset && !changed) {
+        /* graph_set_signal also returns false on allocation failure. */
+        const struct signal *s = n->signals;
+        while (s && strcmp(s->name, sig))
+            s = s->next;
+        if (!s || !s->observed || s->value != val) {
+            error = "out of memory";
+            goto fail;
+        }
+    }
+
+    if (changed) {
+        graph_evaluate(g);
+        socket_notify_subscribers(g, true);
+    }
+    fd_printf_nb(fd, LNMGR_SIGNAL_REPLY, node, sig,
+                 json_value, changed ? "true" : "false");
+    return SOCKET_CLOSE;
+
+fail:
+    wait_reply(fd, error);
+    return SOCKET_CLOSE;
 }
 
 static void notify_deleted(struct graph *g, const char *id)
@@ -1179,7 +1216,7 @@ static int handle_command(int fd, struct graph *g, char *line)
     if (strcmp(line, "HELLO") == 0) {
         if (!fd_printf_nb(fd,
             "{ \"type\": \"hello\", \"version\": 1, "
-            "\"features\": [\"status\",\"dump\",\"save\",\"subscribe\",\"subscribe-node\",\"wait\",\"add\",\"delete\",\"replace\"] }\n"))
+            "\"features\": [\"status\",\"dump\",\"save\",\"subscribe\",\"subscribe-node\",\"wait\",\"add\",\"delete\",\"replace\",\"signal\"] }\n"))
             return SOCKET_ERROR;
         return SOCKET_CONTINUE;
     }
@@ -1210,11 +1247,8 @@ static int handle_command(int fd, struct graph *g, char *line)
         reply_save(fd, g);
         return SOCKET_MUTATE;
     }
-    if (strncmp(line, "SIGNAL ", 7) == 0) {
-        if (!handle_signal_cmd(fd, g, line + 7))
-            return SOCKET_ERROR;
-        return SOCKET_MUTATE;
-    }
+    if (!strcmp(line, "SIGNAL") || !strncmp(line, "SIGNAL ", 7))
+        return handle_signal_cmd(fd, g, line + (line[6] ? 7 : 6));
     return fd_printf_nb(fd, "{ \"error\": \"unknown command\" }\n") ?
            SOCKET_CONTINUE : SOCKET_ERROR;
 }

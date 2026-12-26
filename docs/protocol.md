@@ -411,8 +411,9 @@ These graph membership events are distinct from kernel presence changes.
 A subsequent add of the same ID starts fresh observations.
 
 Only clients whose Unix peer UID matches the daemon's effective UID
-(usually root) can ADD, DELETE or REPLACE. An invalid startup graph does not
-accept runtime edits. Other existing commands keep their access rules.
+(usually root) can ADD, DELETE, REPLACE or publish SIGNAL. An invalid startup
+graph does not accept runtime node edits. STATUS, DUMP, SAVE, SUBSCRIBE and
+WAIT remain readable by other users.
 
 Changes are in-memory only, with no automatic file writes. SAVE exports
 the current intent; to persist changes, explicitly save it to the startup
@@ -703,3 +704,45 @@ a baseline; changes are evaluated at event-batch boundaries, not replayed.
 SAVE continues to serialize only configured route intent, and none of
 these observations or derived signals. Removing an observed route does
 not trigger automatic restoration or change the node's activation latch.
+
+
+## External custom signal updates
+
+```sh
+lnmgr signal wan gateway_reachable true
+```
+
+Wire request: `SIGNAL <node> <signal> <true|false|unset>`. Both identifiers must
+be nonempty, at most 63 bytes, printable ASCII without whitespace,
+double quotes or backslashes. Only exact keywords `true`, `false`, and `unset` are accepted;
+extra arguments are rejected. The node must exist in the graph.
+
+The daemon checks the kernel-supplied Unix peer UID against its effective
+UID before inspecting the request. Unauthorized clients receive
+`{ "error": "permission denied" }`. Read-only commands remain unrestricted.
+External producers cannot set `running`, `admin_up`, `carrier`, `ap_mode`,
+`ipv4`, `ipv6`, `default4`, `default6`, or any other built-in WAIT
+predicate name; these are rejected as read-only signals, even for root.
+
+A successful update returns:
+
+```json
+{ "type": "signal", "node": "wan", "signal": "gateway_reachable", "value": true, "changed": true }
+```
+
+Unsetting a signal returns the same response with `"value": null`.
+For a runtime-only signal its entry and subscriber cache are removed;
+the next full WATCH event and STATUS no longer contain its name.
+For a configured signal its observation becomes unknown, shown as
+`null`, while the configured readiness requirement remains. Unknown
+never satisfies WAIT or a required signal. Repeated unset of a missing
+or already unknown signal succeeds with `"changed": false`.
+No kernel operation is performed to undo previous activation.
+
+The first observation counts as a change even if false. An identical
+subsequent observation returns `"changed": false` without notifying
+subscribers or re-evaluating the graph. Changes are visible to STATUS,
+WATCH and WAIT. They affect graph readiness only for explicitly required
+custom signals. The CLI returns nonzero for errors, mismatched replies
+or EOF without a complete acknowledgement. SAVE retains configured
+signal requirements only, not published values.
