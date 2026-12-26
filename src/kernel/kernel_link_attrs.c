@@ -5,6 +5,36 @@
 #include "kernel_link.h"
 #include "kernel_link_attrs.h"
 
+int kernel_link_parse_attr(struct link_attrs *attrs, const struct rtattr *a)
+{
+    switch (a->rta_type & NLA_TYPE_MASK) {
+    case IFLA_MTU:
+        if (RTA_PAYLOAD(a) != sizeof(attrs->mtu))
+            return -EPROTO;
+        memcpy(&attrs->mtu, RTA_DATA(a), sizeof(attrs->mtu));
+        attrs->mtu_known = true;
+        break;
+    case IFLA_ADDRESS:
+        attrs->address_known = false;
+        if (RTA_PAYLOAD(a) == sizeof(attrs->address)) {
+            memcpy(attrs->address, RTA_DATA(a), sizeof(attrs->address));
+            attrs->address_known = true;
+        }
+        break;
+    case IFLA_IFALIAS: {
+        size_t size = RTA_PAYLOAD(a);
+        if (size && ((const char *)RTA_DATA(a))[size - 1] == '\0')
+            size--;
+        if (size >= sizeof(attrs->alias))
+            return -EPROTO;
+        memcpy(attrs->alias, RTA_DATA(a), size);
+        attrs->alias[size] = '\0';
+        break;
+    }
+    }
+    return 0;
+}
+
 int kernel_link_get_attrs(int index, struct link_attrs *attrs)
 {
     union {
@@ -21,29 +51,9 @@ int kernel_link_get_attrs(int index, struct link_attrs *attrs)
     int len = IFLA_PAYLOAD(nh);
     for (struct rtattr *a = IFLA_RTA(ifi); RTA_OK(a, len);
          a = RTA_NEXT(a, len)) {
-        switch (a->rta_type & NLA_TYPE_MASK) {
-        case IFLA_MTU:
-            if (RTA_PAYLOAD(a) != sizeof(attrs->mtu))
-                return -EPROTO;
-            memcpy(&attrs->mtu, RTA_DATA(a), sizeof(attrs->mtu));
-            break;
-        case IFLA_ADDRESS:
-            if (RTA_PAYLOAD(a) == sizeof(attrs->address)) {
-                memcpy(attrs->address, RTA_DATA(a), sizeof(attrs->address));
-                attrs->address_known = true;
-            }
-            break;
-        case IFLA_IFALIAS: {
-            size_t size = RTA_PAYLOAD(a);
-            if (size && ((const char *)RTA_DATA(a))[size - 1] == '\0')
-                size--;
-            if (size >= sizeof(attrs->alias))
-                return -EPROTO;
-            memcpy(attrs->alias, RTA_DATA(a), size);
-            attrs->alias[size] = '\0';
-            break;
-        }
-        }
+        ret = kernel_link_parse_attr(attrs, a);
+        if (ret)
+            return ret;
     }
     return len ? -EPROTO : 0;
 }

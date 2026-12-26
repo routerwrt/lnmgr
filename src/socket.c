@@ -49,6 +49,8 @@ struct node_state {
     unsigned int configured_master_ifindex;
     bool present;
     bool activated;
+    uint32_t link_attr_revision;
+    bool link_attrs_visible;
     uint32_t address_revision;
     uint32_t route_revision;
     bool route_known;
@@ -405,6 +407,55 @@ static bool fd_printf_nb(int fd, const char *fmt, ...)
     return true;
 }
 
+/* Keep JSON valid even for an arbitrary kernel alias. Pass valid UTF-8
+ * through unchanged; represent invalid bytes as individual U+00xx escapes. */
+static size_t utf8_span(const unsigned char *p)
+{
+    size_t len = *p >= 0xc2 && *p <= 0xdf ? 2 :
+                 *p >= 0xe0 && *p <= 0xef ? 3 :
+                 *p >= 0xf0 && *p <= 0xf4 ? 4 : 0;
+    for (size_t i = 1; i < len; i++)
+        if ((p[i] & 0xc0) != 0x80)
+            return 0;
+    if (len >= 3 && ((*p == 0xe0 && p[1] < 0xa0) ||
+                     (*p == 0xed && p[1] >= 0xa0) ||
+                     (*p == 0xf0 && p[1] < 0x90) ||
+                     (*p == 0xf4 && p[1] >= 0x90)))
+        return 0;
+    return len;
+}
+
+static bool json_emit_string_nb(int fd, const char *value)
+{
+    if (!write_all(fd, "\"", 1))
+        return false;
+    const char *start = value;
+    for (const char *p = value; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c >= 0x80) {
+            size_t len = utf8_span((const unsigned char *)p);
+            if (len) {
+                p += len - 1;
+                continue;
+            }
+        } else if (c >= 0x20 && c != '"' && c != '\\') {
+            continue;
+        }
+        if (!write_all(fd, start, (size_t)(p - start)))
+            return false;
+        if (c < 0x20 || c >= 0x80) {
+            if (!fd_printf_nb(fd, "\\u%04x", (unsigned int)c))
+                return false;
+        } else if (!fd_printf_nb(fd, "\\%c", c)) {
+            return false;
+        }
+        start = p + 1;
+    }
+    const char *end = value + strlen(value);
+    return write_all(fd, start, (size_t)(end - start)) &&
+           write_all(fd, "\"", 1);
+}
+
 /* Runtime diagnostics only; never included in SAVE. */
 static bool json_emit_action_error(int fd, const struct node *n)
 {
@@ -432,26 +483,8 @@ static bool json_emit_action_error(int fd, const struct node *n)
     }
 
     /* strerror() gives the libc message, not a netlink extended ACK. */
-    const char *msg = strerror(n->action_errno);
-    if (!fd_printf_nb(fd, ", \"message\": \""))
-        return false;
-    const char *start = msg;
-    for (; *msg; msg++) {
-        unsigned char c = (unsigned char)*msg;
-        if (c >= 0x20 && c != '"' && c != '\\')
-            continue;
-        if (!write_all(fd, start, (size_t)(msg - start)))
-            return false;
-        if (c < 0x20) {
-            if (!fd_printf_nb(fd, "\\u%04x", (unsigned int)c))
-                return false;
-        } else if (!fd_printf_nb(fd, "\\%c", c)) {
-            return false;
-        }
-        start = msg + 1;
-    }
-    return write_all(fd, start, (size_t)(msg - start)) &&
-           write_all(fd, "\"", 1);
+    return fd_printf_nb(fd, ", \"message\": ") &&
+           json_emit_string_nb(fd, strerror(n->action_errno));
 }
 
 /* Observed topology is independent of readiness, activation and SAVE. */
@@ -488,13 +521,61 @@ static bool master_changed(struct node_state *ns, const struct node *n)
     return changed;
 }
 
+static bool link_attrs_visible(const struct node *n)
+{
+    return netdev_node(n) && n->link_known && n->kernel_present;
+}
+
+static bool json_emit_link_attrs(int fd, const struct node *n)
+{
+    if (!netdev_node(n))
+        return true;
+    if (!link_attrs_visible(n))
+        return fd_printf_nb(fd, ", \"link\": null");
+
+    if (!fd_printf_nb(fd, ", \"link\": { \"mtu\": "))
+        return false;
+    if (n->link_mtu_known) {
+        if (!fd_printf_nb(fd, "%u", n->link_mtu))
+            return false;
+    } else if (!write_all(fd, "null", 4)) {
+        return false;
+    }
+    if (!fd_printf_nb(fd, ", \"address\": "))
+        return false;
+    if (n->link_address_known) {
+        const uint8_t *a = n->link_address;
+        if (!fd_printf_nb(fd, "\"%02x:%02x:%02x:%02x:%02x:%02x\"",
+                         (unsigned int)a[0], (unsigned int)a[1],
+                         (unsigned int)a[2], (unsigned int)a[3],
+                         (unsigned int)a[4], (unsigned int)a[5]))
+            return false;
+    } else if (!write_all(fd, "null", 4)) {
+        return false;
+    }
+    if (!fd_printf_nb(fd, ", \"alias\": "))
+        return false;
+    if (n->link_alias_known) {
+        if (!json_emit_string_nb(fd, n->link_alias ? n->link_alias : ""))
+            return false;
+    } else if (!write_all(fd, "null", 4)) {
+        return false;
+    }
+    return write_all(fd, " }", 2);
+}
+
 static bool readiness_changed(struct node_state *ns, const struct node *n)
 {
+    bool visible = link_attrs_visible(n);
     bool changed = ns->present != n->kernel_present ||
                    ns->activated != n->activated ||
+                   ns->link_attrs_visible != visible ||
+                   ns->link_attr_revision != n->link_attr_revision ||
                    ns->address_revision != n->address_revision ||
                    ns->route_revision != n->route_revision ||
                    ns->route_known != n->route_known;
+    ns->link_attrs_visible = visible;
+    ns->link_attr_revision = n->link_attr_revision;
     ns->address_revision = n->address_revision;
     ns->route_revision = n->route_revision;
     ns->route_known = n->route_known;
@@ -696,7 +777,7 @@ static bool json_emit_node_status(int fd, struct node *n,
 
     return json_emit_action_error(fd, n) && json_emit_master(fd, n) &&
            json_emit_signals_nb(fd, n) && json_emit_addresses(fd, n) &&
-           json_emit_routes(fd, n);
+           json_emit_routes(fd, n) && json_emit_link_attrs(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,

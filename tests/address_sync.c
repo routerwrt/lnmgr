@@ -77,6 +77,10 @@ static void finish(struct nlmsghdr *nh)
     assert(queued <= sizeof(queue.bytes));
 }
 
+static uint32_t mtu = 1500;
+static const char *alias = "WAN";
+static uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
+
 static void queue_link(uint32_t seq)
 {
     struct nlmsghdr *nh = message(RTM_NEWLINK, seq, sizeof(struct ifinfomsg));
@@ -84,6 +88,10 @@ static void queue_link(uint32_t seq)
     ifi->ifi_index = 2;
     ifi->ifi_flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
     attr(nh, IFLA_IFNAME, name, strlen(name) + 1);
+    attr(nh, IFLA_MTU, &mtu, sizeof(mtu));
+    attr(nh, IFLA_ADDRESS, mac, sizeof(mac));
+    if (alias)
+        attr(nh, IFLA_IFALIAS, alias, strlen(alias) + 1);
     finish(nh);
 }
 
@@ -217,8 +225,27 @@ int main(void)
     assert(getroutes == 1 && wan->route_known && usb->route_known);
     assert(signal_route_default(wan, AF_INET) && signal_route_default(wan, AF_INET6));
     assert(!signal_route_default(usb, AF_INET));
-    /* Duplicate notifications do not trigger another snapshot or revision. */
+    /* Attributes arrive in the existing initial dump and ordinary multicast
+     * messages. Neither changes nor repeats require any further dumps. */
+    assert(wan->link_mtu_known && wan->link_mtu == 1500 &&
+           wan->link_address_known && wan->link_address[5] == 1 &&
+           wan->link_alias_known && !strcmp(wan->link_alias, "WAN"));
     bool link_activity = true;
+    uint32_t attrs_revision = wan->link_attr_revision;
+    queue_link(0);
+    assert(!signal_netlink_handle(g, &link_activity) && link_activity);
+    assert(wan->link_attr_revision == attrs_revision);
+    mtu = 1400;
+    mac[5] = 2;
+    alias = "Manual WAN";
+    queue_link(0);
+    assert(signal_netlink_handle(g, &link_activity) && link_activity);
+    assert(wan->link_attr_revision != attrs_revision &&
+           wan->link_mtu == 1400 && wan->link_address[5] == 2 &&
+           !strcmp(wan->link_alias, alias));
+    assert(getlinks == 1 && getaddrs == 2 && getroutes == 1);
+
+    /* Duplicate notifications do not trigger another snapshot or revision. */
     uint32_t revision = wan->route_revision;
     route(RTM_NEWROUTE, 0, AF_INET, gateway, RT_TABLE_MAIN, 100);
     assert(!signal_netlink_handle(g, &link_activity) && !link_activity);
@@ -250,8 +277,12 @@ int main(void)
     uint32_t link_epoch = wan->link_epoch, address_epoch = wan->address_epoch;
     lost = true;
     v4 = "192.0.2.3";
+    mtu = 1300;
+    alias = NULL;
     assert(signal_netlink_handle(g, &link_activity) && link_activity);
     expect_v4(wan, "192.0.2.3/24");
+    assert(wan->link_mtu_known && wan->link_mtu == 1300 &&
+           wan->link_alias_known && !wan->link_alias);
     assert(wan->link_known && wan->address_known &&
            wan->link_epoch != link_epoch && wan->address_epoch != address_epoch);
     assert(getlinks == 2 && getaddrs == 3 && getroutes == 3);
@@ -261,7 +292,10 @@ int main(void)
     name = "usb-eth";
     queue_link(0);
     assert(signal_netlink_handle(g, &link_activity) && link_activity);
-    assert(!wan->kernel_present && !wan->observed_addresses);
+    assert(!wan->kernel_present && !wan->observed_addresses &&
+           !wan->link_mtu_known && !wan->link_address_known &&
+           !wan->link_alias_known && !wan->link_alias);
+    assert(usb->link_mtu_known && usb->link_mtu == 1300);
     assert(wan->link_known && wan->address_known && usb->link_known && usb->address_known);
     expect_v4(usb, "192.0.2.3/24");
     assert(getlinks == 2 && getaddrs == 4 && getroutes == 4);
@@ -272,7 +306,8 @@ int main(void)
     assert(signal_netlink_handle(g, &link_activity) && link_activity);
     assert(!usb->kernel_present && !usb->observed_addresses &&
            !signal_address_ready(usb, AF_INET6));
-    assert(usb->link_known && usb->address_known);
+    assert(usb->link_known && usb->address_known &&
+           !usb->link_mtu_known && !usb->link_alias_known);
     assert(usb->route_known && !usb->observed_routes);
 
     /* A deletion for a not-yet-seen route must not be resurrected by

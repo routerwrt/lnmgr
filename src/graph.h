@@ -6,6 +6,7 @@
 
 #include "node.h"
 #include "actions/actions.h"
+#include "kernel/kernel_link_attrs.h"
 
 #ifdef LNMGR_DEBUG
 #define DPRINTF(fmt, ...) fprintf(stderr, fmt, ##__VA_ARGS__)
@@ -87,6 +88,11 @@ struct node {
     bool kernel_present; /* observed RTNL interface presence */
     unsigned int kernel_ifindex;
     unsigned int kernel_master_ifindex; /* 0 = no master */
+    uint32_t link_attr_revision;
+    uint32_t link_mtu;
+    uint8_t link_address[LINK_ADDRESS_SIZE];
+    bool link_mtu_known, link_address_known, link_alias_known;
+    char *link_alias; /* NULL for known-empty or unknown; allocate only nonempty */
     struct observed_address *observed_addresses;
     uint32_t ipv4_revision, ipv6_revision; /* address-set changes only */
     uint32_t address_revision; /* WATCH change detection */
@@ -166,6 +172,10 @@ bool graph_evaluate(struct graph *g);
 /* Update observed topology from a full RTNL link observation. */
 bool graph_observe_link(struct node *n, unsigned int ifindex,
                         unsigned int master_ifindex);
+
+/* Actual link attributes; never used as intent or activation conditions. */
+bool graph_observe_link_attrs(struct node *n, const struct link_attrs *attrs);
+bool graph_clear_link_attrs(struct node *n);
 
 struct explain graph_explain_node(struct graph *g, const char *id);
 

@@ -58,7 +58,7 @@ static int request(struct graph *g, const char *cmd, int result)
 
 static void expect(int fd, const char *reply)
 {
-    char buf[1024];
+    char buf[8192];
     size_t i = 0;
     ssize_t n;
     struct pollfd pfd = { .fd = fd, .events = POLLIN };
@@ -81,7 +81,7 @@ static void expect_pending(int fd)
 
 static void expect_line_filtered(int fd, const char *part, const char *excluded)
 {
-    char buf[1024];
+    char buf[8192];
     size_t i = 0;
     do {
         assert(i < sizeof(buf) - 1);
@@ -588,6 +588,165 @@ static void test_wait_conditions(void)
     assert(reap_disconnected() == 0);
     graph_destroy(g);
     puts("positive, negative and change wait conditions: OK");
+}
+
+/* A complete link message as delivered by RTNL, not by a setter. */
+static bool observe_attributes(struct graph *g, const char *name,
+                               unsigned int index, unsigned char family,
+                               uint32_t mtu, const uint8_t *mac,
+                               size_t maclen, const char *alias)
+{
+    struct {
+        struct nlmsghdr nh;
+        struct ifinfomsg ifi;
+        char attrs[384];
+    } msg = {
+        .nh = {
+            .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)),
+            .nlmsg_type = RTM_NEWLINK,
+        },
+        .ifi = {
+            .ifi_index = (int)index,
+            .ifi_family = family,
+            .ifi_flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+        },
+    };
+    const struct {
+        unsigned int type;
+        const void *value;
+        size_t len;
+    } attrs[] = {
+        { IFLA_IFNAME, name, strlen(name) + 1 },
+        { IFLA_MTU, &mtu, sizeof(mtu) },
+        { IFLA_ADDRESS, mac, maclen },
+        { IFLA_IFALIAS, alias, alias ? strlen(alias) + 1 : 0 },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(attrs); i++) {
+        if (!attrs[i].value)
+            continue;
+        struct rtattr *a = (void *)((char *)&msg + msg.nh.nlmsg_len);
+        a->rta_type = attrs[i].type;
+        a->rta_len = RTA_LENGTH(attrs[i].len);
+        msg.nh.nlmsg_len += RTA_ALIGN(a->rta_len);
+        assert(msg.nh.nlmsg_len <= sizeof(msg));
+        memcpy(RTA_DATA(a), attrs[i].value, attrs[i].len);
+    }
+    return signal_netlink_apply(g, &msg.nh);
+}
+
+static void test_link_attribute_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"id\":\"dummy0\",\"type\":\"dummy\","
+        "\"enabled\":true,\"auto\":false,\"mtu\":1400,"
+        "\"address\":\"02:00:00:00:00:10\",\"alias\":\"Configured\"}"));
+    struct node *n = graph_find_node(g, "dummy0");
+    assert(n);
+    n->actions = &count_ops;
+    action_calls = 0;
+    int watch = request(g, "SUBSCRIBE dummy0\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"link\": null");
+
+    uint8_t mac[6] = { 2, 0, 0, 0, 0, 16 };
+    assert(observe_attributes(g, "dummy0", 10, AF_UNSPEC, 1400,
+                              mac, sizeof(mac), "Configured"));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch,
+        "\"link\": { \"mtu\": 1400, \"address\": \"02:00:00:00:00:10\", \"alias\": \"Configured\" }");
+    assert(n->state == NODE_ACTIVE && !n->activated && !action_calls);
+
+    /* Each attribute independently changes WATCH with no readiness change. */
+    assert(observe_attributes(g, "dummy0", 10, AF_UNSPEC, 1450,
+                              mac, sizeof(mac), "Configured"));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"mtu\": 1450");
+    mac[5] = 17;
+    assert(observe_attributes(g, "dummy0", 10, AF_UNSPEC, 1450,
+                              mac, sizeof(mac), "Configured"));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"address\": \"02:00:00:00:00:11\"");
+
+    const char alias[] = "Manual \"tag\" \\ path\n\xc3\xa9\xff";
+    assert(observe_attributes(g, "dummy0", 10, AF_UNSPEC, 1450,
+                              mac, sizeof(mac), alias));
+    socket_notify_subscribers(g, true);
+    const char expected[] = "\"alias\": \"Manual \\\"tag\\\" \\\\ path\\u000a\xc3\xa9\\u00ff\"";
+    expect_line_contains(watch, expected);
+
+    const char *commands[] = { "STATUS dummy0\n", "STATUS\n" };
+    for (size_t i = 0; i < ARRAY_SIZE(commands); i++) {
+        int fd = request(g, commands[i], SOCKET_CLOSE);
+        expect_line_contains(fd, expected);
+        close(fd);
+    }
+    int fd = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    expect_line_contains(fd, expected);
+    close(fd);
+    reap_disconnected();
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"mtu\": 1400, \"address\": \"02:00:00:00:00:10\", \"alias\": \"Configured\"",
+                         "Manual");
+    close(fd);
+    assert(n->state == NODE_ACTIVE && !n->activated && !action_calls);
+
+    /* Unchanged complete messages and incomplete bridge messages do not notify. */
+    uint32_t revision = n->link_attr_revision;
+    assert(!observe_attributes(g, "dummy0", 10, AF_UNSPEC, 1450,
+                               mac, sizeof(mac), alias));
+    assert(!observe_attributes(g, "dummy0", 10, AF_BRIDGE, 9000,
+                               mac, sizeof(mac), "ignored"));
+    socket_notify_subscribers(g, true);
+    expect_pending(watch);
+    assert(n->link_attr_revision == revision);
+
+    /* Omitted alias in a full message means the kernel alias was cleared. */
+    assert(observe_attributes(g, "dummy0", 10, AF_UNSPEC, 1450,
+                              mac, sizeof(mac), NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"alias\": \"\"");
+    assert(n->link_alias_known && !n->link_alias);
+
+    /* Intent replacement preserves actual observations. */
+    assert(!config_replace_node_json(g, "{\"id\":\"dummy0\",\"type\":\"dummy\","
+        "\"enabled\":true,\"auto\":false,\"mtu\":1500,\"alias\":\"New intent\"}"));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"link\": { \"mtu\": 1450, \"address\": \"02:00:00:00:00:11\", \"alias\": \"\" }");
+
+    /* Lost notifications make the observation unknown until a valid baseline. */
+    signal_netlink_invalidate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"link\": null");
+    assert(observe_attributes(g, "dummy0", 10, AF_UNSPEC, 1450,
+                              mac, sizeof(mac), NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"mtu\": 1450");
+
+    /* No stale attributes after removal, new lifecycle or rename. */
+    assert(observe_link(g, "dummy0", 10, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"link\": null");
+    assert(!n->link_mtu_known && !n->link_address_known &&
+           !n->link_alias_known && !n->link_alias);
+    assert(observe_attributes(g, "dummy0", 11, AF_UNSPEC, 1300,
+                              NULL, 0, "New device"));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"link\": { \"mtu\": 1300, \"address\": null, \"alias\": \"New device\" }");
+    assert(!observe_link(g, "dummy0", 10, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    assert(observe_attributes(g, "renamed", 11, AF_UNSPEC, 1300,
+                              NULL, 0, "New device"));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"link\": null");
+    assert(!n->link_alias && !n->kernel_present && !action_calls);
+    close(watch);
+    reap_disconnected();
+    graph_destroy(g);
+    puts("link attribute observation: OK");
 }
 
 static void test_address_observation(void)
@@ -1758,7 +1917,7 @@ int main(void)
     int up = request(g, "WAIT wan\n", SOCKET_KEEP);
     expect_pending(up);
     expect(request(g, "STATUS\n", SOCKET_CLOSE),
-           "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"waiting\", \"code\": \"signal\", \"present\": false, \"activated\": false, \"signals\": {\"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null }] }\n");
+           "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"waiting\", \"code\": \"signal\", \"present\": false, \"activated\": false, \"signals\": {\"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null, \"link\": null }] }\n");
 
     wan->present = true;
     int present = request(g, "WAIT wan present\n", SOCKET_KEEP);
@@ -1817,11 +1976,11 @@ int main(void)
     expect_line_contains(watch, diagnostic);
     close(watch);
     snprintf(reply, sizeof(reply),
-             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null }] }\n",
+             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null } }] }\n",
              diagnostic);
     expect(request(g, "STATUS\n", SOCKET_CLOSE), reply);
     snprintf(reply, sizeof(reply),
-             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null }\n",
+             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null } }\n",
              diagnostic);
     expect(request(g, "STATUS wan\n", SOCKET_CLOSE), reply);
 
@@ -1899,6 +2058,7 @@ int main(void)
     test_listener_limit();
     test_wait_conditions();
     test_address_observation();
+    test_link_attribute_observation();
     test_route_observation();
     test_external_netdevs();
     test_signal_intent();

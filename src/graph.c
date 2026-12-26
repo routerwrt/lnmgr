@@ -97,6 +97,7 @@ static void node_free_intent(struct node *n)
 static void node_destroy(struct node *n)
 {
     node_free_intent(n);
+    graph_clear_link_attrs(n);
     signal_address_clear(n);
     signal_route_clear(n);
     free(n->id);
@@ -522,6 +523,50 @@ bool graph_observe_link(struct node *n, unsigned int ifindex,
                    n->kernel_master_ifindex != master_ifindex;
     n->kernel_ifindex = ifindex;
     n->kernel_master_ifindex = master_ifindex;
+    return changed;
+}
+
+/* Keep one small runtime cache per node; allocate only nonempty aliases.
+ * A failed allocation makes that field unknown, not a stale observation. */
+bool graph_observe_link_attrs(struct node *n, const struct link_attrs *attrs)
+{
+    bool changed = n->link_mtu_known != attrs->mtu_known ||
+                   (attrs->mtu_known && n->link_mtu != attrs->mtu) ||
+                   n->link_address_known != attrs->address_known ||
+                   (attrs->address_known &&
+                    memcmp(n->link_address, attrs->address, LINK_ADDRESS_SIZE));
+    n->link_mtu_known = attrs->mtu_known;
+    n->link_mtu = attrs->mtu;
+    n->link_address_known = attrs->address_known;
+    memcpy(n->link_address, attrs->address, LINK_ADDRESS_SIZE);
+
+    const char *old_alias = n->link_alias ? n->link_alias : "";
+    if (!n->link_alias_known || strcmp(old_alias, attrs->alias)) {
+        char *alias = *attrs->alias ? strdup(attrs->alias) : NULL;
+        bool known = !*attrs->alias || alias;
+        changed |= n->link_alias_known != known ||
+                   (known && strcmp(old_alias, attrs->alias));
+        free(n->link_alias);
+        n->link_alias = alias;
+        n->link_alias_known = known;
+    }
+
+    if (changed)
+        n->link_attr_revision++;
+    return changed;
+}
+
+bool graph_clear_link_attrs(struct node *n)
+{
+    bool changed = n->link_mtu_known || n->link_address_known ||
+                   n->link_alias_known;
+    n->link_mtu_known = n->link_address_known = n->link_alias_known = false;
+    n->link_mtu = 0;
+    memset(n->link_address, 0, sizeof(n->link_address));
+    free(n->link_alias);
+    n->link_alias = NULL;
+    if (changed)
+        n->link_attr_revision++;
     return changed;
 }
 

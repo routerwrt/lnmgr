@@ -116,6 +116,7 @@ static bool clear_link_state(struct graph *g, const char *ifname)
         changed = true;
     }
 
+    changed |= graph_clear_link_attrs(n);
     changed |= signal_address_clear(n);
     changed |= signal_route_clear(n);
     n->link_seen = false;
@@ -139,7 +140,8 @@ static bool apply_link_state(struct graph *g,
                              const char *ifname,
                              unsigned int flags,
                              unsigned int ifindex,
-                             unsigned int master_ifindex)
+                             unsigned int master_ifindex,
+                             const struct link_attrs *attrs)
 {
     bool changed = false;
 
@@ -174,6 +176,7 @@ static bool apply_link_state(struct graph *g,
     }
 
     changed |= graph_observe_link(n, ifindex, master_ifindex);
+    changed |= graph_observe_link_attrs(n, attrs);
 
     /* ---- signals ---- */
     changed |= graph_set_signal(g, ifname, "carrier",
@@ -210,6 +213,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
 
     const char *ifname = NULL;
     unsigned int master = 0;
+    struct link_attrs attrs = {0};
     int attrlen = IFLA_PAYLOAD(nh);
     for (struct rtattr *rta = IFLA_RTA(ifi); RTA_OK(rta, attrlen);
          rta = RTA_NEXT(rta, attrlen)) {
@@ -222,6 +226,11 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
             if (RTA_PAYLOAD(rta) != sizeof(master))
                 return false;
             memcpy(&master, RTA_DATA(rta), sizeof(master));
+            break;
+        default:
+            if (nh->nlmsg_type == RTM_NEWLINK &&
+                kernel_link_parse_attr(&attrs, rta))
+                return false;
             break;
         }
     }
@@ -237,7 +246,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     }
 
     return apply_link_state(g, ifname, ifi->ifi_flags,
-                            (unsigned int)ifi->ifi_index, master);
+                            (unsigned int)ifi->ifi_index, master, &attrs);
 }
 
 /* ------------------------------------------------------------ */

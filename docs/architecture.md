@@ -250,5 +250,27 @@ The attributes are read once before applying them, so an unchanged MAC
 does not cause a redundant write on an already-up device. Manual changes
 are not corrected during normal monitoring. A new activation (including
 restart or explicit REPLACE) applies the configured differences again.
-SAVE retains only configured values. Attribute observation in STATUS/WATCH
-is not part of this milestone. See `examples/link_attributes.json`.
+SAVE retains only configured values. See `examples/link_attributes.json`.
+
+### Observed link attributes
+
+STATUS and WATCH (including the initial snapshot) expose the current kernel
+values as a separate object, for example:
+
+`"link": { "mtu": 1450, "address": "02:00:00:00:00:10", "alias": "Manual change" }`
+
+The object is null while presence is unknown or the device is absent.
+Individual unknown fields are null; a known empty alias is the empty string.
+Only six-octet link-layer addresses are reported as MAC addresses.
+Missing alias in a full AF_UNSPEC link observation means empty, not unknown.
+Aliases from the kernel are JSON-escaped; valid UTF-8 is preserved.
+
+The existing RTM_GETLINK dump and RTM_NEWLINK notifications supply these
+observations without additional queries or polling. AF_BRIDGE partial
+notifications are ignored. Duplicate observations do not produce new WATCH
+events. Link removal/rename clears old values, and lost notifications make
+the object unknown until the existing resync completes. REPLACE preserves
+actual observations. Attribute changes neither alter readiness nor trigger
+activation, and are never copied into SAVE. An operation that changes a
+kernel attribute without emitting a full RTNL link notification can only
+be seen on a later notification or existing resync.
