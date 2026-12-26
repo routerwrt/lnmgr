@@ -630,6 +630,37 @@ bool graph_observe_macipvlan(struct node *n, const struct macipvlan_observation 
     return true;
 }
 
+bool graph_observe_tunnel(struct node *n, const struct tunnel_observation *obs)
+{
+    struct tunnel_observation *old = n->tunnel_observed;
+    if (!obs || !obs->kind) {
+        if (!old)
+            return false;
+        free(old);
+        n->tunnel_observed = NULL;
+    } else {
+        /* Compare semantic fields rather than structure padding. */
+        const struct tunnel_attrs *a = &obs->attrs;
+        if (old && old->kind == obs->kind && old->mask == obs->mask &&
+            old->dev_ifindex == obs->dev_ifindex && old->proto == obs->proto &&
+            old->attrs.local == a->local && old->attrs.remote == a->remote &&
+            old->attrs.ttl == a->ttl && old->attrs.tos == a->tos &&
+            old->attrs.pmtudisc == a->pmtudisc && old->attrs.iflags == a->iflags &&
+            old->attrs.oflags == a->oflags && old->attrs.ikey == a->ikey &&
+            old->attrs.okey == a->okey)
+            return false;
+        if (!old) {
+            old = malloc(sizeof(*old));
+            if (!old)
+                return false;
+            n->tunnel_observed = old;
+        }
+        *old = *obs;
+    }
+    n->link_attr_revision++;
+    return true;
+}
+
 bool graph_clear_link_attrs(struct node *n)
 {
     bool changed = n->link_mtu_known || n->link_address_known ||
@@ -644,6 +675,7 @@ bool graph_clear_link_attrs(struct node *n)
     n->bond_refresh_pending = false;
     changed |= graph_observe_bond(n, NULL);
     changed |= graph_observe_macipvlan(n, NULL);
+    changed |= graph_observe_tunnel(n, NULL);
     return changed;
 }
 

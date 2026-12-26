@@ -21,6 +21,7 @@
 #include "kernel/kernel_route.h"
 #include "features/features_bond.h"
 #include "features/features_macipvlan.h"
+#include "features/features_tunnel.h"
 #include <linux/if_link.h>
 #include "signal/signal_address.h"
 #include "signal/signal_route.h"
@@ -669,6 +670,72 @@ static bool json_emit_macipvlan(int fd, const struct node *n)
     return write_all(fd, " }", 2);
 }
 
+static bool json_emit_tunnel(int fd, const struct node *n)
+{
+    const struct tunnel_observation *t = n->tunnel_observed;
+    if (!t && !feature_tunnel_kind(n->kind))
+        return true;
+    if (!t || !link_attrs_visible(n))
+        return fd_printf_nb(fd, ", \"tunnel\": null");
+    if (!fd_printf_nb(fd, ", \"tunnel\": { \"kind\": \"%s\"",
+                      node_kind_lookup(t->kind)->name))
+        return false;
+    const struct tunnel_attrs *a = &t->attrs;
+#define KNOWN(f) (t->mask & (1u << (f)))
+    char buf[INET_ADDRSTRLEN];
+    if (KNOWN(TUN_LOCAL) &&
+        (!inet_ntop(AF_INET, &a->local, buf, sizeof(buf)) ||
+         !fd_printf_nb(fd, ", \"local\": \"%s\"", buf)))
+        return false;
+    if (KNOWN(TUN_REMOTE) &&
+        (!inet_ntop(AF_INET, &a->remote, buf, sizeof(buf)) ||
+         !fd_printf_nb(fd, ", \"remote\": \"%s\"", buf)))
+        return false;
+    if (KNOWN(TUN_DEV) && t->dev_ifindex) {
+        if (!fd_printf_nb(fd, ", \"dev_ifindex\": %u", t->dev_ifindex))
+            return false;
+    } else if (!fd_printf_nb(fd, ", \"dev_ifindex\": null")) {
+        return false;
+    }
+    if (KNOWN(TUN_TTL) &&
+        !(a->ttl ? fd_printf_nb(fd, ", \"ttl\": %u", (unsigned int)a->ttl) :
+                    fd_printf_nb(fd, ", \"ttl\": \"inherit\"")))
+        return false;
+    if (KNOWN(TUN_TOS) &&
+        !(a->tos == 1 ? fd_printf_nb(fd, ", \"tos\": \"inherit\"") :
+                       fd_printf_nb(fd, ", \"tos\": %u", (unsigned int)a->tos)))
+        return false;
+    if (KNOWN(TUN_PMTUDISC) &&
+        !fd_printf_nb(fd, ", \"pmtudisc\": %s", a->pmtudisc ? "true" : "false"))
+        return false;
+    if (KNOWN(TUN_PROTO) &&
+        !fd_printf_nb(fd, ", \"proto\": %u", (unsigned int)t->proto))
+        return false;
+    for (unsigned int out = 0; out < 2; out++) {
+        if (!KNOWN(out ? TUN_OFLAGS : TUN_IFLAGS))
+            continue;
+        char dir = out ? 'o' : 'i';
+        uint16_t flags = out ? a->oflags : a->iflags;
+        if (!fd_printf_nb(fd, ", \"%ckey\": ", dir))
+            return false;
+        if ((flags & TUN_GRE_KEY) && KNOWN(out ? TUN_OKEY : TUN_IKEY)) {
+            if (!fd_printf_nb(fd, "%u", out ? a->okey : a->ikey))
+                return false;
+        } else if (!write_all(fd, "null", 4)) {
+            return false;
+        }
+        if (!fd_printf_nb(fd, ", \"%ccsum\": %s, \"%cseq\": %s",
+                          dir, flags & TUN_GRE_CSUM ? "true" : "false",
+                          dir, flags & TUN_GRE_SEQ ? "true" : "false"))
+            return false;
+        if ((flags & ~(TUN_GRE_KEY | TUN_GRE_CSUM | TUN_GRE_SEQ)) &&
+            !fd_printf_nb(fd, ", \"%cflags\": %u", dir, (unsigned int)flags))
+            return false;
+    }
+#undef KNOWN
+    return write_all(fd, " }", 2);
+}
+
 static bool json_emit_vrf(int fd, const struct node *n)
 {
     bool relevant = n->vrf_ifindex || n->kind == KIND_L3_VRF ||
@@ -905,7 +972,8 @@ static bool json_emit_node_status(int fd, struct node *n,
     return json_emit_action_error(fd, n) && json_emit_master(fd, n) &&
            json_emit_signals_nb(fd, n) && json_emit_addresses(fd, n) &&
            json_emit_routes(fd, n) && json_emit_link_attrs(fd, n) &&
-           json_emit_bond(fd, n) && json_emit_macipvlan(fd, n) && json_emit_vrf(fd, n);
+           json_emit_bond(fd, n) && json_emit_macipvlan(fd, n) &&
+           json_emit_vrf(fd, n) && json_emit_tunnel(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,

@@ -63,6 +63,71 @@ struct field {
     const void *value;
 };
 
+/* Decode the actual kernel kind, even for an unconfigured/generic node.
+ * The two UAPI families share semantics but not attribute numbers. */
+int kernel_tunnel_parse_linkinfo(const struct rtattr *info,
+                                struct tunnel_observation *obs)
+{
+    memset(obs, 0, sizeof(*obs));
+    const struct rtattr *type = nested(info, IFLA_INFO_KIND);
+    const struct rtattr *data = nested(info, IFLA_INFO_DATA);
+    static const node_kind_t kinds[] = {
+        KIND_LINK_GRE, KIND_LINK_GRETAP, KIND_LINK_IPIP, KIND_LINK_SIT
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(kinds); i++) {
+        const char *name = node_kind_lookup(kinds[i])->name;
+        if (matches(type, name, strlen(name) + 1)) {
+            obs->kind = kinds[i];
+            break;
+        }
+    }
+    if (!obs->kind || !data)
+        return 0;
+
+    bool gre = obs->kind == KIND_LINK_GRE || obs->kind == KIND_LINK_GRETAP;
+    struct tunnel_attrs *a = &obs->attrs;
+    const struct {
+        unsigned int type;
+        size_t size;
+        void *value;
+    } fields[] = {
+#define ATTR(g, i, v) { gre ? IFLA_GRE_##g : IFLA_IPTUN_##i, sizeof(v), &(v) }
+        [TUN_DEV] = ATTR(LINK, LINK, obs->dev_ifindex),
+        [TUN_LOCAL] = ATTR(LOCAL, LOCAL, a->local),
+        [TUN_REMOTE] = ATTR(REMOTE, REMOTE, a->remote),
+        [TUN_TTL] = ATTR(TTL, TTL, a->ttl),
+        [TUN_TOS] = ATTR(TOS, TOS, a->tos),
+        [TUN_PMTUDISC] = ATTR(PMTUDISC, PMTUDISC, a->pmtudisc),
+#undef ATTR
+        [TUN_IFLAGS] = {IFLA_GRE_IFLAGS, sizeof(a->iflags), &a->iflags},
+        [TUN_OFLAGS] = {IFLA_GRE_OFLAGS, sizeof(a->oflags), &a->oflags},
+        [TUN_IKEY] = {IFLA_GRE_IKEY, sizeof(a->ikey), &a->ikey},
+        [TUN_OKEY] = {IFLA_GRE_OKEY, sizeof(a->okey), &a->okey},
+        [TUN_PROTO] = {IFLA_IPTUN_PROTO, sizeof(obs->proto), &obs->proto},
+    };
+    int len = RTA_PAYLOAD(data);
+    for (const struct rtattr *r = RTA_DATA(data); RTA_OK(r, len); r = RTA_NEXT(r, len)) {
+        for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
+            if ((gre && i == TUN_PROTO) || (!gre && i >= TUN_IFLAGS && i <= TUN_OKEY))
+                continue;
+            if ((r->rta_type & NLA_TYPE_MASK) != fields[i].type)
+                continue;
+            if (RTA_PAYLOAD(r) != fields[i].size)
+                return -EPROTO;
+            memcpy(fields[i].value, RTA_DATA(r), fields[i].size);
+            obs->mask |= 1u << i;
+            break;
+        }
+    }
+    if (len)
+        return -EPROTO;
+    a->iflags = ntohs(a->iflags);
+    a->oflags = ntohs(a->oflags);
+    a->ikey = ntohl(a->ikey);
+    a->okey = ntohl(a->okey);
+    return 0;
+}
+
 int kernel_tunnel_create(const char *name, node_kind_t kind, const char *dev,
                          const struct tunnel_attrs *attrs)
 {

@@ -483,9 +483,21 @@ Auto activation creates once or verifies an existing tunnel's kind,
 endpoints, binding, protocol and attributes. A mismatch fails rather
 than destroying or changing an existing tunnel; all kernel errors are
 reported through the existing action error mechanism (`tunnel_create`).
-Passive typed nodes may omit the tunnel object and only observe link
-readiness. No polling, remote reachability probes, encryption, or
-automatic reconciliation. Tunnel-specific runtime observation is deferred.
+Passive typed nodes may omit the tunnel object. STATUS and WATCH expose
+a runtime-only `tunnel` object decoded from existing RTNL link dumps
+and notifications (including generic `netdev` nodes). Its `kind`
+identifies the actual driver, independent of configured intent.
+It reports local/remote IPv4 endpoints, `dev_ifindex`, TTL, TOS,
+PMTUDISC, directional GRE keys/checksum/sequence and numeric payload
+protocol for IPIP/SIT. Unknown fields are omitted; an unbound or
+unresolvable underlay has null dev_ifindex. A GRE key without the key
+flag is null, distinct from an explicitly enabled key zero.
+Runtime values are never written to SAVE. Attribute changes emit
+WATCH events without changing activation; identical reports are
+suppressed. Device removal clears observed attributes, and an
+observation gap hides them until a fresh link report.
+No additional polling, remote reachability probes, encryption, or
+automatic reconciliation.
 FOU/GUE, collect-metadata mode, multipoint/multicast tunnels, ignore-df,
 alternative IPIP/SIT payload modes, ISATAP and 6rd are not configured here.
 

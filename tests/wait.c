@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <arpa/inet.h>
 #include <linux/if.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -24,6 +25,8 @@
 #include "vrf_message.h"
 #include "signal/signal_vrf.h"
 #include "kernel/kernel_macipvlan.h"
+#include "kernel/kernel_tunnel.h"
+#include <linux/if_tunnel.h>
 
 /* Deterministically exercise the kernel credential gate, even when the
  * tests run without privileges. The normal case still uses SO_PEERCRED. */
@@ -843,6 +846,184 @@ static void test_macipvlan_observation(void)
     reap_disconnected();
     graph_destroy(g);
     puts("macvlan/ipvlan observation and watch: OK");
+}
+
+/* Native multicast/dump payloads, with asymmetric GRE options and
+ * byte-order sensitive keys. Field changes do not touch readiness. */
+static bool observe_tunnel(struct graph *g, const char *name, uint32_t index,
+                           const char *kind, const struct tunnel_observation *t,
+                           bool remote, bool malformed)
+{
+    union { struct nlmsghdr nh; char buf[512]; } msg = {0};
+    struct nlmsghdr *nh = &msg.nh;
+    nh->nlmsg_type = RTM_NEWLINK;
+    nh->nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    ifi->ifi_index = index;
+    ifi->ifi_flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
+    bond_test_attr(nh, IFLA_IFNAME, name, strlen(name) + 1);
+    if (remote) {
+        int32_t netnsid = 0;
+        bond_test_attr(nh, IFLA_LINK_NETNSID, &netnsid, sizeof(netnsid));
+    }
+    struct rtattr *info = bond_test_attr(nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
+    bond_test_attr(nh, IFLA_INFO_KIND, kind, strlen(kind) + 1);
+    struct rtattr *data = bond_test_attr(nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
+    bool gre = !strcmp(kind, "gre") || !strcmp(kind, "gretap");
+#define ATTR(f, g, i, v) do { if (t->mask & (1u << TUN_##f)) \
+    bond_test_attr(nh, gre ? IFLA_GRE_##g : IFLA_IPTUN_##i, &(v), sizeof(v)); } while (0)
+    ATTR(DEV, LINK, LINK, t->dev_ifindex);
+    ATTR(LOCAL, LOCAL, LOCAL, t->attrs.local);
+    ATTR(REMOTE, REMOTE, REMOTE, t->attrs.remote);
+    ATTR(TTL, TTL, TTL, t->attrs.ttl);
+    ATTR(TOS, TOS, TOS, t->attrs.tos);
+    ATTR(PMTUDISC, PMTUDISC, PMTUDISC, t->attrs.pmtudisc);
+    if (gre) {
+        uint16_t iflags = htons(t->attrs.iflags), oflags = htons(t->attrs.oflags);
+        uint32_t ikey = htonl(t->attrs.ikey), okey = htonl(t->attrs.okey);
+        ATTR(IFLAGS, IFLAGS, UNSPEC, iflags);
+        ATTR(OFLAGS, OFLAGS, UNSPEC, oflags);
+        ATTR(IKEY, IKEY, UNSPEC, ikey);
+        ATTR(OKEY, OKEY, UNSPEC, okey);
+    } else {
+        ATTR(PROTO, UNSPEC, PROTO, t->proto);
+    }
+#undef ATTR
+    if (malformed)
+        bond_test_attr(nh, gre ? IFLA_GRE_TTL : IFLA_IPTUN_TTL,
+                       &index, sizeof(index));
+    bond_test_end(nh, data);
+    bond_test_end(nh, info);
+    assert(nh->nlmsg_len <= sizeof(msg));
+    return signal_netlink_apply(g, nh);
+}
+
+static void test_tunnel_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"id\":\"gre0\",\"type\":\"gre\","
+           "\"enabled\":true,\"auto\":false,\"tunnel\":{\"remote\":\"192.0.2.20\",\"ttl\":64,\"key\":100}}"));
+    assert(!config_add_node_json(g, "{\"id\":\"tap0\",\"type\":\"gretap\",\"auto\":false,\"enabled\":true}"));
+    assert(!config_add_node_json(g, "{\"id\":\"ipip0\",\"type\":\"ipip\",\"auto\":false,\"enabled\":true}"));
+    assert(!config_add_node_json(g, "{\"id\":\"sit0\",\"type\":\"netdev\",\"auto\":false,\"enabled\":true}"));
+    static const char *const names[] = {"gre0", "tap0", "ipip0", "sit0"};
+    static const char *const kinds[] = {"gre", "gretap", "ipip", "sit"};
+    int w[4];
+    struct tunnel_observation t = {
+        .mask = (1u << TUN_PROTO) - 1,
+        .dev_ifindex = 5,
+        .attrs = { .ttl = 64, .tos = 1, .pmtudisc = 1,
+                   .iflags = TUN_GRE_KEY | TUN_GRE_CSUM,
+                   .oflags = TUN_GRE_KEY | TUN_GRE_SEQ,
+                   .ikey = 0, .okey = 0x12345678 }
+    };
+    t.attrs.local = inet_addr("192.0.2.10");
+    t.attrs.remote = inet_addr("192.0.2.20");
+    action_calls = 0;
+    for (unsigned int i = 0; i < ARRAY_SIZE(names); i++) {
+        struct node *n = graph_find_node(g, names[i]);
+        assert(n);
+        n->actions = &count_ops;
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "SUBSCRIBE %s\n", names[i]);
+        w[i] = request(g, cmd, SOCKET_KEEP);
+        expect_line_contains(w[i], i == 3 ? "\"type\": \"snapshot\"" : "\"tunnel\": null");
+        if (i == 2) {
+            t.mask = ((1u << TUN_IFLAGS) - 1) | (1u << TUN_PROTO);
+            t.proto = IPPROTO_IPIP;
+            t.attrs.ttl = 0;
+            t.attrs.tos = 0;
+            t.attrs.pmtudisc = 0;
+        } else if (i == 3) {
+            t.proto = IPPROTO_IPV6;
+            t.attrs.pmtudisc = 1;
+        }
+        assert(observe_tunnel(g, names[i], i + 10, kinds[i], &t, false, false));
+        graph_evaluate(g);
+        socket_notify_subscribers(g, true);
+        expect_line_contains(w[i], i < 2 ?
+            "\"ikey\": 0, \"icsum\": true, \"iseq\": false, \"okey\": 305419896, \"ocsum\": false, \"oseq\": true" :
+            i == 2 ? "\"ttl\": \"inherit\", \"tos\": 0, \"pmtudisc\": false, \"proto\": 4" :
+                     "\"ttl\": \"inherit\", \"tos\": 0, \"pmtudisc\": true, \"proto\": 41");
+        assert(n->state == NODE_ACTIVE && !n->activated);
+        assert(!observe_tunnel(g, names[i], i + 10, kinds[i], &t, false, false));
+        socket_notify_subscribers(g, true);
+        expect_pending(w[i]);
+    }
+    assert(!action_calls);
+    int fd = request(g, "STATUS gre0\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"tunnel\": { \"kind\": \"gre\", \"local\": \"192.0.2.10\", \"remote\": \"192.0.2.20\", \"dev_ifindex\": 5, \"ttl\": 64, \"tos\": \"inherit\"");
+    close(fd);
+    fd = request(g, "STATUS\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"tunnel\": { \"kind\": \"sit\"");
+    close(fd);
+
+    /* Changes on the three other tunnel kinds also publish independently. */
+    t.attrs.tos = 16;
+    t.proto = IPPROTO_IPIP;
+    t.attrs.pmtudisc = 0;
+    assert(observe_tunnel(g, "ipip0", 12, "ipip", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[2], "\"tos\": 16, \"pmtudisc\": false, \"proto\": 4");
+    t.proto = IPPROTO_IPV6;
+    t.attrs.ttl = 32;
+    t.attrs.pmtudisc = 1;
+    assert(observe_tunnel(g, "sit0", 13, "sit", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[3], "\"ttl\": 32, \"tos\": 16, \"pmtudisc\": true, \"proto\": 41");
+    t.mask = (1u << TUN_PROTO) - 1;
+    t.attrs.okey = 201;
+    assert(observe_tunnel(g, "tap0", 11, "gretap", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[1], "\"okey\": 201, \"ocsum\": false, \"oseq\": true");
+    expect_pending(w[0]);
+
+    t.attrs.ttl = 32;
+    t.attrs.remote = inet_addr("192.0.2.30");
+    t.attrs.iflags = 0;
+    t.attrs.oflags = TUN_GRE_KEY;
+    t.attrs.okey = 0;
+    assert(observe_tunnel(g, "gre0", 10, "gre", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"ikey\": null, \"icsum\": false, \"iseq\": false, \"okey\": 0");
+    assert(!observe_tunnel(g, "gre0", 10, "gre", &t, false, true));
+    expect_pending(w[0]);
+    assert(observe_tunnel(g, "gre0", 10, "gre", &t, true, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"remote\": \"192.0.2.30\", \"dev_ifindex\": null, \"ttl\": 32");
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"tunnel\": { \"remote\": \"192.0.2.20\", \"ttl\": 64, \"key\": 100 }", "192.0.2.30");
+    close(fd);
+
+    /* A missing TTL/key is not silently treated as inherited/zero. */
+    t.mask = 0;
+    assert(observe_tunnel(g, "gre0", 10, "gre", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_filtered(w[0], "\"tunnel\": { \"kind\": \"gre\", \"dev_ifindex\": null }", "\"ttl\"");
+    signal_netlink_invalidate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"tunnel\": null");
+    struct node *n = graph_find_node(g, "gre0");
+    assert(observe_tunnel(g, "gre0", 10, "gre", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"kind\": \"gre\"");
+    assert(observe_link(g, "gre0", 10, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"tunnel\": null");
+    assert(!n->tunnel_observed);
+    assert(observe_tunnel(g, "gre0", 20, "ipip", &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"kind\": \"ipip\"");
+    assert(observe_link(g, "gre0", 20, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP, AF_UNSPEC, RTM_NEWLINK));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"tunnel\": null");
+    assert(!n->tunnel_observed && !action_calls);
+    for (unsigned int i = 0; i < ARRAY_SIZE(w); i++)
+        close(w[i]);
+    reap_disconnected();
+    graph_destroy(g);
+    puts("tunnel observation and watch: OK");
 }
 
 static void test_link_attribute_observation(void)
@@ -2386,6 +2567,7 @@ int main(void)
     test_link_attribute_observation();
     test_bond_observation();
     test_macipvlan_observation();
+    test_tunnel_observation();
     test_route_observation();
     test_vrf_observation();
     test_external_netdevs();

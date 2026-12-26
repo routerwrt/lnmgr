@@ -60,6 +60,7 @@ struct observed_route;
 struct observed_vrf;
 struct bond_observation;
 struct macipvlan_observation;
+struct tunnel_observation;
 
 /*
  * Dependency edge
@@ -98,6 +99,7 @@ struct node {
     struct bond_observation *bond_observed; /* allocated only for kernel bonds */
     bool bond_refresh_pending;
     struct macipvlan_observation *macipvlan_observed; /* allocated only for these kernel links */
+    struct tunnel_observation *tunnel_observed; /* allocated only for kernel tunnels */
     char *link_alias; /* NULL for known-empty or unknown; allocate only nonempty */
     struct observed_address *observed_addresses;
     uint32_t ipv4_revision, ipv6_revision; /* address-set changes only */
@@ -189,6 +191,7 @@ bool graph_observe_link(struct node *n, unsigned int ifindex,
 bool graph_observe_link_attrs(struct node *n, const struct link_attrs *attrs);
 bool graph_clear_link_attrs(struct node *n);
 bool graph_observe_bond(struct node *n, const struct bond_observation *obs);
+bool graph_observe_tunnel(struct node *n, const struct tunnel_observation *obs);
 bool graph_observe_macipvlan(struct node *n, const struct macipvlan_observation *obs);
 
 struct explain graph_explain_node(struct graph *g, const char *id);
