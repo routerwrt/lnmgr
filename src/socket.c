@@ -675,6 +675,23 @@ static bool json_emit_macipvlan(int fd, const struct node *n)
 static bool json_emit_tunnel(int fd, const struct node *n)
 {
     const struct tunnel_observation *t = n->tunnel_observed;
+    if ((t && t->kind == KIND_LINK_XFRM) || (!t && n->kind == KIND_LINK_XFRM)) {
+        if (!t || !link_attrs_visible(n))
+            return fd_printf_nb(fd, ", \"xfrm\": null");
+        if (!fd_printf_nb(fd, ", \"xfrm\": { \"external\": %s",
+                          t->external ? "true" : "false"))
+            return false;
+        if ((t->mask & (1u << TUN_IF_ID)) &&
+            !fd_printf_nb(fd, ", \"if_id\": %u", t->if_id))
+            return false;
+        if ((t->mask & (1u << TUN_DEV)) && t->dev_ifindex) {
+            if (!fd_printf_nb(fd, ", \"dev_ifindex\": %u", t->dev_ifindex))
+                return false;
+        } else if (!fd_printf_nb(fd, ", \"dev_ifindex\": null")) {
+            return false;
+        }
+        return write_all(fd, " }", 2);
+    }
     if (!t && !feature_tunnel_kind(n->kind))
         return true;
     if (!t || !link_attrs_visible(n))
@@ -703,6 +720,15 @@ static bool json_emit_tunnel(int fd, const struct node *n)
             return false;
     } else if (!fd_printf_nb(fd, ", \"dev_ifindex\": null")) {
         return false;
+    }
+    if (feature_vti_kind(t->kind)) {
+        if (KNOWN(TUN_IKEY) && !fd_printf_nb(fd, ", \"ikey\": %u", a->ikey))
+            return false;
+        if (KNOWN(TUN_OKEY) && !fd_printf_nb(fd, ", \"okey\": %u", a->okey))
+            return false;
+        if (KNOWN(TUN_FWMARK) && !fd_printf_nb(fd, ", \"fwmark\": %u", a->fwmark))
+            return false;
+        return write_all(fd, " }", 2);
     }
     if (ipv6) {
         if (KNOWN(TUN_TTL) &&

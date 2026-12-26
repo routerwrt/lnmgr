@@ -1163,6 +1163,151 @@ static void test_tunnel6_observation(void)
     puts("IPv6 tunnel observation and watch: OK");
 }
 
+/* Native VTI and XFRM linkinfo payloads. Marks use different byte
+ * orders and XFRM external is a zero-length attribute, not a byte. */
+static bool observe_ipsec(struct graph *g, const char *name, const char *kind,
+                          unsigned int index, struct tunnel_observation *t,
+                          bool malformed, bool remote_ns)
+{
+    union { struct nlmsghdr nh; char buf[512]; } msg = {0};
+    struct nlmsghdr *nh = &msg.nh;
+    nh->nlmsg_type = RTM_NEWLINK;
+    nh->nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    ifi->ifi_index = index;
+    ifi->ifi_flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
+    bond_test_attr(nh, IFLA_IFNAME, name, strlen(name) + 1);
+    if (remote_ns) {
+        int32_t netnsid = 0;
+        bond_test_attr(nh, IFLA_LINK_NETNSID, &netnsid, sizeof(netnsid));
+    }
+    struct rtattr *info = bond_test_attr(nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
+    bond_test_attr(nh, IFLA_INFO_KIND, kind, strlen(kind) + 1);
+    struct rtattr *data = bond_test_attr(nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
+#define ATTR(f, id, v) do { if (t->mask & (1u << TUN_##f))     bond_test_attr(nh, id, &(v), sizeof(v)); } while (0)
+    if (!strcmp(kind, "xfrm")) {
+        ATTR(DEV, IFLA_XFRM_LINK, t->dev_ifindex);
+        ATTR(IF_ID, IFLA_XFRM_IF_ID, t->if_id);
+        if (t->external || malformed)
+            bond_test_attr(nh, IFLA_XFRM_COLLECT_METADATA, &index, malformed ? 4 : 0);
+    } else {
+        ATTR(DEV, IFLA_VTI_LINK, t->dev_ifindex);
+        if (!strcmp(kind, "vti6")) {
+            ATTR(LOCAL, IFLA_VTI_LOCAL, t->ip6.local);
+            ATTR(REMOTE, IFLA_VTI_REMOTE, t->ip6.remote);
+        } else {
+            ATTR(LOCAL, IFLA_VTI_LOCAL, t->attrs.local);
+            ATTR(REMOTE, IFLA_VTI_REMOTE, t->attrs.remote);
+        }
+        uint32_t ikey = htonl(t->attrs.ikey), okey = htonl(t->attrs.okey);
+        ATTR(IKEY, IFLA_VTI_IKEY, ikey);
+        ATTR(OKEY, IFLA_VTI_OKEY, okey);
+        ATTR(FWMARK, IFLA_VTI_FWMARK, t->attrs.fwmark);
+        if (malformed)
+            bond_test_attr(nh, IFLA_VTI_FWMARK, &index, 1);
+    }
+#undef ATTR
+    bond_test_end(nh, data);
+    bond_test_end(nh, info);
+    return signal_netlink_apply(g, nh);
+}
+
+static void test_ipsec_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"id\":\"v0\",\"type\":\"vti\",\"enabled\":true,"
+           "\"auto\":false,\"tunnel\":{\"remote\":\"192.0.2.20\",\"key\":100,\"fwmark\":42}}"));
+    assert(!config_add_node_json(g, "{\"id\":\"v6\",\"type\":\"vti6\",\"auto\":false,\"enabled\":true}"));
+    assert(!config_add_node_json(g, "{\"id\":\"x0\",\"type\":\"xfrm\",\"enabled\":true,"
+           "\"auto\":false,\"xfrm\":{\"if_id\":300}}"));
+    assert(!config_add_node_json(g, "{\"id\":\"xe\",\"type\":\"netdev\",\"auto\":false,\"enabled\":true}"));
+    const char *names[] = {"v0", "v6", "x0", "xe"};
+    const char *kinds[] = {"vti", "vti6", "xfrm", "xfrm"};
+    const char *expected[] = {
+        "\"tunnel\": { \"kind\": \"vti\", \"local\": \"192.0.2.10\", \"remote\": \"192.0.2.20\", \"dev_ifindex\": 5, \"ikey\": 0, \"okey\": 305419896, \"fwmark\": 42 }",
+        "\"tunnel\": { \"kind\": \"vti6\", \"local\": \"fd00:90::10\", \"remote\": \"fd00:90::20\", \"dev_ifindex\": 5, \"ikey\": 0, \"okey\": 305419896, \"fwmark\": 42 }",
+        "\"xfrm\": { \"external\": false, \"if_id\": 300, \"dev_ifindex\": 5 }",
+        "\"xfrm\": { \"external\": true, \"dev_ifindex\": null }"
+    };
+    struct tunnel_observation t = {
+        .mask = (1u << TUN_DEV) | (1u << TUN_LOCAL) | (1u << TUN_REMOTE) |
+                (1u << TUN_IKEY) | (1u << TUN_OKEY) | (1u << TUN_FWMARK),
+        .dev_ifindex = 5, .attrs = {.okey = 0x12345678, .fwmark = 42}
+    };
+    t.attrs.local = inet_addr("192.0.2.10");
+    t.attrs.remote = inet_addr("192.0.2.20");
+    assert(inet_pton(AF_INET6, "fd00:90::10", t.ip6.local) == 1);
+    assert(inet_pton(AF_INET6, "fd00:90::20", t.ip6.remote) == 1);
+    struct tunnel_observation v = t;
+    int w[4];
+    action_calls = 0;
+    for (unsigned int i = 0; i < ARRAY_SIZE(names); i++) {
+        struct node *n = graph_find_node(g, names[i]);
+        assert(n);
+        n->actions = &count_ops;
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "SUBSCRIBE %s\n", names[i]);
+        w[i] = request(g, cmd, SOCKET_KEEP);
+        expect_line_contains(w[i], i < 2 ? "\"tunnel\": null" :
+                                  i == 2 ? "\"xfrm\": null" : "\"type\": \"snapshot\"");
+        if (i == 2) {
+            t.mask = (1u << TUN_DEV) | (1u << TUN_IF_ID);
+            t.if_id = 300;
+        } else if (i == 3) {
+            t.mask = 0;
+            t.external = true;
+        }
+        assert(observe_ipsec(g, names[i], kinds[i], i + 90, &t, false, false));
+        graph_evaluate(g);
+        socket_notify_subscribers(g, true);
+        expect_line_contains(w[i], expected[i]);
+        assert(n->state == NODE_ACTIVE && !n->activated);
+        assert(!observe_ipsec(g, names[i], kinds[i], i + 90, &t, false, false));
+        assert(!observe_ipsec(g, names[i], kinds[i], i + 90, &t, true, false));
+        socket_notify_subscribers(g, true);
+        expect_pending(w[i]);
+    }
+    v.attrs.fwmark = 99;
+    assert(observe_ipsec(g, "v0", "vti", 90, &v, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[0], "\"fwmark\": 99");
+    v.attrs.okey = 0;
+    assert(observe_ipsec(g, "v6", "vti6", 91, &v, false, true));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[1], "\"dev_ifindex\": null, \"ikey\": 0, \"okey\": 0, \"fwmark\": 99");
+    t.mask = (1u << TUN_IF_ID);
+    t.if_id = 301;
+    t.external = false;
+    assert(observe_ipsec(g, "x0", "xfrm", 92, &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[2], "\"xfrm\": { \"external\": false, \"if_id\": 301, \"dev_ifindex\": null }");
+    int fd = request(g, "STATUS x0\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"if_id\": 301");
+    close(fd);
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"xfrm\": { \"if_id\": 300 }", "\"if_id\": 301");
+    close(fd);
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"fwmark\": 42", "\"fwmark\": 99");
+    close(fd);
+    signal_netlink_invalidate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[2], "\"xfrm\": null");
+    assert(observe_ipsec(g, "x0", "xfrm", 92, &t, false, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[2], "\"if_id\": 301");
+    assert(observe_link(g, "x0", 92, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w[2], "\"xfrm\": null");
+    assert(!graph_find_node(g, "x0")->tunnel_observed && !action_calls);
+    for (unsigned int i = 0; i < ARRAY_SIZE(w); i++)
+        close(w[i]);
+    reap_disconnected();
+    graph_destroy(g);
+    puts("VTI/VTI6/XFRM observation and watch: OK");
+}
+
 /* Model GETLINK payloads, not the creation request: notably VXLAN's
  * TTL_INHERIT is a byte in these messages. */
 static bool observe_overlay(struct graph *g, const char *name, uint32_t index,
@@ -2926,6 +3071,7 @@ int main(void)
     test_tunnel_observation();
     test_tunnel6_observation();
     test_overlay_observation();
+    test_ipsec_observation();
     test_route_observation();
     test_vrf_observation();
     test_external_netdevs();

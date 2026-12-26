@@ -629,7 +629,13 @@ with RTM_GETLINK. They support generic link attributes (except Ethernet
 MAC), addresses, routes and VRF membership. A mismatching existing link
 is rejected without changing or deleting it. Passive nodes may omit
 their creation feature. SAVE preserves configured attributes; the
-kind-specific runtime observer is a separate step.
+kind-specific runtime observer uses existing RTM_NEWLINK notifications and
+GETLINK dumps. STATUS/WATCH report VTI/VTI6 endpoints, lower ifindex,
+directional keys and fwmark in the tunnel object, and XFRM interface ID,
+external mode and lower ifindex in the xfrm object. Values come from the
+kernel rather than configured intent. Attribute-only changes produce events
+without reactivation, and absence or invalidation clears/hides observations.
+No additional polling or XFRM policy/SA subscription is required.
 
 See `examples/basic_ipsec.json`: the independent veth underlay, VTI/VTI6,
 bound and unbound XFRM interfaces, external mode and explicit VRF routes

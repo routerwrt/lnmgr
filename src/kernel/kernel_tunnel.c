@@ -66,6 +66,57 @@ struct field {
     const void *value;
 };
 
+/* VTI keys are always marks, not conditional GRE key flags. XFRM
+ * metadata mode is an NLA_FLAG, and its interface ID is host order. */
+static int parse_ipsec(const struct rtattr *data, struct tunnel_observation *obs)
+{
+    bool xfrm = obs->kind == KIND_LINK_XFRM;
+    bool ipv6 = obs->kind == KIND_LINK_VTI6;
+    struct tunnel_attrs *a = &obs->attrs;
+    const struct {
+        unsigned int type;
+        size_t size;
+        void *value;
+    } fields[] = {
+        [TUN_DEV] = {xfrm ? IFLA_XFRM_LINK : IFLA_VTI_LINK,
+                     sizeof(obs->dev_ifindex), &obs->dev_ifindex},
+        [TUN_LOCAL] = {IFLA_VTI_LOCAL, ipv6 ? 16 : 4,
+                       ipv6 ? (void *)obs->ip6.local : (void *)&a->local},
+        [TUN_REMOTE] = {IFLA_VTI_REMOTE, ipv6 ? 16 : 4,
+                        ipv6 ? (void *)obs->ip6.remote : (void *)&a->remote},
+        [TUN_IKEY] = {IFLA_VTI_IKEY, sizeof(a->ikey), &a->ikey},
+        [TUN_OKEY] = {IFLA_VTI_OKEY, sizeof(a->okey), &a->okey},
+        [TUN_FWMARK] = {IFLA_VTI_FWMARK, sizeof(a->fwmark), &a->fwmark},
+        [TUN_IF_ID] = {IFLA_XFRM_IF_ID, sizeof(obs->if_id), &obs->if_id},
+    };
+    int len = RTA_PAYLOAD(data);
+    for (const struct rtattr *r = RTA_DATA(data); RTA_OK(r, len); r = RTA_NEXT(r, len)) {
+        unsigned int type = r->rta_type & NLA_TYPE_MASK;
+        if (xfrm && type == IFLA_XFRM_COLLECT_METADATA) {
+            if (RTA_PAYLOAD(r))
+                return -EPROTO;
+            obs->external = true;
+            continue;
+        }
+        for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
+            if (!fields[i].type ||
+                (xfrm ? i != TUN_DEV && i != TUN_IF_ID : i == TUN_IF_ID) ||
+                type != fields[i].type)
+                continue;
+            if (RTA_PAYLOAD(r) != fields[i].size)
+                return -EPROTO;
+            memcpy(fields[i].value, RTA_DATA(r), fields[i].size);
+            obs->mask |= 1u << i;
+            break;
+        }
+    }
+    if (len)
+        return -EPROTO;
+    a->ikey = ntohl(a->ikey);
+    a->okey = ntohl(a->okey);
+    return 0;
+}
+
 /* Decode the actual kernel kind, even for an unconfigured/generic node.
  * The two UAPI families share semantics but not attribute numbers. */
 int kernel_tunnel_parse_linkinfo(const struct rtattr *info,
@@ -76,7 +127,8 @@ int kernel_tunnel_parse_linkinfo(const struct rtattr *info,
     const struct rtattr *data = nested(info, IFLA_INFO_DATA);
     static const node_kind_t kinds[] = {
         KIND_LINK_GRE, KIND_LINK_GRETAP, KIND_LINK_IPIP, KIND_LINK_SIT,
-        KIND_LINK_IP6GRE, KIND_LINK_IP6GRETAP, KIND_LINK_IP6TNL
+        KIND_LINK_IP6GRE, KIND_LINK_IP6GRETAP, KIND_LINK_IP6TNL,
+        KIND_LINK_VTI, KIND_LINK_VTI6, KIND_LINK_XFRM
     };
     for (size_t i = 0; i < ARRAY_SIZE(kinds); i++) {
         const char *name = node_kind_lookup(kinds[i])->name;
@@ -85,8 +137,14 @@ int kernel_tunnel_parse_linkinfo(const struct rtattr *info,
             break;
         }
     }
-    if (!obs->kind || !data)
+    if (!obs->kind || !data) {
+        if (!data && obs->kind == KIND_LINK_XFRM)
+            obs->kind = 0;
         return 0;
+    }
+    if (obs->kind == KIND_LINK_VTI || obs->kind == KIND_LINK_VTI6 ||
+        obs->kind == KIND_LINK_XFRM)
+        return parse_ipsec(data, obs);
 
     bool ipv6 = obs->kind == KIND_LINK_IP6GRE ||
                 obs->kind == KIND_LINK_IP6GRETAP || obs->kind == KIND_LINK_IP6TNL;
