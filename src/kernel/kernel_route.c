@@ -11,19 +11,22 @@
 
 int ip_route_format_json(const struct ip_route *route, char *buf, size_t len)
 {
-    char dst[IP_ADDRESS_TEXT_SIZE], via[INET6_ADDRSTRLEN];
-    if (ip_address_format(&route->dst, dst, sizeof(dst)) < 0)
+    char dst[IP_ADDRESS_TEXT_SIZE], via[INET6_ADDRSTRLEN], src[INET6_ADDRSTRLEN];
+    if (ip_address_format(&route->dst, dst, sizeof(dst)) < 0 ||
+        (route->has_via && !inet_ntop(route->dst.family, route->via, via, sizeof(via))) ||
+        (route->has_src && !inet_ntop(route->dst.family, route->src, src, sizeof(src))))
         return -EINVAL;
-    int n;
-    if (route->has_via) {
-        if (!inet_ntop(route->dst.family, route->via, via, sizeof(via)))
-            return -EINVAL;
-        n = snprintf(buf, len, "{ \"dst\": \"%s\", \"via\": \"%s\", \"metric\": %" PRIu32 " }",
-                     dst, via, route->metric);
-    } else {
-        n = snprintf(buf, len, "{ \"dst\": \"%s\", \"metric\": %" PRIu32 " }",
-                     dst, route->metric);
-    }
+
+    int n = snprintf(buf, len,
+                     "{ \"dst\": \"%s\"%s%s%s%s%s%s, \"metric\": %" PRIu32
+                     ", \"table\": %" PRIu32 "%s }",
+                     dst,
+                     route->has_via ? ", \"via\": \"" : "",
+                     route->has_via ? via : "", route->has_via ? "\"" : "",
+                     route->has_src ? ", \"src\": \"" : "",
+                     route->has_src ? src : "", route->has_src ? "\"" : "",
+                     route->metric, route->table,
+                     route->onlink ? ", \"onlink\": true" : "");
     return n >= 0 && (size_t)n < len ? 0 : -ENOSPC;
 }
 
@@ -55,12 +58,12 @@ static bool route_matches(const struct nlmsghdr *nh, unsigned int index,
     const struct rtmsg *m = NLMSG_DATA(nh);
     if (m->rtm_family != r->dst.family || m->rtm_dst_len != r->dst.prefixlen ||
         m->rtm_src_len || m->rtm_tos || m->rtm_type != RTN_UNICAST ||
-        m->rtm_scope != route_scope(r) || (m->rtm_flags & RTNH_F_ONLINK))
+        m->rtm_scope != route_scope(r) || !!(m->rtm_flags & RTNH_F_ONLINK) != r->onlink)
         return false;
 
     size_t bytes = r->dst.family == AF_INET ? 4 : 16;
     static const uint8_t zero[16];
-    const void *dst = NULL, *via = NULL;
+    const void *dst = NULL, *via = NULL, *src = NULL;
     uint32_t oif = 0, metric = 0, table = m->rtm_table;
     int len = RTM_PAYLOAD(nh);
     for (struct rtattr *a = RTM_RTA(m); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
@@ -75,6 +78,11 @@ static bool route_matches(const struct nlmsghdr *nh, unsigned int index,
             if (RTA_PAYLOAD(a) != bytes)
                 return false;
             via = RTA_DATA(a);
+            break;
+        case RTA_PREFSRC:
+            if (RTA_PAYLOAD(a) != bytes)
+                return false;
+            src = RTA_DATA(a);
             break;
         case RTA_OIF: value = &oif; break;
         case RTA_PRIORITY: value = &metric; break;
@@ -97,9 +105,10 @@ static bool route_matches(const struct nlmsghdr *nh, unsigned int index,
 
     if (!dst && r->dst.prefixlen)
         return false;
-    return !len && table == RT_TABLE_MAIN && oif == index &&
+    return !len && table == r->table && oif == index &&
            metric == r->metric && !memcmp(dst ? dst : zero, r->dst.bytes, bytes) &&
-           (r->has_via ? via && !memcmp(via, r->via, bytes) : !via);
+           (r->has_via ? via && !memcmp(via, r->via, bytes) : !via) &&
+           (!r->has_src || (src && !memcmp(src, r->src, bytes)));
 }
 
 /* Only used on EEXIST (e.g. daemon restart). This is an isolated,
@@ -180,6 +189,9 @@ int kernel_route_add(const char *ifname, const struct ip_route *route)
     else
         return -EINVAL;
 
+    if (!route->table || (route->onlink && !route->has_via))
+        return -EINVAL;
+
     int index = kernel_link_get_ifindex(ifname);
     if (index <= 0)
         return index < 0 ? index : -ENODEV;
@@ -187,7 +199,7 @@ int kernel_route_add(const char *ifname, const struct ip_route *route)
     struct {
         struct nlmsghdr nh;
         struct rtmsg rtm;
-        char attrs[2 * RTA_SPACE(16) + 2 * RTA_SPACE(sizeof(uint32_t))];
+        char attrs[3 * RTA_SPACE(16) + 3 * RTA_SPACE(sizeof(uint32_t))];
     } req = {0};
 
     req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.rtm));
@@ -195,7 +207,9 @@ int kernel_route_add(const char *ifname, const struct ip_route *route)
     req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
     req.rtm.rtm_family = route->dst.family;
     req.rtm.rtm_dst_len = route->dst.prefixlen;
-    req.rtm.rtm_table = RT_TABLE_MAIN;
+    req.rtm.rtm_table = route->table <= UINT8_MAX ? route->table : RT_TABLE_UNSPEC;
+    if (route->onlink)
+        req.rtm.rtm_flags |= RTNH_F_ONLINK;
     req.rtm.rtm_protocol = RTPROT_STATIC;
     req.rtm.rtm_scope = route_scope(route);
     req.rtm.rtm_type = RTN_UNICAST;
@@ -204,6 +218,10 @@ int kernel_route_add(const char *ifname, const struct ip_route *route)
         put_attr(&req.nh, RTA_DST, route->dst.bytes, bytes);
     if (route->has_via)
         put_attr(&req.nh, RTA_GATEWAY, route->via, bytes);
+    if (route->has_src)
+        put_attr(&req.nh, RTA_PREFSRC, route->src, bytes);
+    if (route->table > UINT8_MAX)
+        put_attr(&req.nh, RTA_TABLE, &route->table, sizeof(route->table));
     uint32_t oif = index;
     put_attr(&req.nh, RTA_OIF, &oif, sizeof(oif));
     if (route->metric)

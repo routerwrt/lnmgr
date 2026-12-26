@@ -586,21 +586,41 @@ The keys follow iproute2 terminology:
 - `metric` is an optional unsigned 32-bit route priority. The effective
   default is 0 for IPv4 and 1024 for IPv6 (IPv6 metric 0 is also
   normalized to 1024, matching Linux).
-- The output device is implicit: the containing node. Routes are
-  unicast, protocol static, in the main routing table. Arbitrary
-  tables, policy rules, onlink overrides and multipath are not supported
-  by this initial feature.
+- `table` is an optional numeric routing table ID (1 through 4294967295).
+  The default is 254 (main). Table names and policy routing rules are not
+  interpreted; use numeric IDs. Creating a route in another table does
+  not create a rule selecting that table.
+- `src` is an optional preferred local source address of the same family
+  as the destination, without a prefix. It does not assign that address
+  or change forwarded packets. Linux validates its usability.
+- `onlink` is an optional boolean, default false. True requires a gateway
+  and tells Linux to treat that gateway as directly attached, even if it
+  is outside the configured subnet. It does not test reachability.
+- The output device is implicit: the containing node. Routes are unicast,
+  protocol static. Policy rules and multipath are not configured here.
 
-Routes with the same destination/prefix and effective metric on one node
-are rejected rather than interpreted as ECMP. Distinct metrics are allowed.
-SAVE emits normalized destinations (including explicit default prefixes)
-and effective metrics, in configured order.
+For example, with `192.0.2.2/24` configured on WAN:
+
+```json
+{"dst":"default","via":"198.51.100.1","src":"192.0.2.2","table":1000,"metric":100,"onlink":true}
+```
+
+Routes with the same destination/prefix, table and effective metric on
+one node are rejected rather than interpreted as ECMP. Distinct metrics
+or tables are allowed. SAVE emits normalized destinations (including
+explicit default prefixes), effective metrics and numeric tables in
+configured order, with configured preferred sources and true onlink
+flags.
 
 Auto activation adds routes after link setup and configured local
 addresses, in array order. It does not wait for carrier or IPv6 DAD;
 the kernel decides whether a requested gateway is reachable. A
-compatible existing route is accepted after a read-only exact-match
-check on EEXIST. A conflicting route is not replaced or removed.
+compatible existing route is accepted after a read-only compatibility
+check on EEXIST. Table, onlink and explicit preferred source must
+match, in addition to the destination, output interface, gateway,
+scope and metric. An omitted preferred source does not constrain an
+existing route's source selection. A conflicting route is not replaced
+or removed.
 
 A kernel rejection stops activation and reports the original errno,
 operation `route_add` and the failed `route` object. Previously
@@ -631,16 +651,17 @@ STATUS and WATCH include an observed `routes` array, for example:
 
 ```json
 "routes": [
-    {"dst": "0.0.0.0/0", "via": "192.0.2.1", "metric": 100, "table": 254, "proto": 4, "scope": 0},
-    {"dst": "192.0.2.0/24", "src": "192.0.2.2", "metric": 0, "table": 254, "proto": 2, "scope": 253},
-    {"dst": "::/0", "via": "fe80::1", "metric": 1024, "table": 254, "proto": 9, "scope": 0}
+    {"dst": "0.0.0.0/0", "via": "192.0.2.1", "metric": 100, "table": 254, "proto": 4, "scope": 0, "onlink": false},
+    {"dst": "192.0.2.0/24", "src": "192.0.2.2", "metric": 0, "table": 254, "proto": 2, "scope": 253, "onlink": false},
+    {"dst": "::/0", "via": "fe80::1", "metric": 1024, "table": 254, "proto": 9, "scope": 0, "onlink": false}
 ]
 ```
 
 Fields follow iproute2 terminology. Destinations use explicit CIDR
 prefixes; `via` and preferred `src` appear only when present. Table,
 protocol and scope use numeric kernel values, e.g. table 254 is main,
-protocol 2 is kernel and 4 is static. Output order is deterministic.
+protocol 2 is kernel and 4 is static. The boolean `onlink` reports
+RTNH_F_ONLINK. Output order is deterministic.
 The node identifies the output interface. Observations are limited to
 ordinary IPv4/IPv6 single-nexthop unicast routes with an explicit output
 interface, in any routing table. Policy rules, source-specific and
@@ -666,8 +687,8 @@ later kernel event permits a complete snapshot.
 `WAIT default4/default6` and their negative `no_default4/no_default6`
 forms require a known route observation. `default4_changed` and
 `default6_changed` compare the respective observed main-table default
-sets, including gateway, metric, table, protocol, scope and preferred
-source. `routes_changed` wakes on changes in any supported route on
+sets, including gateway, metric, table, protocol, scope, preferred
+source and onlink. `routes_changed` wakes on changes in any supported route on
 that node, regardless of origin or address family. Identical route
 renewals do not emit changes. A first complete observation establishes
 a baseline; changes are evaluated at event-batch boundaries, not replayed.

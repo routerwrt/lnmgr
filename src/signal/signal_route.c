@@ -16,7 +16,7 @@ int signal_route_family(const char *name)
 
 static bool is_default(const struct observed_route *r)
 {
-    return r->table == RT_TABLE_MAIN && !r->route.dst.prefixlen;
+    return r->route.table == RT_TABLE_MAIN && !r->route.dst.prefixlen;
 }
 
 bool signal_route_default(const struct node *n, int family)
@@ -92,8 +92,8 @@ static int key_cmp(const struct observed_route *a, const struct observed_route *
     int c = memcmp(&a->route.dst, &b->route.dst, sizeof(a->route.dst));
     if (c)
         return c;
-    if (a->table != b->table)
-        return a->table < b->table ? -1 : 1;
+    if (a->route.table != b->route.table)
+        return a->route.table < b->route.table ? -1 : 1;
     if (a->route.metric != b->route.metric)
         return a->route.metric < b->route.metric ? -1 : 1;
     return 0;
@@ -113,9 +113,11 @@ static int route_cmp(const struct observed_route *a, const struct observed_route
         return (int)a->proto - b->proto;
     if (a->scope != b->scope)
         return (int)a->scope - b->scope;
-    if (a->has_src != b->has_src)
-        return (int)a->has_src - b->has_src;
-    return memcmp(a->src, b->src, sizeof(a->src));
+    if (a->route.onlink != b->route.onlink)
+        return (int)a->route.onlink - b->route.onlink;
+    if (a->route.has_src != b->route.has_src)
+        return (int)a->route.has_src - b->route.has_src;
+    return memcmp(a->route.src, b->route.src, sizeof(a->route.src));
 }
 
 /* Observe ordinary unicast routes with an explicit output interface.
@@ -140,7 +142,9 @@ bool signal_route_apply(struct graph *g, const struct nlmsghdr *nh, bool snapsho
 
     struct observed_route r = {
         .route.dst = { .family = m->rtm_family, .prefixlen = m->rtm_dst_len },
-        .table = m->rtm_table, .proto = m->rtm_protocol, .scope = m->rtm_scope,
+        .route.table = m->rtm_table,
+        .route.onlink = !!(m->rtm_flags & RTNH_F_ONLINK),
+        .proto = m->rtm_protocol, .scope = m->rtm_scope,
     };
     bool unsupported = m->rtm_type != RTN_UNICAST;
     bool have_dst = false;
@@ -164,12 +168,12 @@ bool signal_route_apply(struct graph *g, const struct nlmsghdr *nh, bool snapsho
         case RTA_PREFSRC:
             if (RTA_PAYLOAD(a) != size)
                 goto malformed;
-            memcpy(r.src, RTA_DATA(a), size);
-            r.has_src = true;
+            memcpy(r.route.src, RTA_DATA(a), size);
+            r.route.has_src = true;
             break;
         case RTA_OIF: value = &index; break;
         case RTA_PRIORITY: value = &r.route.metric; break;
-        case RTA_TABLE: value = &r.table; break;
+        case RTA_TABLE: value = &r.route.table; break;
         case RTA_MULTIPATH:
         case RTA_NH_ID:
         case RTA_VIA:

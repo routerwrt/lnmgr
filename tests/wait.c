@@ -707,6 +707,8 @@ static void test_address_observation(void)
     puts("address observation and wait: OK");
 }
 
+static uint32_t observed_route_flags;
+
 static bool observe_route(struct graph *g, unsigned int type, int family,
                           unsigned int index, const char *dst, const char *via,
                           uint32_t table, uint32_t metric, bool snapshot)
@@ -725,6 +727,7 @@ static bool observe_route(struct graph *g, unsigned int type, int family,
     msg.rtm.rtm_type = RTN_UNICAST;
     msg.rtm.rtm_scope = via ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
     msg.rtm.rtm_protocol = RTPROT_STATIC;
+    msg.rtm.rtm_flags = observed_route_flags;
     size_t size = family == AF_INET ? 4 : 16;
     uint8_t gw[16];
     if (via)
@@ -840,6 +843,33 @@ static void test_route_observation(void)
     socket_notify_subscribers(g, true);
     expect(c6, ok); expect(rc, ok);
     expect_line_contains(watch, "\"via\": \"fe80::2\"");
+
+    /* A replacement only changing onlink is a route/default set change.
+     * The old row must disappear from the snapshot; readiness stays true. */
+    c6 = request(g, "WAIT wan default6_changed\n", SOCKET_KEEP);
+    rc = request(g, "WAIT wan routes_changed\n", SOCKET_KEEP);
+    observed_route_flags = RTNH_F_ONLINK;
+    assert(!observe_route(g, RTM_NEWROUTE, AF_INET6, 2, "::/0", "fe80::2",
+                          RT_TABLE_MAIN, 1024, false));
+    assert(g->route_resync);
+    g->route_resync = false;
+    signal_route_dump_begin(g);
+    assert(observe_route(g, RTM_NEWROUTE, AF_INET6, 2, "::/0", "fe80::2",
+                         RT_TABLE_MAIN, 1024, true));
+    assert(signal_route_dump_end(g, true));
+    socket_notify_subscribers(g, true);
+    expect(c6, ok); expect(rc, ok);
+    assert(wan->observed_routes && wan->observed_routes->route.onlink &&
+           !wan->observed_routes->next && signal_route_default(wan, AF_INET6));
+    expect_line_contains(watch, "\"onlink\": true");
+    int status = request(g, "STATUS wan\n", SOCKET_CLOSE);
+    expect_line_contains(status, "\"onlink\": true");
+    close(status);
+    assert(!observe_route(g, RTM_NEWROUTE, AF_INET6, 2, "::/0", "fe80::2",
+                          RT_TABLE_MAIN, 1024, false));
+    socket_notify_subscribers(g, true);
+    expect_pending(watch);
+    observed_route_flags = 0;
 
     /* Passive observation never mutates intent or permits spoofing signals. */
     assert(!graph_set_signal(g, "wan", "default4", true));

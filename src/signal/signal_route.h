@@ -10,10 +10,7 @@ struct nlmsghdr;
 /* Runtime route facts, not configured route intent. */
 struct observed_route {
     struct ip_route route;
-    uint32_t table;
     uint8_t proto, scope;
-    bool has_src;
-    uint8_t src[16];
     bool seen;
     struct observed_route *next;
 };

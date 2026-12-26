@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/rtnetlink.h>
 
 #include "config.h"
 #include "config_helper.h"
@@ -20,7 +21,7 @@ static bool network_prefix(const struct ip_address *addr)
     return true;
 }
 
-static int route_metric(const char *js, const jsmntok_t *t, uint32_t *metric)
+static int route_u32(const char *js, const jsmntok_t *t, uint32_t *value)
 {
     if (t->type != JSMN_PRIMITIVE || t->start >= t->end)
         return -EINVAL;
@@ -33,7 +34,21 @@ static int route_metric(const char *js, const jsmntok_t *t, uint32_t *metric)
             return -EINVAL;
         n = n * 10u + digit;
     }
-    *metric = n;
+    *value = n;
+    return 0;
+}
+
+static int route_literal(const char *js, const jsmntok_t *v,
+                         struct ip_address *ip)
+{
+    char text[INET6_ADDRSTRLEN];
+    static const uint8_t zero[16];
+    if (v->type != JSMN_STRING || (size_t)(v->end - v->start) >= sizeof(text))
+        return -EINVAL;
+    tok_strncpy(js, v, text, sizeof(text));
+    if (strchr(text, '/') || ip_address_parse(text, ip, false) ||
+        !memcmp(ip->bytes, zero, sizeof(zero)))
+        return -EINVAL;
     return 0;
 }
 
@@ -45,7 +60,9 @@ static int route_parse(const char *js, const jsmntok_t *toks,
         return -EINVAL;
 
     bool have_dst = false, is_default = false, have_metric = false;
-    struct ip_address gw = {0};
+    bool have_table = false, have_onlink = false;
+    struct ip_address gw = {0}, src = {0};
+    r->table = RT_TABLE_MAIN;
     int i = *idx + 1;
     for (int j = 0; j < obj->size; j++) {
         const jsmntok_t *k = &toks[i++];
@@ -65,21 +82,29 @@ static int route_parse(const char *js, const jsmntok_t *toks,
                     return -EINVAL;
             }
         } else if (jsoneq(js, k, "via") == 0) {
-            char text[INET6_ADDRSTRLEN];
-            if (r->has_via || v->type != JSMN_STRING ||
-                (size_t)(v->end - v->start) >= sizeof(text))
-                return -EINVAL;
-            tok_strncpy(js, v, text, sizeof(text));
-            static const uint8_t zero[16];
-            if (strchr(text, '/') || ip_address_parse(text, &gw, false) ||
-                !memcmp(gw.bytes, zero, sizeof(zero)))
+            if (r->has_via || route_literal(js, v, &gw))
                 return -EINVAL;
             r->has_via = true;
             memcpy(r->via, gw.bytes, sizeof(r->via));
         } else if (jsoneq(js, k, "metric") == 0) {
-            if (have_metric || route_metric(js, v, &r->metric))
+            if (have_metric || route_u32(js, v, &r->metric))
                 return -EINVAL;
             have_metric = true;
+        } else if (jsoneq(js, k, "table") == 0) {
+            if (have_table || route_u32(js, v, &r->table) || !r->table)
+                return -EINVAL;
+            have_table = true;
+        } else if (jsoneq(js, k, "src") == 0) {
+            if (r->has_src || route_literal(js, v, &src))
+                return -EINVAL;
+            r->has_src = true;
+            memcpy(r->src, src.bytes, sizeof(r->src));
+        } else if (jsoneq(js, k, "onlink") == 0) {
+            int value;
+            if (have_onlink || tok_bool(js, v, &value) < 0)
+                return -EINVAL;
+            have_onlink = true;
+            r->onlink = value;
         } else {
             return -EINVAL;
         }
@@ -89,7 +114,9 @@ static int route_parse(const char *js, const jsmntok_t *toks,
         return -EINVAL;
     if (is_default)
         r->dst.family = gw.family; /* zero prefix and network */
-    if (r->has_via && r->dst.family != gw.family)
+    if ((r->has_via && r->dst.family != gw.family) ||
+        (r->has_src && r->dst.family != src.family) ||
+        (r->onlink && !r->has_via))
         return -EINVAL;
     /* Linux treats an IPv6 priority of zero as the user-route default. */
     if (r->dst.family == AF_INET6 && !r->metric)
@@ -117,10 +144,10 @@ static int routes_parse(const char *js, const jsmntok_t *toks,
         if (route_parse(js, toks, &i, r))
             goto invalid;
         /* This basic API does not express ECMP. Distinct metrics are
-         * allowed, but duplicate destinations at one metric are not. */
+         * allowed, but duplicate destinations at one metric in the same table are not. */
         for (unsigned int k = 0; k < j; k++) {
             const struct ip_route *old = &f->routes[k];
-            if (old->metric == r->metric &&
+            if (old->table == r->table && old->metric == r->metric &&
                 !memcmp(&old->dst, &r->dst, sizeof(r->dst)))
                 goto invalid;
         }

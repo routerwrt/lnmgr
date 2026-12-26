@@ -21,7 +21,7 @@ static unsigned int error_index, error_call;
 enum mismatch {
     EXACT, WRONG_TABLE, WRONG_DEV, WRONG_METRIC, WRONG_GATEWAY,
     WRONG_PREFIX, WRONG_SCOPE, WRONG_TYPE, MULTIPATH, INTERRUPTED,
-    TRUNCATED, NO_ROUTE, DUMP_ERROR,
+    TRUNCATED, NO_ROUTE, DUMP_ERROR, WRONG_SRC, WRONG_ONLINK, NO_SRC,
 };
 static enum mismatch mismatch;
 static union { struct nlmsghdr align; char data[256]; } last_route;
@@ -101,7 +101,7 @@ int __wrap_kernel_rtnl_ack(struct nlmsghdr *nh)
     }
     assert(nh->nlmsg_type == RTM_NEWROUTE);
     struct rtmsg *m = NLMSG_DATA(nh);
-    assert(m->rtm_table == RT_TABLE_MAIN && m->rtm_protocol == RTPROT_STATIC &&
+    assert(m->rtm_protocol == RTPROT_STATIC &&
            m->rtm_type == RTN_UNICAST && !m->rtm_src_len && !m->rtm_tos);
     unsigned int index = u32_attr(nh, RTA_OIF);
     assert(index > 0 && index < ARRAY_SIZE(routes));
@@ -114,6 +114,9 @@ int __wrap_kernel_rtnl_ack(struct nlmsghdr *nh)
             check_ip(nh, RTA_DST, NULL, AF_INET);
             check_ip(nh, RTA_GATEWAY, "192.0.2.1", AF_INET);
             assert(u32_attr(nh, RTA_PRIORITY) == 100);
+            assert(m->rtm_table == RT_TABLE_UNSPEC &&
+                   u32_attr(nh, RTA_TABLE) == 1000 && (m->rtm_flags & RTNH_F_ONLINK));
+            check_ip(nh, RTA_PREFSRC, "192.0.2.2", AF_INET);
         } else if (call % 4 == 2) {
             assert(m->rtm_family == AF_INET && m->rtm_dst_len == 24 &&
                    m->rtm_scope == RT_SCOPE_LINK);
@@ -187,7 +190,19 @@ ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags)
         nh->nlmsg_flags = NLM_F_MULTI;
         struct rtmsg *m = NLMSG_DATA(nh);
         m->rtm_protocol = RTPROT_BOOT; /* different ownership is fine */
-        if (mismatch == WRONG_TABLE) m->rtm_table = 100;
+        if (mismatch == WRONG_TABLE) {
+            struct rtattr *table = find_attr(nh, RTA_TABLE);
+            if (table)
+                *(uint32_t *)RTA_DATA(table) ^= 1;
+            else
+                m->rtm_table ^= 1;
+        }
+        if (mismatch == WRONG_SRC)
+            ((uint8_t *)RTA_DATA(find_attr(nh, RTA_PREFSRC)))[0] ^= 1;
+        if (mismatch == NO_SRC)
+            find_attr(nh, RTA_PREFSRC)->rta_type = RTA_UNSPEC;
+        if (mismatch == WRONG_ONLINK)
+            m->rtm_flags ^= RTNH_F_ONLINK;
         if (mismatch == WRONG_PREFIX) m->rtm_dst_len++;
         if (mismatch == WRONG_SCOPE) m->rtm_scope = RT_SCOPE_LINK;
         if (mismatch == WRONG_TYPE) m->rtm_type = RTN_BLACKHOLE;
@@ -249,7 +264,16 @@ static void test_invalid(void)
         "[{\"dst\":\"0.0.0.0/0\",\"metric\":-1}]",
         "[{\"dst\":\"0.0.0.0/0\",\"metric\":4294967296}]",
         "[{\"dst\":\"::/0\",\"metric\":1.2}]",
-        "[{\"dst\":\"::/0\",\"table\":100}]",
+        "[{\"dst\":\"::/0\",\"table\":0}]",
+        "[{\"dst\":\"::/0\",\"table\":4294967296}]",
+        "[{\"dst\":\"::/0\",\"table\":-1}]",
+        "[{\"dst\":\"::/0\",\"table\":\"main\"}]",
+        "[{\"dst\":\"::/0\",\"src\":\"192.0.2.1\"}]",
+        "[{\"dst\":\"0.0.0.0/0\",\"src\":\"0.0.0.0\"}]",
+        "[{\"dst\":\"::/0\",\"src\":\"fd00::1/64\"}]",
+        "[{\"dst\":\"::/0\",\"onlink\":true}]",
+        "[{\"dst\":\"::/0\",\"onlink\":1}]",
+        "[{\"dst\":\"::/0\",\"table\":254},{\"dst\":\"::/0\"}]",
         "[{\"dst\":\"::/0\",\"dev\":\"wan\"}]",
         "[{\"dst\":\"default\",\"via\":\"192.0.2.1\"},{\"dst\":\"0.0.0.0/0\",\"via\":\"192.0.2.2\"}]",
         "[{\"dst\":\"::/0\"},{\"dst\":\"::/0\",\"metric\":1024}]",
@@ -263,15 +287,16 @@ static void test_invalid(void)
     load("{\"id\":\"svc\",\"type\":\"dhcp-client\",\"routes\":[{\"dst\":\"::/0\"}]}", false);
     struct graph *g = load("{\"id\":\"wan\",\"type\":\"ethernet\",\"routes\":["
         "{\"dst\":\"192.0.2.5\"},{\"dst\":\"192.0.2.5\",\"metric\":100},"
-        "{\"dst\":\"2001:db8::5\"},{\"dst\":\"::/0\"}]}", true);
+        "{\"dst\":\"2001:db8::5\"},{\"dst\":\"::/0\"},{\"dst\":\"::/0\",\"table\":4294967295}]}", true);
     const struct feat_routes *f = (void *)node_feature_find(g->nodes, FEAT_ROUTES);
     assert(f->routes[0].dst.prefixlen == 32 && f->routes[2].dst.prefixlen == 128);
+    assert(f->routes[3].table == RT_TABLE_MAIN && f->routes[4].table == UINT32_MAX);
     graph_destroy(g);
 }
 
 static void test_existing(void)
 {
-    struct ip_route r = { .has_via = true, .metric = 100 };
+    struct ip_route r = { .has_via = true, .metric = 100, .table = RT_TABLE_MAIN };
     assert(ip_address_parse("0.0.0.0/0", &r.dst, true) == 0);
     assert(inet_pton(AF_INET, "192.0.2.1", r.via) == 1);
     error_index = 2;
@@ -289,6 +314,35 @@ static void test_existing(void)
     assert(ip_address_parse("198.51.100.0/24", &r.dst, true) == 0);
     r.metric = 0;
     assert(kernel_route_add("wan", &r) == 0);
+    /* Both table encodings, preferred source and onlink must survive
+     * an exclusive add followed by exact EEXIST compatibility checking. */
+    for (unsigned int family = AF_INET; ; family = AF_INET6) {
+        memset(&r, 0, sizeof(r));
+        r.has_via = r.has_src = r.onlink = true;
+        r.metric = 100;
+        r.table = family == AF_INET ? 100 : 1000;
+        const char *dst = family == AF_INET ? "0.0.0.0/0" : "::/0";
+        const char *via = family == AF_INET ? "198.51.100.1" : "2001:db8:20::1";
+        const char *src = family == AF_INET ? "192.0.2.2" : "2001:db8:7::2";
+        assert(ip_address_parse(dst, &r.dst, true) == 0);
+        assert(inet_pton(family, via, r.via) == 1 && inet_pton(family, src, r.src) == 1);
+        mismatch = EXACT;
+        assert(kernel_route_add("wan", &r) == 0);
+        struct rtmsg *m = NLMSG_DATA(&last_route.align);
+        assert(m->rtm_flags & RTNH_F_ONLINK);
+        assert(m->rtm_table == (family == AF_INET ? 100 : RT_TABLE_UNSPEC));
+        assert(u32_attr(&last_route.align, RTA_TABLE) == (family == AF_INET ? 0u : 1000u));
+        check_ip(&last_route.align, RTA_PREFSRC, src, family);
+        check_ip(&last_route.align, RTA_GATEWAY, via, family);
+        enum mismatch incompatible[] = { WRONG_TABLE, WRONG_SRC, WRONG_ONLINK, NO_SRC };
+        for (size_t j = 0; j < ARRAY_SIZE(incompatible); j++) {
+            mismatch = incompatible[j];
+            assert(kernel_route_add("wan", &r) == -EEXIST);
+        }
+        if (family == AF_INET6)
+            break;
+    }
+    mismatch = EXACT;
     route_error = -ENETUNREACH;
     unsigned int before = dumps;
     assert(kernel_route_add("wan", &r) == -ENETUNREACH && dumps == before);
@@ -301,7 +355,7 @@ static void test_graph(void)
     struct graph *g = load(
         "{\"id\":\"wan\",\"type\":\"ethernet\",\"enabled\":true,\"auto\":true,"
         "\"addresses\":[\"192.0.2.2/24\",\"2001:db8:7::2/64\"],\"routes\":["
-        "{\"dst\":\"default\",\"via\":\"192.0.2.1\",\"metric\":100},"
+        "{\"dst\":\"default\",\"via\":\"192.0.2.1\",\"metric\":100,\"table\":1000,\"src\":\"192.0.2.2\",\"onlink\":true},"
         "{\"dst\":\"198.51.100.0/24\"},"
         "{\"dst\":\"default\",\"via\":\"fe80::1\"},"
         "{\"dst\":\"2001:db8:8::/64\",\"metric\":4294967295}]},"

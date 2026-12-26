@@ -563,12 +563,13 @@ static bool json_emit_routes(int fd, const struct node *n)
             (!inet_ntop(r->route.dst.family, r->route.via, via, sizeof(via)) ||
              !fd_printf_nb(fd, ", \"via\": \"%s\"", via)))
             return false;
-        if (r->has_src &&
-            (!inet_ntop(r->route.dst.family, r->src, src, sizeof(src)) ||
+        if (r->route.has_src &&
+            (!inet_ntop(r->route.dst.family, r->route.src, src, sizeof(src)) ||
              !fd_printf_nb(fd, ", \"src\": \"%s\"", src)))
             return false;
-        if (!fd_printf_nb(fd, ", \"metric\": %u, \"table\": %u, \"proto\": %u, \"scope\": %u }",
-                          r->route.metric, r->table, r->proto, r->scope))
+        if (!fd_printf_nb(fd, ", \"metric\": %u, \"table\": %u, \"proto\": %u, \"scope\": %u, \"onlink\": %s }",
+                          r->route.metric, r->route.table, r->proto, r->scope,
+                          r->route.onlink ? "true" : "false"))
             return false;
     }
     return write_all(fd, "]", 1);
