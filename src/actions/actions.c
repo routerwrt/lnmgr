@@ -16,6 +16,7 @@
 #include "actions/actions_virtual.h"
 #include "actions/actions_bridge.h"
 #include "actions/actions_bond.h"
+#include "actions/actions_batadv.h"
 #include "actions/actions_vrf.h"
 #include "actions/actions_tunnel.h"
 #include "actions/actions_bridge_port.h"
@@ -137,6 +138,7 @@ static const struct action_ops *all_actions[] = {
     &action_vxcan_ops,
     &action_bridge_ops,
     &action_bond_ops,
+    &action_batadv_ops,
     &action_vrf_ops,
     &action_gre_ops,
     &action_gretap_ops,

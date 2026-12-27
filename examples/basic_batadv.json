@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "lmbat0", "type": "batadv", "enabled": true, "auto": true,
+      "batadv": {
+        "routing_algo": "BATMAN_IV", "orig_interval": 1200, "hop_penalty": 25,
+        "aggregation": true, "fragmentation": true, "bonding": false,
+        "bridge_loop_avoidance": true, "distributed_arp_table": true,
+        "multicast_forceflood": false, "multicast_fanout": 16, "ap_isolation": false
+      }
+    },
+    {
+      "id": "lmbat0.100", "type": "vlan", "enabled": true, "auto": true,
+      "parent": "lmbat0", "vid": 100,
+      "addresses": ["192.0.2.10/24", "fd00:100::10/64"]
+    },
+    {
+      "id": "lmbat1", "type": "batadv", "enabled": true, "auto": true,
+      "master": "lmbatbr",
+      "bridge-port": {"vlans": [{"vid": 200, "pvid": true, "untagged": true}]},
+      "batadv": {"routing_algo": "BATMAN_V", "orig_interval": 1500}
+    },
+    {
+      "id": "lmbatbr", "type": "bridge", "enabled": true, "auto": true,
+      "bridge": {"vlan_filtering": true, "vlans": [{"vid": 200, "pvid": true, "untagged": true}]},
+      "addresses": ["198.51.100.10/24", "fd00:200::10/64"]
+    },
+    {
+      "id": "lmbath0", "type": "veth", "enabled": true, "auto": true,
+      "peer": "lmbatp0", "master": "lmbat0",
+      "batadv-hardif": {"hop_penalty": 30}
+    },
+    {"id": "lmbatp0", "type": "veth", "enabled": true, "auto": true, "peer": "lmbath0"},
+    {
+      "id": "lmbath1", "type": "veth", "enabled": true, "auto": true,
+      "peer": "lmbatp1", "master": "lmbat1",
+      "batadv-hardif": {"hop_penalty": 35, "elp_interval": 600, "throughput_override": 100000}
+    },
+    {"id": "lmbatp1", "type": "veth", "enabled": true, "auto": true, "peer": "lmbath1"}
+  ]
+}

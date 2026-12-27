@@ -16,6 +16,7 @@
 #include "features/features_vpn.h"
 #include "features/features_bridge.h"
 #include "features/features_bond.h"
+#include "features/features_batadv.h"
 #include "features/features_vrf.h"
 #include "features/features_tunnel.h"
 #include "features/features_overlay.h"
@@ -38,6 +39,8 @@ static const struct node_feature_ops *all_features[] = {
     &feature_ovpn_ops,
     &feature_bridge_ops,
     &feature_bond_ops,
+    &feature_batadv_ops,
+    &feature_batadv_hardif_ops,
     &feature_vrf_ops,
     &feature_tunnel_ops,
     &feature_xfrm_ops,

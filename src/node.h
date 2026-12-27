@@ -57,6 +57,7 @@ typedef enum {
     KIND_L2_BRIDGE,
     KIND_L2_BRIDGE_PORT,
     KIND_L2_BOND,
+    KIND_L2_BATADV,
     KIND_L2_TEAM,
     KIND_L2_LAG,
 
@@ -130,6 +131,8 @@ typedef enum {
     FEAT_ROUTES,          /* static main-table IPv4/IPv6 routes */
 
     FEAT_BOND,
+    FEAT_BATADV,
+    FEAT_BATADV_HARDIF,
     FEAT_MACVLAN,
     FEAT_IPVLAN,
     FEAT_VRF,

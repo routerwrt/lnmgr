@@ -29,7 +29,7 @@ before running it.
 | `auto` | Permit initial activation actions; defaults to false. |
 | `signals` | Optional array of explicit boolean readiness requirements. Standard link requirements are implicit. |
 | `requires` | Optional array of node IDs that must be ready. |
-| `master` | Configured bridge, bond or VRF membership, where supported. |
+| `master` | Configured bridge, bond, BATMAN-adv or VRF membership, where supported. |
 | `parent` | Lower interface for VLAN, MACVLAN and IPVLAN. |
 | `peer` | Peer interface name for VETH or VXCAN; it need not be a graph node. |
 
@@ -61,6 +61,7 @@ review them before starting the daemon.
 | `vlan` | `parent`, `vid` (1–4094), native 802.1Q interface. | [basic_vlan.json](../examples/basic_vlan.json) |
 | `dummy`, `veth` | Standalone software interfaces and peer pairs. | [basic_virtual.json](../examples/basic_virtual.json) |
 | `bond` | `bond` object: mode, miimon, xmit_hash_policy, lacp_rate, min_links. Supports VLAN uppers and bridge membership. | [basic_bond.json](../examples/basic_bond.json), [bond_lacp.json](../examples/bond_lacp.json) |
+| `batadv` | `batadv` mesh settings and `master` + `batadv-hardif` on Ethernet-like transport interfaces. Supports VLAN uppers and bridge membership. | [basic_batadv.json](../examples/basic_batadv.json) |
 | `macvlan`, `ipvlan` | `parent` and respective feature object with mode and flags. | [basic_macipvlan.json](../examples/basic_macipvlan.json) |
 | `vrf` | `vrf.table`, explicit routing tables on member routes. Stacked bridge/bond/VLAN devices supported. | [basic_vrf.json](../examples/basic_vrf.json) |
 | `gre`, `gretap`, `ipip`, `sit` | Shared `tunnel` feature, IPv4 outer endpoints. GRETAP supports bridge VLAN membership. | [basic_tunnels.json](../examples/basic_tunnels.json) |
@@ -219,3 +220,40 @@ or driver constraints. Startup and graph edits can encounter kernel
 errors; STATUS reports errno and operation, with failed address/route
 or VID where applicable. Partial actions can remain installed. There is
 no rollback or continuous retry. See [protocol and diagnostics](protocol.md).
+
+### BATMAN-adv
+
+A `batadv` node creates a mesh interface. Its transport links reference it
+with `master`; optional `batadv-hardif` settings apply after attachment.
+Supported initial transports are Ethernet, DSA ports, Wi-Fi, veth,
+GRETAP, IPv6 GRETAP and generic netdev (the kernel validates the latter).
+Configure IP addresses and routes on the mesh interface or its upper
+devices, not on the hard interfaces.
+
+| Mesh setting | Value |
+|---|---|
+| `routing_algo` | `BATMAN_IV` or `BATMAN_V`; selected when creating the interface |
+| `orig_interval` | Milliseconds, positive integer within the kernel range |
+| `hop_penalty` | Integer 0–255 |
+| `aggregation`, `fragmentation`, `bonding` | Boolean |
+| `bridge_loop_avoidance`, `distributed_arp_table` | Boolean |
+| `multicast_forceflood` | Boolean |
+| `multicast_fanout` | Unsigned integer |
+| `ap_isolation` | Boolean (untagged mesh only) |
+
+| Hard-interface setting | Value |
+|---|---|
+| `hop_penalty` | Integer 0–255 |
+| `elp_interval` | Positive integer milliseconds, BATMAN_V only |
+| `throughput_override` | Integer kbit/s in multiples of 100, BATMAN_V only; 0 selects automatic estimation |
+
+Kernel feature availability depends on the kernel build (including BLA,
+DAT, multicast and BATMAN_V). Omitted options retain kernel defaults
+or existing values. Configured options are verified using generic Netlink;
+unsupported options and mismatched creation-time algorithms fail activation.
+Existing foreign masters are not detached. Configuration does not require
+batctl or sysfs writes. Wireless mesh creation, channel selection and security
+remain external (for example, iw/hostapd/wpa_supplicant). Mesh routing,
+forwarding and neighbour discovery remain in the kernel.
+`SAVE` returns configured intent; BATMAN-adv-specific live observation is
+not included in this initial implementation.

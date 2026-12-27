@@ -46,6 +46,8 @@ static const struct node_kind_desc kind_table[] = {
         NKF_HAS_PORTS | NKF_HAS_VLANS },
     { KIND_L2_BOND,        "bond",       NODE_L2_AGGREGATE,
         NKF_HAS_PORTS | NKF_PRODUCES_L2 },
+    { KIND_L2_BATADV,      "batadv",     NODE_L2_AGGREGATE,
+        NKF_HAS_PORTS | NKF_PRODUCES_L2 },
     { KIND_L2_TEAM,        "team",       NODE_L2_AGGREGATE,
         NKF_HAS_PORTS },
     { KIND_L2_LAG,         "lag",        NODE_L2_AGGREGATE,

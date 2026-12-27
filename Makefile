@@ -42,6 +42,7 @@ SRC = \
     src/actions/actions_macipvlan.c \
     src/actions/actions_virtual.c \
     src/actions/actions_bond.c \
+    src/actions/actions_batadv.c \
     src/actions/actions_vrf.c \
     src/actions/actions_tunnel.c \
     src/actions/actions_bridge.c \
@@ -71,6 +72,7 @@ SRC = \
     src/kernel/kernel_can.c \
     src/kernel/kernel_tuntap.c \
     src/kernel/kernel_bond.c \
+    src/kernel/kernel_batadv.c \
     src/kernel/kernel_vrf.c \
     src/kernel/kernel_tunnel.c \
     src/kernel/kernel_bridge.c \
@@ -87,6 +89,7 @@ SRC = \
     src/features/features_tuntap.c \
     src/features/features_vpn.c \
     src/features/features_bond.c \
+    src/features/features_batadv.c \
     src/features/features_vrf.c \
     src/features/features_tunnel.c \
     src/features/features_overlay.c \
@@ -122,7 +125,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload build-test-basic-can build-test-stats
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload build-test-basic-can build-test-stats build-test-basic-batadv
 
 .PHONY: all clean test-protocol
 
@@ -305,3 +308,12 @@ test-stats: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-stats
 
 .PHONY: test-stats
+
+test-basic-batadv: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-batadv tests/basic_batadv.c $^ \
+	    -Wl,--wrap=if_nametoindex,--wrap=kernel_rtnl_ack,--wrap=kernel_rtnl_getlink,--wrap=kernel_link_set_updown \
+	    -Wl,--wrap=socket,--wrap=bind,--wrap=setsockopt,--wrap=close,--wrap=send,--wrap=recvfrom
+	./build-test-basic-batadv
+	rm -f build-test-basic-batadv
+
+.PHONY: test-basic-batadv

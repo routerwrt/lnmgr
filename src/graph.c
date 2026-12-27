@@ -10,6 +10,8 @@
 #include "actions/actions.h"
 #include "actions/actions_bridge_port.h"
 #include "actions/actions_bond.h"
+#include "actions/actions_batadv.h"
+#include "features/features_batadv.h"
 #include "actions/actions_vrf.h"
 #include "actions/actions_virtual.h"
 #include "features/features_vrf.h"
@@ -817,7 +819,8 @@ bool graph_clear_link_attrs(struct node *n)
  * device still needs its own materializer before attachment. */
 static const struct action_ops *materialize_ops(struct node *n)
 {
-    if (n->actions == &action_bridge_port_ops || n->actions == &action_bond_port_ops)
+    if (n->actions == &action_bridge_port_ops || n->actions == &action_bond_port_ops ||
+        n->actions == &action_batadv_hardif_ops)
         return action_ops_for_kind(n->kind);
     return n->actions;
 }
@@ -853,6 +856,7 @@ static bool activation_ready(struct node *n)
     const struct action_ops *ops = materialize_ops(n);
     if (!n->kernel_present && (!ops || !ops->materialize)) {
         if (n->actions == &action_bond_port_ops ||
+            n->actions == &action_batadv_hardif_ops ||
             (n->topo.master && n->topo.master->kind == KIND_L3_VRF))
             return false;
         const struct feat_addresses *f =
@@ -1183,6 +1187,7 @@ int graph_save_stream(struct graph *g, FILE *out)
         }
 
         feature_bond_save(n, out);
+        feature_batadv_save(n, out);
         feature_vrf_save(n, out);
         feature_tunnel_save(n, out);
         feature_tuntap_save(n, out);
@@ -1327,6 +1332,8 @@ static int graph_build_node_topology(struct node *n)
             return -ENOMEM;
     } else if (fm->master->kind == KIND_L2_BOND) {
         n->actions = &action_bond_port_ops;
+    } else if (fm->master->kind == KIND_L2_BATADV) {
+        n->actions = &action_batadv_hardif_ops;
     }
     return 0;
 }
@@ -1396,6 +1403,12 @@ static int graph_validate_node_topology(struct graph *g, struct node *n)
         return -EINVAL;
     }
 
+    if (feature_batadv_validate_node(n)) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        graph_error(g, n, "invalid BATMAN-adv configuration or hard interface");
+        return -EINVAL;
+    }
+
     bool vrf_member = n->topo.master && n->topo.master->kind == KIND_L3_VRF;
     if (n->kind == KIND_LINK_VLAN &&
         (!n->topo.parent || !n->topo.vid || (n->topo.master && !vrf_member))) {
@@ -1458,7 +1471,8 @@ static int graph_validate_node_topology(struct graph *g, struct node *n)
 
     /* Initial bond members are Ethernet-like links, including veth.
      * Wi-Fi, nested bonds and VLAN members need separate semantics. */
-    if (n->topo.master && !n->topo.is_bridge_port && !vrf_member) {
+    if (n->topo.master && !n->topo.is_bridge_port && !vrf_member &&
+        n->topo.master->kind != KIND_L2_BATADV) {
         if (n->topo.master->kind != KIND_L2_BOND ||
             !(node_kind_lookup(n->kind)->flags & NKF_PRODUCES_L2) ||
             n->kind == KIND_LINK_WIFI || n->kind == KIND_L2_BOND) {
