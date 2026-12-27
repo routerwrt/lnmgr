@@ -123,22 +123,41 @@ feature with its own `vlans` array, as in `examples/bridge_vlan.json`.
 Each entry has a VID (1–4094), with optional boolean `pvid` (ingress
 classification) and `untagged` (egress tag removal). Both default to false,
 so `{"vid": 100}` means tagged membership, without a PVID. Only one PVID
-per device is allowed. No membership is inherited from the bridge; port
-membership does not imply bridge-local membership.
+per device is allowed. Explicit membership is not inherited from the bridge;
+port membership does not imply bridge-local membership.
 
-An aware bridge is created with `vlan_default_pvid 0` to avoid implicit
-VLAN 1 entries. Membership is installed before administrative activation.
-A port without memberships on an aware bridge will not switch VLAN traffic.
-Plain bridges retain Linux defaults. A VLAN netdevice such as `br-lan.100`
+By default an aware bridge is created with `vlan_default_pvid 0` to avoid
+implicit VLAN 1 entries. An explicit `vlan_default_pvid` (0–4094) overrides
+this creation policy, so a nonzero value opts into kernel-created
+default VLAN memberships. Explicit membership is installed before
+administrative activation.
+With default PVID 0, a port without memberships on an aware bridge will
+not switch VLAN traffic.
+Plain bridges retain Linux defaults unless explicitly configured. A VLAN netdevice such as `br-lan.100`
 is separate from membership; for host access on an aware bridge configure
 the corresponding bridge-local VID too.
 
 SAVE serializes the configured VLAN memberships and filtering policy.
 Existing bridges are accepted only with matching filtering policy (and
-default PVID 0 for aware bridges). Activation adds requested memberships;
+default PVID 0 for aware bridges unless explicitly overridden; an explicit
+default PVID must match even on an unaware bridge). Activation adds requested memberships;
 it does not remove stale memberships on existing devices or reconcile
 live configuration changes. Test changed VLAN configurations on a clean
 bridge or after reboot.
+
+### Bridge and bridge-port parameters
+
+The bridge feature retains explicitly configured STP, FDB ageing and
+multicast settings. Timers are unsigned seconds and converted to kernel
+clock units with `_SC_CLK_TCK` (overflow checked). Bridge attributes are
+sent via RTNL after materialization, before self VLAN membership and UP.
+Bridge-port attributes are sent after attachment and before VLAN membership
+and UP (including Wi-Fi ports, whose administrative state stays external).
+Only selected fields are sent; explicit false/zero is distinct from omission.
+Kernel/driver errors surface as `bridge_set` or `bridge_port_set` and
+stop that activation attempt. Kernel STP controls actual forwarding state;
+lnmgr does not implement STP or manage FDB/MDB entries. No runtime
+reconciliation, polling or new observation is added. SAVE retains intent.
 
 ## Action errors
 

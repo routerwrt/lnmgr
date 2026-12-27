@@ -36,15 +36,17 @@ static void end_nest(struct nlmsghdr *nh, struct rtattr *rta)
     rta->rta_len = (char *)nh + nh->nlmsg_len - (char *)rta;
 }
 
-static int bridge_matches(const char *br, bool vlan_filtering);
+static int bridge_matches(const char *br, bool vlan_filtering,
+                          bool explicit_pvid, uint16_t pvid);
 
-int kernel_bridge_create(const char *br, bool vlan_filtering)
+static int bridge_create(const char *br, bool vlan_filtering,
+                         bool explicit_pvid, uint16_t pvid)
 {
     if (!br[0] || strlen(br) >= IFNAMSIZ)
         return -EINVAL;
 
     if (kernel_link_exists(br))
-        return bridge_matches(br, vlan_filtering);
+        return bridge_matches(br, vlan_filtering, explicit_pvid, pvid);
 
     struct {
         struct nlmsghdr nh;
@@ -61,13 +63,13 @@ int kernel_bridge_create(const char *br, bool vlan_filtering)
                                   NULL, 0);
     put_attr(&req.nh, IFLA_INFO_KIND, "bridge", sizeof("bridge"));
 
-    if (vlan_filtering) {
+    if (vlan_filtering || explicit_pvid) {
         struct rtattr *data = put_attr(&req.nh, IFLA_INFO_DATA | NLA_F_NESTED,
                                       NULL, 0);
-        uint8_t filtering = 1;
-        uint16_t default_pvid = 0;
+        uint8_t filtering = vlan_filtering;
+        uint16_t default_pvid = explicit_pvid ? pvid : 0;
 
-        /* Never create implicit VLAN 1 memberships on an aware bridge. */
+        /* No implicit VLAN 1 on aware bridges unless explicitly requested. */
         put_attr(&req.nh, IFLA_BR_VLAN_DEFAULT_PVID, &default_pvid,
                  sizeof(default_pvid));
         put_attr(&req.nh, IFLA_BR_VLAN_FILTERING, &filtering,
@@ -77,6 +79,18 @@ int kernel_bridge_create(const char *br, bool vlan_filtering)
     end_nest(&req.nh, info);
 
     return kernel_rtnl_ack(&req.nh);
+}
+
+int kernel_bridge_create(const char *br, bool vlan_filtering)
+{
+    return bridge_create(br, vlan_filtering, false, 0);
+}
+
+int kernel_bridge_create_pvid(const char *br, bool vlan_filtering, uint16_t pvid)
+{
+    if (pvid > 4094)
+        return -EINVAL;
+    return bridge_create(br, vlan_filtering, true, pvid);
 }
 
 int kernel_bridge_delete(const char *br)
@@ -110,7 +124,8 @@ int kernel_bridge_set_up(const char *br)
 /* vlan filtering */
 
 
-static int bridge_matches(const char *br, bool vlan_filtering)
+static int bridge_matches(const char *br, bool vlan_filtering,
+                          bool explicit_pvid, uint16_t pvid)
 {
     int br_ifindex = kernel_link_get_ifindex(br);
     if (br_ifindex < 0)
@@ -190,6 +205,7 @@ static int bridge_matches(const char *br, bool vlan_filtering)
 
         bool filtering = false;
         uint16_t default_pvid = 1;
+        bool pvid_known = false;
         int dlen = RTA_PAYLOAD(data);
         for (struct rtattr *a = RTA_DATA(data);
              RTA_OK(a, dlen);
@@ -200,14 +216,17 @@ static int bridge_matches(const char *br, bool vlan_filtering)
                     filtering = !!*(uint8_t *)RTA_DATA(a);
                 break;
             case IFLA_BR_VLAN_DEFAULT_PVID:
-                if (RTA_PAYLOAD(a) == sizeof(default_pvid))
+                if (RTA_PAYLOAD(a) == sizeof(default_pvid)) {
                     memcpy(&default_pvid, RTA_DATA(a), sizeof(default_pvid));
+                    pvid_known = true;
+                }
                 break;
             }
         }
 
         /* Do not silently change a live bridge's filtering policy. */
-        if (filtering != vlan_filtering || (filtering && default_pvid != 0))
+        if (filtering != vlan_filtering || (explicit_pvid && !pvid_known) ||
+            ((explicit_pvid || filtering) && default_pvid != (explicit_pvid ? pvid : 0)))
             return -EOPNOTSUPP;
         return 0;
     }
@@ -314,4 +333,100 @@ int kernel_bridge_vlan_add(const char *dev, uint16_t vid,
 int kernel_bridge_vlan_del(const char *dev, uint16_t vid, bool self)
 {
     return rtnl_bridge_vlan_modify(dev, vid, false, false, self, false);
+}
+
+/* Netlink widths are the kernel ABI; timers in configuration are seconds. */
+#define PARAM(name, attr, type, max) { name, attr, type, max }
+#define FLAG(name, attr) PARAM(name, attr, BR_PARAM_BOOL8, 1)
+const struct bridge_param_spec bridge_param_specs[2][BR_PARAM_PORT_COUNT] = {
+    [BR_PARAMS_BRIDGE] = {
+        [BR_PARAM_PVID] = PARAM("vlan_default_pvid", IFLA_BR_VLAN_DEFAULT_PVID, BR_PARAM_U16, 4094),
+        PARAM("stp_state", IFLA_BR_STP_STATE, BR_PARAM_BOOL32, 1),
+        PARAM("priority", IFLA_BR_PRIORITY, BR_PARAM_U16, UINT16_MAX),
+        PARAM("forward_delay", IFLA_BR_FORWARD_DELAY, BR_PARAM_SECONDS, UINT32_MAX),
+        PARAM("hello_time", IFLA_BR_HELLO_TIME, BR_PARAM_SECONDS, UINT32_MAX),
+        PARAM("max_age", IFLA_BR_MAX_AGE, BR_PARAM_SECONDS, UINT32_MAX),
+        PARAM("ageing_time", IFLA_BR_AGEING_TIME, BR_PARAM_SECONDS, UINT32_MAX),
+        FLAG("mcast_snooping", IFLA_BR_MCAST_SNOOPING),
+        FLAG("mcast_querier", IFLA_BR_MCAST_QUERIER),
+    },
+    [BR_PARAMS_PORT] = {
+        FLAG("learning", IFLA_BRPORT_LEARNING),
+        FLAG("isolated", IFLA_BRPORT_ISOLATED),
+        FLAG("hairpin", IFLA_BRPORT_MODE),
+        FLAG("flood", IFLA_BRPORT_UNICAST_FLOOD),
+        FLAG("mcast_flood", IFLA_BRPORT_MCAST_FLOOD),
+        FLAG("bcast_flood", IFLA_BRPORT_BCAST_FLOOD),
+        PARAM("priority", IFLA_BRPORT_PRIORITY, BR_PARAM_U16, UINT16_MAX),
+        PARAM("cost", IFLA_BRPORT_COST, BR_PARAM_U32, UINT32_MAX),
+        FLAG("guard", IFLA_BRPORT_GUARD),
+        FLAG("root_block", IFLA_BRPORT_PROTECT),
+    },
+};
+#undef FLAG
+#undef PARAM
+
+int kernel_bridge_params_set(const char *dev, enum bridge_param_kind kind,
+                             const struct bridge_params *params)
+{
+    if (!params || (unsigned)kind > BR_PARAMS_PORT)
+        return -EINVAL;
+    unsigned count = kind == BR_PARAMS_BRIDGE ? BR_PARAM_BR_COUNT : BR_PARAM_PORT_COUNT;
+    if (params->mask & ~((1u << count) - 1))
+        return -EINVAL;
+    /* PVID is a structural setting, handled at creation/reuse, never
+     * implicitly rewritten on a live bridge. */
+    unsigned mask = params->mask;
+    if (kind == BR_PARAMS_BRIDGE)
+        mask &= ~(1u << BR_PARAM_PVID);
+    if (!mask)
+        return 0;
+    int index = kernel_link_get_ifindex(dev);
+    if (index <= 0)
+        return -ENOENT;
+    struct {
+        struct nlmsghdr nh;
+        struct ifinfomsg ifm;
+        char buf[128];
+    } req = {0};
+    req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifm));
+    req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    req.nh.nlmsg_type = kind == BR_PARAMS_BRIDGE ? RTM_NEWLINK : RTM_SETLINK;
+    req.ifm.ifi_index = index;
+    struct rtattr *info = NULL, *data;
+    if (kind == BR_PARAMS_BRIDGE) {
+        info = put_attr(&req.nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
+        put_attr(&req.nh, IFLA_INFO_KIND, "bridge", sizeof("bridge"));
+        data = put_attr(&req.nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
+    } else {
+        req.ifm.ifi_family = AF_BRIDGE;
+        data = put_attr(&req.nh, IFLA_PROTINFO | NLA_F_NESTED, NULL, 0);
+    }
+    for (unsigned i = 0; i < count; i++) {
+        if (!(mask & (1u << i)))
+            continue;
+        const struct bridge_param_spec *s = &bridge_param_specs[kind][i];
+        uint32_t value = params->value[i];
+        if (value > s->max)
+            return -EINVAL;
+        if (s->type == BR_PARAM_SECONDS) {
+            long hz = sysconf(_SC_CLK_TCK);
+            if (hz <= 0 || (uint64_t)value * hz > UINT32_MAX)
+                return -ERANGE;
+            value *= (uint32_t)hz;
+        }
+        if (s->type == BR_PARAM_BOOL8) {
+            uint8_t v = value;
+            put_attr(&req.nh, s->attr, &v, sizeof(v));
+        } else if (s->type == BR_PARAM_U16) {
+            uint16_t v = value;
+            put_attr(&req.nh, s->attr, &v, sizeof(v));
+        } else {
+            put_attr(&req.nh, s->attr, &value, sizeof(value));
+        }
+    }
+    end_nest(&req.nh, data);
+    if (info)
+        end_nest(&req.nh, info);
+    return kernel_rtnl_ack(&req.nh);
 }

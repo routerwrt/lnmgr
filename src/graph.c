@@ -1235,13 +1235,36 @@ int graph_save_stream(struct graph *g, FILE *out)
         if (peer)
             fprintf(out, ", \"peer\": \"%s\"", peer->name);
 
-        if (n->topo.is_bridge && n->topo.vlan_filtering) {
-            fprintf(out, ", \"bridge\": { \"vlan_filtering\": true, \"vlans\": ");
-            save_vlans(out, n->topo.vlans);
+        const struct feat_bridge *br =
+            (const struct feat_bridge *)node_feature_find(n, FEAT_BRIDGE);
+        const struct feat_bridge_port *bp =
+            (const struct feat_bridge_port *)node_feature_find(n, FEAT_BRIDGE_PORT);
+        if (n->topo.is_bridge && (n->topo.vlan_filtering ||
+            (br && (br->have_filtering || br->params.mask)))) {
+            fprintf(out, ", \"bridge\": {");
+            bool first_attr = true;
+            if (n->topo.vlan_filtering || (br && br->have_filtering)) {
+                fprintf(out, " \"vlan_filtering\": %s", n->topo.vlan_filtering ? "true" : "false");
+                first_attr = false;
+            }
+            if (n->topo.vlan_filtering) {
+                fprintf(out, "%s \"vlans\": ", first_attr ? "" : ",");
+                save_vlans(out, n->topo.vlans);
+                first_attr = false;
+            }
+            if (br)
+                feature_bridge_params_save(out, BR_PARAMS_BRIDGE, &br->params, &first_attr);
             fprintf(out, " }");
-        } else if (n->topo.is_bridge_port && n->topo.vlans) {
-            fprintf(out, ", \"bridge-port\": { \"vlans\": ");
-            save_vlans(out, n->topo.vlans);
+        } else if (n->topo.is_bridge_port && (n->topo.vlans || (bp && bp->params.mask))) {
+            fprintf(out, ", \"bridge-port\": {");
+            bool first_attr = true;
+            if (n->topo.vlans) {
+                fprintf(out, " \"vlans\": ");
+                save_vlans(out, n->topo.vlans);
+                first_attr = false;
+            }
+            if (bp)
+                feature_bridge_params_save(out, BR_PARAMS_PORT, &bp->params, &first_attr);
             fprintf(out, " }");
         }
 

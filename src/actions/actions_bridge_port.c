@@ -6,6 +6,7 @@
 
 #include "kernel/kernel_link.h"
 #include "kernel/kernel_bridge.h"
+#include "features/features_bridge_port.h"
 
 
 static action_result_t bridge_port_activate(struct node *n)
@@ -18,6 +19,14 @@ static action_result_t bridge_port_activate(struct node *n)
     int ret = kernel_bridge_add_port(br->id, n->id);
     if (ret < 0)
         return action_result(n, ret, "bridge_add_port", 0);
+
+    const struct feat_bridge_port *f =
+        (const struct feat_bridge_port *)node_feature_find(n, FEAT_BRIDGE_PORT);
+    if (f && f->params.mask) {
+        ret = kernel_bridge_params_set(n->id, BR_PARAMS_PORT, &f->params);
+        if (ret < 0)
+            return action_result(n, ret, "bridge_port_set", 0);
+    }
 
     /* 2. Program explicit membership before bringing the port up. */
     for (struct l2_vlan *v = n->topo.vlans; v; v = v->next) {

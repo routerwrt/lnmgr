@@ -8,6 +8,7 @@
 #include "graph.h"
 
 #include "features/features_bridge_port.h"
+#include "features/features_bridge.h"
 #include "features/features_master.h"
 
 static int feat_bridge_port_parse(const char *js,
@@ -48,8 +49,9 @@ static int feat_bridge_port_parse(const char *js,
             continue;
         }
 
-        /* unknown key inside "bridge-port" */
-        goto fail;
+        if (feature_bridge_param_parse(js, k, v, BR_PARAMS_PORT, &bp->params))
+            goto fail;
+        i++;
     }
 
     node_tmp_add_feature(n, &bp->base);

@@ -214,6 +214,39 @@ The configured bridge-local membership and VLAN interface are separate
 operations; per-port membership alone does not grant host access.
 See [VLAN-aware bridges](architecture.md#vlan-aware-bridges).
 
+### Bridge settings
+
+Optional attributes of `bridge` (in addition to `vlan_filtering` and `vlans`):
+
+| Attribute | Type / meaning |
+| --- | --- |
+| `vlan_default_pvid` | 0–4094; omitted defaults to 0 for aware bridges, Linux defaults otherwise. |
+| `stp_state` | Boolean; kernel spanning tree. |
+| `priority` | Unsigned bridge priority (16-bit). |
+| `forward_delay`, `hello_time`, `max_age` | Unsigned STP timer values in seconds. |
+| `ageing_time` | Unsigned FDB ageing time in seconds. |
+| `mcast_snooping`, `mcast_querier` | Booleans. |
+
+An explicit nonzero default PVID enables automatic default-VLAN memberships.
+Existing bridges must match the requested filtering/default-PVID policy;
+use a clean bridge to test policy changes. Other settings are applied at
+activation. Kernel and driver restrictions remain authoritative.
+
+Optional attributes of `bridge-port` (in addition to `vlans`):
+
+| Attribute | Type / meaning |
+| --- | --- |
+| `learning`, `isolated`, `hairpin` | Booleans for MAC learning, port isolation and ingress-port forwarding. |
+| `flood`, `mcast_flood`, `bcast_flood` | Boolean flooding controls. |
+| `priority`, `cost` | STP port priority (16-bit) and path cost (unsigned 32-bit). |
+| `guard`, `root_block` | Boolean BPDU guard and root guard. |
+
+Use JSON booleans, not strings or numeric switches. Omitted values are
+unchanged (except the existing filtering/default-PVID creation policy).
+SAVE contains configured values, never hardware or kernel readbacks.
+See [bridge_params.json](../examples/bridge_params.json) for all settings
+on test-only virtual links. STP may delay actual forwarding after link-up.
+
 ## Passive monitoring and runtime changes
 
 To monitor a PPP interface that may appear later:

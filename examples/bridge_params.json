@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "lmbrattr",
+      "type": "bridge",
+      "enabled": true,
+      "auto": true,
+      "bridge": {
+        "vlan_filtering": true,
+        "vlan_default_pvid": 0,
+        "stp_state": true,
+        "priority": 4096,
+        "forward_delay": 15,
+        "hello_time": 2,
+        "max_age": 20,
+        "ageing_time": 300,
+        "mcast_snooping": true,
+        "mcast_querier": false,
+        "vlans": [
+          {
+            "vid": 100
+          }
+        ]
+      }
+    },
+    {
+      "id": "lmbrp0",
+      "type": "veth",
+      "enabled": true,
+      "auto": true,
+      "peer": "lmbrx0",
+      "master": "lmbrattr",
+      "bridge-port": {
+        "learning": false,
+        "isolated": true,
+        "hairpin": false,
+        "flood": true,
+        "mcast_flood": false,
+        "bcast_flood": true,
+        "priority": 32,
+        "cost": 100,
+        "guard": false,
+        "root_block": true,
+        "vlans": [
+          {
+            "vid": 100,
+            "pvid": true,
+            "untagged": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "lmbrx0",
+      "type": "veth",
+      "enabled": true,
+      "auto": true,
+      "peer": "lmbrp0"
+    },
+    {
+      "id": "lmbrp1",
+      "type": "veth",
+      "enabled": true,
+      "auto": true,
+      "peer": "lmbrx1",
+      "master": "lmbrattr",
+      "bridge-port": {
+        "isolated": true,
+        "vlans": [
+          {
+            "vid": 100,
+            "pvid": true,
+            "untagged": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "lmbrx1",
+      "type": "veth",
+      "enabled": true,
+      "auto": true,
+      "peer": "lmbrp1"
+    }
+  ]
+}

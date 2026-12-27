@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <inttypes.h>
 
 #include "config.h"
 #include "config_helper.h"
@@ -9,6 +10,49 @@
 
 #include "features/features.h"
 #include "features/features_bridge.h"
+
+int feature_bridge_param_parse(const char *js, const jsmntok_t *key,
+                               const jsmntok_t *val, enum bridge_param_kind kind,
+                               struct bridge_params *params)
+{
+    unsigned count = kind == BR_PARAMS_BRIDGE ? BR_PARAM_BR_COUNT : BR_PARAM_PORT_COUNT;
+    for (unsigned i = 0; i < count; i++) {
+        const struct bridge_param_spec *s = &bridge_param_specs[kind][i];
+        if (jsoneq(js, key, s->name))
+            continue;
+        if (params->mask & (1u << i))
+            return -EINVAL;
+        uint32_t value;
+        if (s->type == BR_PARAM_BOOL8 || s->type == BR_PARAM_BOOL32) {
+            int b;
+            if (tok_bool(js, val, &b))
+                return -EINVAL;
+            value = b;
+        } else if (tok_uint32(js, val, &value) || value > s->max)
+            return -EINVAL;
+        params->mask |= 1u << i;
+        params->value[i] = value;
+        return 0;
+    }
+    return -EINVAL;
+}
+
+void feature_bridge_params_save(FILE *out, enum bridge_param_kind kind,
+                                const struct bridge_params *params, bool *first)
+{
+    unsigned count = kind == BR_PARAMS_BRIDGE ? BR_PARAM_BR_COUNT : BR_PARAM_PORT_COUNT;
+    for (unsigned i = 0; i < count; i++) {
+        if (!(params->mask & (1u << i)))
+            continue;
+        const struct bridge_param_spec *s = &bridge_param_specs[kind][i];
+        fprintf(out, "%s \"%s\": ", *first ? "" : ",", s->name);
+        if (s->type == BR_PARAM_BOOL8 || s->type == BR_PARAM_BOOL32)
+            fputs(params->value[i] ? "true" : "false", out);
+        else
+            fprintf(out, "%" PRIu32, params->value[i]);
+        *first = false;
+    }
+}
 
 static int feat_bridge_parse(const char *js,
                              const jsmntok_t *toks,
@@ -27,7 +71,6 @@ static int feat_bridge_parse(const char *js,
     fb->base.type = FEAT_BRIDGE;
 
     bool have_vlans = false;
-    bool have_filtering = false;
     int pairs = obj->size;
     int i = *idx + 1;
 
@@ -51,16 +94,17 @@ static int feat_bridge_parse(const char *js,
 
         if (jsoneq(js, k, "vlan_filtering") == 0) {
             int enable;
-            if (have_filtering || tok_bool(js, v, &enable) < 0)
+            if (fb->have_filtering || tok_bool(js, v, &enable) < 0)
                 goto fail;
-            have_filtering = true;
+            fb->have_filtering = true;
             fb->vlan_filtering = enable;
             i++;
             continue;
         }
 
-        /* unknown key inside "bridge" */
-        goto fail;
+        if (feature_bridge_param_parse(js, k, v, BR_PARAMS_BRIDGE, &fb->params))
+            goto fail;
+        i++;
     }
 
     node_tmp_add_feature(n, &fb->base);

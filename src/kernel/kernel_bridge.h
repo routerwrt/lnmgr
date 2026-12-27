@@ -4,6 +4,29 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Shared intent schema: only fields selected in mask are applied. */
+enum bridge_param_kind { BR_PARAMS_BRIDGE, BR_PARAMS_PORT };
+enum bridge_param_type {
+    BR_PARAM_BOOL8, BR_PARAM_BOOL32, BR_PARAM_U16, BR_PARAM_U32,
+    BR_PARAM_SECONDS
+};
+enum { BR_PARAM_PVID, BR_PARAM_BR_COUNT = 9, BR_PARAM_PORT_COUNT = 10 };
+struct bridge_params {
+    uint16_t mask;
+    uint32_t value[BR_PARAM_PORT_COUNT];
+};
+struct bridge_param_spec {
+    const char *name;
+    uint16_t attr;
+    uint8_t type;
+    uint32_t max;
+};
+extern const struct bridge_param_spec bridge_param_specs[2][BR_PARAM_PORT_COUNT];
+int kernel_bridge_params_set(const char *dev, enum bridge_param_kind kind,
+                             const struct bridge_params *params);
+int kernel_bridge_create_pvid(const char *br, bool vlan_filtering,
+                              uint16_t pvid);
+
 /* lifecycle */
 int kernel_bridge_create(const char *br, bool vlan_filtering);
 int kernel_bridge_delete(const char *br);

@@ -16,10 +16,12 @@
 
 #include "config.h"
 #include "graph.h"
+#include "features/features_bridge.h"
+#include "features/features_bridge_port.h"
 #include "link_observation.h"
 
-enum op { CREATE, BR_UP, LAN1_MASTER, LAN1_UP, LAN2_MASTER, LAN2_UP, SELF_100, LAN1_100, LAN1_200, LAN2_100, LAN2_200 };
-static enum op ops[16];
+enum op { CREATE, BR_UP, LAN1_MASTER, LAN1_UP, LAN2_MASTER, LAN2_UP, SELF_100, LAN1_100, LAN1_200, LAN2_100, LAN2_200, BR_SET, LAN1_SET, LAN2_SET };
+static enum op ops[24];
 static unsigned int count;
 static unsigned int bridge_index;
 static int ack_error;
@@ -28,6 +30,8 @@ static bool getlink;
 static bool existing_filtering;
 static bool existing_wrong_kind;
 static bool want_filtering;
+static bool want_params;
+static uint16_t want_pvid;
 static uint16_t existing_default_pvid = 1;
 
 unsigned int __wrap_if_nametoindex(const char *id);
@@ -54,6 +58,58 @@ int __wrap_socket(int domain, int type, int protocol)
     assert(domain == AF_NETLINK && type == SOCK_RAW &&
            protocol == NETLINK_ROUTE);
     return 17;
+}
+
+static void expect_params(struct rtattr *data, bool port, bool only_learning)
+{
+    static const struct { unsigned attr, width; uint32_t value; bool timer; } br[] = {
+        {IFLA_BR_STP_STATE, 4, 1, false},
+        {IFLA_BR_PRIORITY, 2, 4096, false},
+        {IFLA_BR_FORWARD_DELAY, 4, 15, true},
+        {IFLA_BR_HELLO_TIME, 4, 2, true},
+        {IFLA_BR_MAX_AGE, 4, 20, true},
+        {IFLA_BR_AGEING_TIME, 4, 300, true},
+        {IFLA_BR_MCAST_SNOOPING, 1, 1, false},
+        {IFLA_BR_MCAST_QUERIER, 1, 0, false},
+    }, bp[] = {
+        {IFLA_BRPORT_LEARNING, 1, 0, false},
+        {IFLA_BRPORT_ISOLATED, 1, 1, false},
+        {IFLA_BRPORT_MODE, 1, 0, false},
+        {IFLA_BRPORT_UNICAST_FLOOD, 1, 1, false},
+        {IFLA_BRPORT_MCAST_FLOOD, 1, 0, false},
+        {IFLA_BRPORT_BCAST_FLOOD, 1, 1, false},
+        {IFLA_BRPORT_PRIORITY, 2, 32, false},
+        {IFLA_BRPORT_COST, 4, 100, false},
+        {IFLA_BRPORT_GUARD, 1, 0, false},
+        {IFLA_BRPORT_PROTECT, 1, 1, false},
+    };
+    unsigned fields = port ? (only_learning ? 1 : ARRAY_SIZE(bp)) : ARRAY_SIZE(br);
+    unsigned seen = 0;
+    int len = RTA_PAYLOAD(data);
+    for (struct rtattr *a = RTA_DATA(data); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+        unsigned i;
+        for (i = 0; i < fields; i++)
+            if (a->rta_type == (port ? bp[i].attr : br[i].attr))
+                break;
+        assert(i < fields && !(seen & (1u << i)));
+        seen |= 1u << i;
+        unsigned width = port ? bp[i].width : br[i].width;
+        uint32_t value = port ? bp[i].value : br[i].value;
+        if (!port && br[i].timer)
+            value *= sysconf(_SC_CLK_TCK);
+        assert(RTA_PAYLOAD(a) == width);
+        uint32_t actual;
+        if (width == 1)
+            actual = *(uint8_t *)RTA_DATA(a);
+        else if (width == 2) {
+            uint16_t v;
+            memcpy(&v, RTA_DATA(a), sizeof(v));
+            actual = v;
+        } else
+            memcpy(&actual, RTA_DATA(a), sizeof(actual));
+        assert(actual == value);
+    }
+    assert(!len && seen == (1u << fields) - 1);
 }
 
 ssize_t __wrap_sendto(int fd, const void *buf, size_t len, int flags,
@@ -99,7 +155,7 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t len, int flags,
             for (; RTA_OK(d, dlen); d = RTA_NEXT(d, dlen)) {
                 if (d->rta_type == IFLA_BR_VLAN_DEFAULT_PVID) {
                     assert(RTA_PAYLOAD(d) == sizeof(uint16_t));
-                    assert(*(uint16_t *)RTA_DATA(d) == 0);
+                    assert(*(uint16_t *)RTA_DATA(d) == want_pvid);
                     saw_pvid = true;
                 } else if (d->rta_type == IFLA_BR_VLAN_FILTERING) {
                     assert(RTA_PAYLOAD(d) == sizeof(uint8_t));
@@ -114,6 +170,24 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t len, int flags,
         }
         assert(ilen == 0);
         op = CREATE;
+    } else if (want_params && nh->nlmsg_type == RTM_NEWLINK &&
+               !(ifi->ifi_change & IFF_UP) && ifi->ifi_index == 10) {
+        int attrlen = IFLA_PAYLOAD(nh);
+        struct rtattr *info = IFLA_RTA(ifi);
+        assert(RTA_OK(info, attrlen) && (info->rta_type & NLA_TYPE_MASK) == IFLA_LINKINFO);
+        int ilen = RTA_PAYLOAD(info);
+        struct rtattr *kind = RTA_DATA(info);
+        assert(RTA_OK(kind, ilen) && kind->rta_type == IFLA_INFO_KIND);
+        assert(!strcmp(RTA_DATA(kind), "bridge"));
+        struct rtattr *data = RTA_NEXT(kind, ilen);
+        assert(RTA_OK(data, ilen) && (data->rta_type & NLA_TYPE_MASK) == IFLA_INFO_DATA);
+        expect_params(data, false, false);
+        op = BR_SET;
+    } else if (want_params && nh->nlmsg_type == RTM_SETLINK &&
+               (IFLA_RTA(ifi)->rta_type & NLA_TYPE_MASK) == IFLA_PROTINFO) {
+        assert(ifi->ifi_family == AF_BRIDGE && (ifi->ifi_index == 2 || ifi->ifi_index == 3));
+        expect_params(IFLA_RTA(ifi), true, ifi->ifi_index == 3);
+        op = ifi->ifi_index == 2 ? LAN1_SET : LAN2_SET;
     } else if (nh->nlmsg_type == RTM_SETLINK) {
         assert(want_filtering && bridge_index);
         assert(ifi->ifi_family == AF_BRIDGE);
@@ -291,6 +365,115 @@ static void reject_config(const char *nodes)
     assert(count == 0);
     graph_destroy(g);
     unlink(path);
+}
+
+static struct graph *load_bridge_params(bool passive)
+{
+    char path[] = "/tmp/lnmgr-bridge-params-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    FILE *f = fdopen(fd, "w");
+    assert(f);
+    fprintf(f, "{\"version\":1,\"nodes\":["
+        "{\"id\":\"br-lan\",\"type\":\"bridge\",\"enabled\":true,\"auto\":%s,"
+        "\"bridge\":{\"vlan_filtering\":true,\"vlan_default_pvid\":7,"
+        "\"stp_state\":true,\"priority\":4096,\"forward_delay\":15,"
+        "\"hello_time\":2,\"max_age\":20,\"ageing_time\":300,"
+        "\"mcast_snooping\":true,\"mcast_querier\":false}},"
+        "{\"id\":\"lan1\",\"type\":\"ethernet\",\"enabled\":true,\"auto\":%s,\"master\":\"br-lan\","
+        "\"bridge-port\":{\"learning\":false,\"isolated\":true,\"hairpin\":false,"
+        "\"flood\":true,\"mcast_flood\":false,\"bcast_flood\":true,"
+        "\"priority\":32,\"cost\":100,\"guard\":false,\"root_block\":true}},"
+        "{\"id\":\"lan2\",\"type\":\"ethernet\",\"enabled\":true,\"auto\":%s,\"master\":\"br-lan\","
+        "\"bridge-port\":{\"learning\":false}}]}",
+        passive ? "false" : "true", passive ? "false" : "true", passive ? "false" : "true");
+    assert(!fclose(f));
+    struct graph *g = graph_create();
+    assert(g);
+    count = 0;
+    assert(!config_load_file(g, path) && !graph_prepare(g));
+    unlink(path);
+    assert(!count);
+    observe_link(g, "lan1", 2, 0, 0, AF_UNSPEC, RTM_NEWLINK);
+    observe_link(g, "lan2", 3, 0, 0, AF_UNSPEC, RTM_NEWLINK);
+    return g;
+}
+
+static void test_bridge_params(void)
+{
+    want_params = want_filtering = true;
+    want_pvid = 7;
+    bridge_index = 0;
+    struct graph *g = load_bridge_params(false);
+    graph_evaluate(g);
+    const enum op expected[] = {
+        CREATE, BR_SET, BR_UP, LAN2_MASTER, LAN2_SET, LAN2_UP,
+        LAN1_MASTER, LAN1_SET, LAN1_UP
+    };
+    assert(count == ARRAY_SIZE(expected) && !memcmp(ops, expected, sizeof(expected)));
+    graph_evaluate(g);
+    assert(count == ARRAY_SIZE(expected));
+
+    char path[] = "/tmp/lnmgr-bridge-params-save-XXXXXX";
+    int fd = mkstemp(path);
+    FILE *saved = fdopen(fd, "w");
+    assert(saved && !graph_save_json(g, fileno(saved)));
+    assert(!fclose(saved));
+    graph_destroy(g);
+    g = graph_create();
+    assert(!config_load_file(g, path) && !graph_prepare(g));
+    unlink(path);
+    const struct feat_bridge *br = (const struct feat_bridge *)
+        node_feature_find(graph_find_node(g, "br-lan"), FEAT_BRIDGE);
+    const struct feat_bridge_port *bp = (const struct feat_bridge_port *)
+        node_feature_find(graph_find_node(g, "lan1"), FEAT_BRIDGE_PORT);
+    const struct feat_bridge_port *bp2 = (const struct feat_bridge_port *)
+        node_feature_find(graph_find_node(g, "lan2"), FEAT_BRIDGE_PORT);
+    const uint32_t br_values[] = {7, 1, 4096, 15, 2, 20, 300, 1, 0};
+    const uint32_t bp_values[] = {0, 1, 0, 1, 0, 1, 32, 100, 0, 1};
+    assert(br && br->params.mask == 0x1ff &&
+           !memcmp(br->params.value, br_values, sizeof(br_values)));
+    assert(bp && bp->params.mask == 0x3ff &&
+           !memcmp(bp->params.value, bp_values, sizeof(bp_values)));
+    assert(bp2 && bp2->params.mask == 1 && bp2->params.value[0] == 0);
+    graph_destroy(g);
+
+    existing_filtering = true;
+    existing_default_pvid = 7;
+    g = load_bridge_params(false);
+    graph_evaluate(g);
+    assert(count == ARRAY_SIZE(expected) - 1 &&
+           !memcmp(ops, expected + 1, sizeof(expected) - sizeof(expected[0])));
+    graph_destroy(g);
+    existing_default_pvid = 0;
+    g = load_bridge_params(false);
+    graph_evaluate(g);
+    assert(!count && graph_find_node(g, "br-lan")->state == NODE_FAILED);
+    graph_destroy(g);
+
+    bridge_index = 0;
+    fail_op = BR_SET;
+    g = load_bridge_params(false);
+    graph_evaluate(g);
+    assert(count == 2 && graph_find_node(g, "br-lan")->state == NODE_FAILED);
+    assert(!strcmp(graph_find_node(g, "br-lan")->action_operation, "bridge_set"));
+    graph_destroy(g);
+    bridge_index = 0;
+    fail_op = LAN1_SET;
+    g = load_bridge_params(false);
+    graph_evaluate(g);
+    assert(count == ARRAY_SIZE(expected) - 1 && ops[count - 1] == LAN1_SET);
+    assert(!strcmp(graph_find_node(g, "lan1")->action_operation, "bridge_port_set"));
+    graph_destroy(g);
+    fail_op = -1;
+    bridge_index = 0;
+    g = load_bridge_params(true);
+    graph_evaluate(g);
+    assert(!count);
+    graph_destroy(g);
+    want_params = want_filtering = false;
+    want_pvid = 0;
+    puts("bridge and bridge-port parameters: OK");
 }
 
 int main(void)
@@ -512,6 +695,25 @@ int main(void)
     reject_config("{\"id\":\"lan1\",\"type\":\"ethernet\","
                   "\"bridge-port\":{\"vlans\":[{\"vid\":100}]}}");
 
+    reject_config("{\"id\":\"br-lan\",\"type\":\"bridge\","
+                  "\"bridge\":{\"vlan_default_pvid\":4095}}");
+    reject_config("{\"id\":\"br-lan\",\"type\":\"bridge\","
+                  "\"bridge\":{\"stp_state\":1}}");
+    reject_config("{\"id\":\"br-lan\",\"type\":\"bridge\","
+                  "\"bridge\":{\"priority\":65536}}");
+    reject_config("{\"id\":\"br-lan\",\"type\":\"bridge\","
+                  "\"bridge\":{\"hello_time\":-1}}");
+    reject_config("{\"id\":\"br-lan\",\"type\":\"bridge\","
+                  "\"bridge\":{\"stp_state\":false,\"stp_state\":true}}");
+    reject_config("{\"id\":\"br-lan\",\"type\":\"bridge\"},"
+                  "{\"id\":\"lan1\",\"type\":\"ethernet\",\"master\":\"br-lan\","
+                  "\"bridge-port\":{\"isolated\":\"on\"}}");
+    reject_config("{\"id\":\"br-lan\",\"type\":\"bridge\"},"
+                  "{\"id\":\"lan1\",\"type\":\"ethernet\",\"master\":\"br-lan\","
+                  "\"bridge-port\":{\"learning\":true,\"learning\":false}}");
+    reject_config("{\"id\":\"lan1\",\"type\":\"ethernet\","
+                  "\"bridge-port\":{\"learning\":false}}");
+    test_bridge_params();
     puts("basic bridge: OK");
     return 0;
 }
