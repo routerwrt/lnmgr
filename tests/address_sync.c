@@ -52,7 +52,7 @@ int __wrap_bind(int fd, const struct sockaddr *addr, socklen_t len)
     const struct sockaddr_nl *nl = (const struct sockaddr_nl *)addr;
     assert(fd == pair[0] && len == sizeof(*nl));
     assert(nl->nl_groups == (RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR |
-                            RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE));
+                            RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE | RTMGRP_IPV6_IFINFO));
     return 0;
 }
 

@@ -21,6 +21,12 @@ int  signal_netlink_fd(void);
 int signal_netlink_sync(struct graph *g);
 void signal_netlink_invalidate(struct graph *g);
 
+/* Linux inet6_dev.if_flags bits exported in IFLA_INET6_FLAGS.
+ * These are kernel ABI values, not the on-wire RA flag positions. */
+#define LNMGR_RA_MANAGED 0x40
+#define LNMGR_RA_OTHER   0x80
+int signal_ra_flag(const struct node *n, unsigned int flag);
+
 /* Shared parser for link and address observations. */
 struct nlmsghdr;
 bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh);

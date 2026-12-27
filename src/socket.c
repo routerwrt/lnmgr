@@ -36,6 +36,7 @@
 #include <linux/if_link.h>
 #include <linux/ip6_tunnel.h>
 #include "signal/signal_address.h"
+#include "signal/signal_netlink.h"
 #include "signal/signal_route.h"
 
 /* Both long-lived client types share a limit, with no preallocated slots.
@@ -71,6 +72,7 @@ struct node_state {
     uint32_t address_revision;
     uint32_t route_revision;
     bool route_known;
+    int slaac, ra_managed, ra_other;
     uint32_t intent_revision;
     struct signal_state *signals;
     struct node_state *next;
@@ -342,6 +344,13 @@ static int wait_condition(struct graph *g, const char *id,
                         route_family == AF_INET6 ? n->default6_revision : n->route_revision;
         else
             now.value = signal_route_default(n, route_family);
+    } else if (!strcmp(condition, "slaac") || !strcmp(condition, "ra_managed") ||
+               !strcmp(condition, "ra_other")) {
+        int value = !strcmp(condition, "slaac") ? signal_slaac(n) :
+                    signal_ra_flag(n, !strcmp(condition, "ra_managed") ?
+                                   LNMGR_RA_MANAGED : LNMGR_RA_OTHER);
+        now.known = value >= 0;
+        now.value = value > 0;
     } else if (family != AF_UNSPEC) {
         now.known = n->address_known;
         now.epoch = n->address_epoch;
@@ -1218,13 +1227,20 @@ static bool json_emit_vrf(int fd, const struct node *n)
 static bool readiness_changed(struct node_state *ns, const struct node *n)
 {
     bool visible = link_attrs_visible(n);
+    int slaac = signal_slaac(n);
+    int managed = signal_ra_flag(n, LNMGR_RA_MANAGED);
+    int other = signal_ra_flag(n, LNMGR_RA_OTHER);
     bool changed = ns->present != n->kernel_present ||
                    ns->activated != n->activated ||
                    ns->link_attrs_visible != visible ||
                    ns->link_attr_revision != n->link_attr_revision ||
                    ns->address_revision != n->address_revision ||
                    ns->route_revision != n->route_revision ||
-                   ns->route_known != n->route_known;
+                   ns->route_known != n->route_known ||
+                   ns->slaac != slaac || ns->ra_managed != managed || ns->ra_other != other;
+    ns->slaac = slaac;
+    ns->ra_managed = managed;
+    ns->ra_other = other;
     ns->link_attrs_visible = visible;
     ns->link_attr_revision = n->link_attr_revision;
     ns->address_revision = n->address_revision;
@@ -1233,6 +1249,11 @@ static bool readiness_changed(struct node_state *ns, const struct node *n)
     ns->present = n->kernel_present;
     ns->activated = n->activated;
     return changed;
+}
+
+static const char *json_tristate(int value)
+{
+    return value < 0 ? "null" : value ? "true" : "false";
 }
 
 static bool json_emit_signals_nb(int fd, struct node *n)
@@ -1262,12 +1283,15 @@ static bool json_emit_signals_nb(int fd, struct node *n)
             return false;
     }
 
-    return fd_printf_nb(fd, "%s\"ipv4\": %s, \"ipv6\": %s, \"default4\": %s, \"default6\": %s}",
+    return fd_printf_nb(fd, "%s\"ipv4\": %s, \"ipv6\": %s, \"default4\": %s, \"default6\": %s, \"slaac\": %s, \"ra_managed\": %s, \"ra_other\": %s}",
                       first ? "" : ", ",
                       signal_address_ready(n, AF_INET) ? "true" : "false",
                       signal_address_ready(n, AF_INET6) ? "true" : "false",
                       !signal_route_default_known(n) ? "null" : signal_route_default(n, AF_INET) ? "true" : "false",
-                      !signal_route_default_known(n) ? "null" : signal_route_default(n, AF_INET6) ? "true" : "false");
+                      !signal_route_default_known(n) ? "null" : signal_route_default(n, AF_INET6) ? "true" : "false",
+                      json_tristate(signal_slaac(n)),
+                      json_tristate(signal_ra_flag(n, LNMGR_RA_MANAGED)),
+                      json_tristate(signal_ra_flag(n, LNMGR_RA_OTHER)));
 }
 
 static bool json_emit_addresses(int fd, const struct node *n)
@@ -1906,7 +1930,7 @@ static bool reserved_signal(const char *name)
         return true;
     static const char *const reserved[] = {
         "running", "admin_up", "carrier", "ap_mode",
-        "ipv4", "ipv6", "default4", "default6",
+        "ipv4", "ipv6", "default4", "default6", "slaac", "ra_managed", "ra_other",
         "up", "activated", "present", "absent", "admin_down", "no_carrier",
         "no_ipv4", "no_ipv6", "no_default4", "no_default6",
         "present_changed", "carrier_changed", "master_changed", "state_changed",

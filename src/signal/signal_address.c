@@ -14,22 +14,42 @@ int signal_address_family(const char *name)
     return AF_UNSPEC;
 }
 
+/* Stable address protocol UAPI values (also build with older headers). */
+#define LNMGR_IFA_PROTO 11
+#define LNMGR_IFAPROT_KERNEL_RA 2
+
+static bool usable(const struct observed_address *a, int family)
+{
+    if (a->local.family != family || a->scope != RT_SCOPE_UNIVERSE ||
+        (a->flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED)))
+        return false;
+    const uint8_t *b = a->local.bytes;
+    return !((family == AF_INET && b[0] == 169 && b[1] == 254) ||
+             (family == AF_INET6 && b[0] == 0xfe && (b[1] & 0xc0) == 0x80));
+}
+
+int signal_slaac(const struct node *n)
+{
+    if (!n->address_known)
+        return -1;
+    bool unknown = false;
+    for (const struct observed_address *a = n->observed_addresses; a; a = a->next) {
+        if (!usable(a, AF_INET6))
+            continue;
+        if (a->proto == LNMGR_IFAPROT_KERNEL_RA)
+            return 1;
+        unknown |= a->proto == 0;
+    }
+    return unknown ? -1 : 0;
+}
+
 bool signal_address_ready(const struct node *n, int family)
 {
     if (!n->kernel_present)
         return false;
-    for (const struct observed_address *a = n->observed_addresses; a; a = a->next) {
-        if (a->local.family != family || a->scope != RT_SCOPE_UNIVERSE ||
-            (a->flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED)))
-            continue;
-        /* Also exclude link-local ranges explicitly if a manually assigned
-         * address was given an unusual global scope. */
-        const uint8_t *b = a->local.bytes;
-        if ((family == AF_INET && b[0] == 169 && b[1] == 254) ||
-            (family == AF_INET6 && b[0] == 0xfe && (b[1] & 0xc0) == 0x80))
-            continue;
-        return true;
-    }
+    for (const struct observed_address *a = n->observed_addresses; a; a = a->next)
+        if (usable(a, family))
+            return true;
     return false;
 }
 
@@ -114,6 +134,7 @@ bool signal_address_apply(struct graph *g, const struct nlmsghdr *nh)
 
     const void *local = NULL, *address = NULL;
     uint32_t flags = ifa->ifa_flags;
+    uint8_t proto = 0;
     int len = IFA_PAYLOAD(nh);
     for (struct rtattr *a = IFA_RTA(ifa); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
         switch (a->rta_type & NLA_TYPE_MASK) {
@@ -126,6 +147,11 @@ bool signal_address_apply(struct graph *g, const struct nlmsghdr *nh)
             if (RTA_PAYLOAD(a) != size)
                 return false;
             address = RTA_DATA(a);
+            break;
+        case LNMGR_IFA_PROTO:
+            if (RTA_PAYLOAD(a) != sizeof(proto))
+                return false;
+            memcpy(&proto, RTA_DATA(a), sizeof(proto));
             break;
         case IFA_FLAGS:
             if (RTA_PAYLOAD(a) != sizeof(flags))
@@ -175,10 +201,12 @@ bool signal_address_apply(struct graph *g, const struct nlmsghdr *nh)
 
     if (exists) {
         bool ready = signal_address_ready(n, ip.family);
+        int slaac = signal_slaac(n);
         a->scope = ifa->ifa_scope;
         a->flags = flags;
+        a->proto = proto;
         a->seen = true;
-        if (ready == signal_address_ready(n, ip.family))
+        if (ready == signal_address_ready(n, ip.family) && slaac == signal_slaac(n))
             return false;
     } else {
         a = calloc(1, sizeof(*a));
@@ -191,6 +219,7 @@ bool signal_address_apply(struct graph *g, const struct nlmsghdr *nh)
         a->local = ip;
         a->scope = ifa->ifa_scope;
         a->flags = flags;
+        a->proto = proto;
         a->seen = true;
         a->next = *pp;
         *pp = a;

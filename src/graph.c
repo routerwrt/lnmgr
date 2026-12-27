@@ -245,6 +245,7 @@ static int node_add_signal(struct node *n, const char *signal, bool configured)
         return -1;
 
     if (signal_address_family(signal) != AF_UNSPEC || signal_route_family(signal) != AF_UNSPEC ||
+        !strcmp(signal, "slaac") || !strcmp(signal, "ra_managed") || !strcmp(signal, "ra_other") ||
         find_signal(n, signal))
         return -1;  /* duplicate */
 
@@ -287,7 +288,8 @@ bool graph_set_signal(struct graph *g,
     if (!n || !signal)
         return false;
 
-    if (signal_address_family(signal) != AF_UNSPEC || signal_route_family(signal) != AF_UNSPEC)
+    if (signal_address_family(signal) != AF_UNSPEC || signal_route_family(signal) != AF_UNSPEC ||
+        !strcmp(signal, "slaac") || !strcmp(signal, "ra_managed") || !strcmp(signal, "ra_other"))
         return false;
 
     struct signal *s = find_signal(n, signal);

@@ -412,14 +412,14 @@ static void test_passive_virtual(void)
 }
 
 /* Real RTNL address message including IFA_FLAGS and optional PPP peer. */
-static bool observe_address(struct graph *g, unsigned int index, int type,
+static bool observe_address_proto(struct graph *g, unsigned int index, int type,
                             int family, const char *local, unsigned int prefix,
-                            unsigned int scope, uint32_t flags, const char *peer)
+                            unsigned int scope, uint32_t flags, const char *peer, uint8_t proto)
 {
     struct {
         struct nlmsghdr nh;
         struct ifaddrmsg ifa;
-        char attrs[64];
+        char attrs[80];
     } msg = {
         .nh = {
             .nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg)),
@@ -452,8 +452,22 @@ static bool observe_address(struct graph *g, unsigned int index, int type,
     a->rta_len = RTA_LENGTH(sizeof(flags));
     memcpy(RTA_DATA(a), &flags, sizeof(flags));
     msg.nh.nlmsg_len += RTA_ALIGN(a->rta_len);
+    if (proto) {
+        a = (void *)((char *)&msg + msg.nh.nlmsg_len);
+        a->rta_type = 11; /* IFA_PROTO */
+        a->rta_len = RTA_LENGTH(sizeof(proto));
+        memcpy(RTA_DATA(a), &proto, sizeof(proto));
+        msg.nh.nlmsg_len += RTA_ALIGN(a->rta_len);
+    }
     assert(msg.nh.nlmsg_len <= sizeof(msg));
     return signal_netlink_apply(g, &msg.nh);
+}
+
+static bool observe_address(struct graph *g, unsigned int index, int type,
+                            int family, const char *local, unsigned int prefix,
+                            unsigned int scope, uint32_t flags, const char *peer)
+{
+    return observe_address_proto(g, index, type, family, local, prefix, scope, flags, peer, 0);
 }
 
 static void test_wait_conditions(void)
@@ -2140,6 +2154,119 @@ static void test_link_attribute_observation(void)
     puts("link attribute observation: OK");
 }
 
+/* Full-link dump AF_SPEC and partial IPv6 multicast PROTINFO carry the
+ * same flags, but the latter must not modify link presence or attributes. */
+static bool observe_ra_message(struct graph *g, int family, int type, int index,
+                               uint32_t flags, bool malformed)
+{
+    struct {
+        struct nlmsghdr nh;
+        struct ifinfomsg ifi;
+        char attrs[96];
+    } msg = {
+        .nh = {.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)), .nlmsg_type = type},
+        .ifi = {.ifi_family = family, .ifi_index = index,
+                .ifi_flags = family == AF_UNSPEC ? IFF_UP | IFF_RUNNING | IFF_LOWER_UP : 0},
+    };
+    struct rtattr *a = (void *)msg.attrs;
+    if (family == AF_UNSPEC) {
+        a->rta_type = IFLA_IFNAME;
+        a->rta_len = RTA_LENGTH(4);
+        memcpy(RTA_DATA(a), "wan", 4);
+        msg.nh.nlmsg_len += RTA_ALIGN(a->rta_len);
+        a = (void *)((char *)&msg + msg.nh.nlmsg_len);
+    }
+    struct rtattr *outer = a;
+    outer->rta_type = family == AF_UNSPEC ? IFLA_AF_SPEC : IFLA_PROTINFO;
+    a = RTA_DATA(outer);
+    struct rtattr *inner = NULL;
+    if (family == AF_UNSPEC) {
+        inner = a;
+        inner->rta_type = AF_INET6;
+        a = RTA_DATA(inner);
+    }
+    a->rta_type = IFLA_INET6_FLAGS;
+    a->rta_len = RTA_LENGTH(malformed ? 1 : sizeof(flags));
+    memcpy(RTA_DATA(a), &flags, sizeof(flags));
+    if (inner)
+        inner->rta_len = RTA_LENGTH(RTA_ALIGN(a->rta_len));
+    outer->rta_len = RTA_LENGTH(RTA_ALIGN(inner ? inner->rta_len : a->rta_len));
+    msg.nh.nlmsg_len += RTA_ALIGN(outer->rta_len);
+    return signal_netlink_apply(g, &msg.nh);
+}
+
+static void test_ipv6_ra_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g);
+    struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
+    assert(wan);
+    wan->enabled = true;
+    const unsigned int flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
+    observe_link(g, "wan", 2, 0, flags, AF_UNSPEC, RTM_NEWLINK);
+    signal_address_dump_begin(g);
+    signal_address_dump_end(g, true);
+    int watch = request(g, "SUBSCRIBE wan\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"slaac\": false, \"ra_managed\": null, \"ra_other\": null");
+    int managed = request(g, "WAIT wan ra_managed\n", SOCKET_KEEP);
+    int slaac = request(g, "WAIT wan slaac\n", SOCKET_KEEP);
+    int other = request(g, "WAIT wan ra_other\n", SOCKET_KEEP);
+    assert(observe_ra_message(g, AF_UNSPEC, RTM_NEWLINK, 2, LNMGR_RA_MANAGED, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"ra_managed\": true, \"ra_other\": false");
+    expect(managed, ok);
+    assert(!observe_ra_message(g, AF_INET6, RTM_NEWLINK, 2, LNMGR_RA_OTHER, true));
+    assert(!observe_ra_message(g, AF_INET6, RTM_NEWLINK, 3, LNMGR_RA_OTHER, false));
+    assert(observe_ra_message(g, AF_INET6, RTM_NEWLINK, 2, LNMGR_RA_OTHER, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"ra_managed\": false, \"ra_other\": true");
+    expect(other, ok);
+    assert(wan->kernel_present && wan->kernel_ifindex == 2);
+    assert(!observe_ra_message(g, AF_INET6, RTM_NEWLINK, 2, LNMGR_RA_OTHER, false));
+    socket_notify_subscribers(g, true);
+    expect_pending(watch);
+
+    /* A usable address with missing provenance is unknown, not SLAAC. */
+    assert(observe_address(g, 2, RTM_NEWADDR, AF_INET6, "fd00::1", 64,
+                           RT_SCOPE_UNIVERSE, 0, NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"slaac\": null");
+    expect_pending(slaac);
+    /* Same address, only provenance changes: still a WATCH event. */
+    assert(observe_address_proto(g, 2, RTM_NEWADDR, AF_INET6, "fd00::1", 64,
+                                 RT_SCOPE_UNIVERSE, 0, NULL, 2));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"slaac\": true");
+    expect(slaac, ok);
+    assert(observe_address_proto(g, 2, RTM_NEWADDR, AF_INET6, "fd00::1", 64,
+                                 RT_SCOPE_UNIVERSE, IFA_F_DADFAILED, NULL, 2));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"slaac\": false");
+
+    const char *names[] = {"slaac", "ra_managed", "ra_other"};
+    for (size_t i = 0; i < sizeof(names)/sizeof(names[0]); i++) {
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "SIGNAL wan %s true\n", names[i]);
+        expect(request(g, cmd, SOCKET_CLOSE), "{ \"error\": \"read-only signal\" }\n");
+        assert(graph_add_signal(g, "wan", names[i]) < 0);
+        assert(!graph_set_signal(g, "wan", names[i], true));
+    }
+    int fd = request(g, "SAVE\n", SOCKET_CLOSE);
+    expect_line_filtered(fd, "\"id\": \"wan\"", "slaac");
+    close(fd);
+    assert(observe_ra_message(g, AF_INET6, RTM_DELLINK, 2, 0, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"ra_managed\": null, \"ra_other\": null");
+    assert(wan->kernel_present);
+    signal_netlink_invalidate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"slaac\": null");
+    close(watch);
+    graph_destroy(g);
+    reap_disconnected();
+    puts("IPv6 RA/SLAAC observation: OK");
+}
+
 static void test_address_observation(void)
 {
     struct graph *g = graph_create();
@@ -3045,6 +3172,10 @@ static void test_runtime_nodes(void)
     assert(port->state == NODE_ACTIVE && !port->activated);
     assert(port->kernel_master_ifindex == 10);
     expect(request(g, "WAIT port ipv4\n", SOCKET_CLOSE), ok);
+    /* The complete address dump establishes a negative SLAAC baseline
+     * on other already observed interfaces too. */
+    expect_line_contains(watch, "\"id\": \"br-test\"");
+    expect_line_contains(watch, "\"id\": \"wan\"");
 
     expect(request(g, "DELETE br-test\n", SOCKET_CLOSE), LNMGR_DELETE_OK);
     expect_line_contains(watch, "\"change\": \"delete\", \"id\": \"br-test\"");
@@ -3764,7 +3895,7 @@ int main(void)
     int up = request(g, "WAIT wan\n", SOCKET_KEEP);
     expect_pending(up);
     expect(request(g, "STATUS\n", SOCKET_CLOSE),
-           "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"waiting\", \"code\": \"signal\", \"present\": false, \"activated\": false, \"signals\": {\"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null, \"link\": null, \"offload\": null }] }\n");
+           "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"waiting\", \"code\": \"signal\", \"present\": false, \"activated\": false, \"signals\": {\"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null, \"slaac\": null, \"ra_managed\": null, \"ra_other\": null}, \"addresses\": [], \"routes\": null, \"link\": null, \"offload\": null }] }\n");
 
     wan->present = true;
     int present = request(g, "WAIT wan present\n", SOCKET_KEEP);
@@ -3823,11 +3954,11 @@ int main(void)
     expect_line_contains(watch, diagnostic);
     close(watch);
     snprintf(reply, sizeof(reply),
-             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null }, \"offload\": null }] }\n",
+             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null, \"slaac\": null, \"ra_managed\": null, \"ra_other\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null }, \"offload\": null }] }\n",
              diagnostic);
     expect(request(g, "STATUS\n", SOCKET_CLOSE), reply);
     snprintf(reply, sizeof(reply),
-             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null }, \"offload\": null }\n",
+             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null, \"slaac\": null, \"ra_managed\": null, \"ra_other\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null }, \"offload\": null }\n",
              diagnostic);
     expect(request(g, "STATUS wan\n", SOCKET_CLOSE), reply);
 
@@ -3905,6 +4036,7 @@ int main(void)
     test_listener_limit();
     test_wait_conditions();
     test_address_observation();
+    test_ipv6_ra_observation();
     test_link_attribute_observation();
     test_offload_observation();
     test_bond_observation();

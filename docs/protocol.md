@@ -815,6 +815,15 @@ these observations or derived signals. Removing an observed route does
 not trigger automatic restoration or change the node's activation latch.
 
 
+## IPv6 RA / SLAAC observations
+
+STATUS and WATCH expose `slaac`, `ra_managed` and `ra_other` in
+`signals` as booleans or null. Each is a positive WAIT condition;
+unknown never satisfies WAIT. They are observations only, not
+configured requirements. See [signals](signals.md#ipv6-slaac-and-router-advertisement-observations)
+for provenance and RA flag limitations. No sysctl access or protocol
+execution is involved.
+
 ## External custom signal updates
 
 ```sh
@@ -831,7 +840,8 @@ UID before inspecting the request. Unauthorized clients receive
 `{ "error": "permission denied" }`. Read-only commands remain unrestricted.
 External producers cannot set `running`, `admin_up`, `carrier`, `ap_mode`,
 `sta_mode`, `sta_authenticated`, `sta_associated`, `sta_authorized`,
-`ipv4`, `ipv6`, `default4`, `default6`, or any other built-in WAIT
+`ipv4`, `ipv6`, `default4`, `default6`, `slaac`, `ra_managed`, `ra_other`,
+or any other built-in WAIT
 predicate name; these are rejected as read-only signals, even for root.
 
 A successful update returns:

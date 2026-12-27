@@ -91,6 +91,8 @@ struct node {
     bool link_seen;      /* temporary marker during RTM_GETLINK dump */
     bool link_known;     /* complete presence observation */
     bool address_known;  /* complete address set */
+    uint8_t ra_flags; /* observed IFLA_INET6_FLAGS M/O bits */
+    bool ra_flags_known;
     uint32_t link_epoch, address_epoch; /* observation gaps */
     uint32_t link_lifecycle; /* distinguishes successive netdevices */
     bool kernel_present; /* observed RTNL interface presence */

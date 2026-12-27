@@ -62,7 +62,7 @@ static int open_rtnetlink(void)
     struct sockaddr_nl sa = {
         .nl_family = AF_NETLINK,
         .nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR |
-                     RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE,
+                     RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE | RTMGRP_IPV6_IFINFO,
     };
 
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
@@ -96,6 +96,70 @@ static int request_dump(unsigned int type, uint32_t seq)
     return send(nl_fd, &req, req.nh.nlmsg_len, 0) < 0 ? -1 : 0;
 }
 
+int signal_ra_flag(const struct node *n, unsigned int flag)
+{
+    if (!n->link_known || !n->kernel_present || !n->ra_flags_known)
+        return -1;
+    return !!(n->ra_flags & flag);
+}
+
+static bool observe_ra(struct node *n, int flags)
+{
+    if (!n)
+        return false;
+    bool known = flags >= 0;
+    uint8_t value = known ? flags & (LNMGR_RA_MANAGED | LNMGR_RA_OTHER) : 0;
+    bool changed = n->ra_flags_known != known || n->ra_flags != value;
+    n->ra_flags_known = known;
+    n->ra_flags = value;
+    return changed;
+}
+
+/* Return -1 for absent attributes, -2 for malformed nested attributes. */
+static int parse_ra_flags(const struct rtattr *container)
+{
+    int len = RTA_PAYLOAD(container), result = -1;
+    for (struct rtattr *a = RTA_DATA(container); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+        if ((a->rta_type & NLA_TYPE_MASK) != IFLA_INET6_FLAGS)
+            continue;
+        uint32_t flags;
+        if (RTA_PAYLOAD(a) != sizeof(flags))
+            return -2;
+        memcpy(&flags, RTA_DATA(a), sizeof(flags));
+        result = flags & (LNMGR_RA_MANAGED | LNMGR_RA_OTHER);
+    }
+    return len ? -2 : result;
+}
+
+static int parse_ra_afspec(const struct rtattr *container)
+{
+    int len = RTA_PAYLOAD(container), result = -1;
+    for (struct rtattr *a = RTA_DATA(container); RTA_OK(a, len); a = RTA_NEXT(a, len))
+        if ((a->rta_type & NLA_TYPE_MASK) == AF_INET6)
+            result = parse_ra_flags(a);
+    return len ? -2 : result;
+}
+
+/* IPv6 IFINFO messages are protocol-only observations. Never feed their
+ * partial link attributes into the AF_UNSPEC topology parser. */
+static bool apply_ipv6_ifinfo(struct graph *g, const struct nlmsghdr *nh)
+{
+    const struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    struct node *n = g->nodes;
+    while (n && (!n->kernel_present || n->kernel_ifindex != (unsigned int)ifi->ifi_index))
+        n = n->next;
+    if (!n)
+        return false;
+    if (nh->nlmsg_type == RTM_DELLINK)
+        return observe_ra(n, -1);
+
+    int len = IFLA_PAYLOAD(nh), flags = -1;
+    for (struct rtattr *a = IFLA_RTA(ifi); RTA_OK(a, len); a = RTA_NEXT(a, len))
+        if ((a->rta_type & NLA_TYPE_MASK) == IFLA_PROTINFO)
+            flags = parse_ra_flags(a);
+    return !len && flags >= 0 && observe_ra(n, flags);
+}
+
 /* ------------------------------------------------------------ */
 /* common link → signal translation                             */
 
@@ -127,6 +191,7 @@ static bool clear_link_state(struct graph *g, const char *ifname)
 
     changed |= graph_clear_link_attrs(n);
     changed |= signal_address_clear(n);
+    changed |= observe_ra(n, -1);
     changed |= signal_route_clear(n);
     n->link_seen = false;
     changed |= graph_observe_link(n, 0, 0);
@@ -304,6 +369,15 @@ static bool apply_link_state(struct graph *g,
     return changed;
 }
 
+/* Protocol-only IPv6 notifications must not trigger Wi-Fi refreshes. */
+static bool device_link_activity(const struct nlmsghdr *nh)
+{
+    if (nh->nlmsg_type != RTM_NEWLINK && nh->nlmsg_type != RTM_DELLINK)
+        return false;
+    return nh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifinfomsg)) &&
+           ((const struct ifinfomsg *)NLMSG_DATA(nh))->ifi_family != AF_INET6;
+}
+
 /* AF_BRIDGE VLAN notifications are not complete link observations. */
 bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
 {
@@ -317,7 +391,11 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
         return false;
 
     const struct ifinfomsg *ifi = NLMSG_DATA(nh);
-    if (ifi->ifi_family != AF_UNSPEC || ifi->ifi_index <= 0)
+    if (ifi->ifi_index <= 0)
+        return false;
+    if (ifi->ifi_family == AF_INET6)
+        return apply_ipv6_ifinfo(g, nh);
+    if (ifi->ifi_family != AF_UNSPEC)
         return false;
 
     const char *ifname = NULL;
@@ -325,6 +403,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     uint32_t lower = 0;
     bool remote_lower = false;
     bool wireless = false;
+    int ra_flags = -1;
     struct link_attrs attrs = {0};
     struct bond_observation bond = {0};
     struct macipvlan_observation macipvlan = {0};
@@ -354,6 +433,9 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
             break;
         case IFLA_LINK_NETNSID:
             remote_lower = true;
+            break;
+        case IFLA_AF_SPEC:
+            ra_flags = parse_ra_afspec(rta);
             break;
         case IFLA_WIRELESS:
             wireless = true;
@@ -423,6 +505,9 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
                                 (unsigned int)ifi->ifi_index, master,
                                 &attrs, &bond, &macipvlan, &tunnel, &overlay, &tuntap,
                                 ovpn_mode, &can, &vrf);
+    struct node *n = graph_find_node(g, ifname);
+    if (ra_flags >= 0 || (nh->nlmsg_flags & NLM_F_MULTI))
+        changed |= observe_ra(n, ra_flags);
     changed |= observe_ipvlan_siblings(g, (unsigned int)ifi->ifi_index, &macipvlan);
     return changed;
 }
@@ -511,7 +596,7 @@ static int receive_dump(struct graph *g, unsigned int type)
             if (nh->nlmsg_seq == seq && type == RTM_GETROUTE)
                 signal_route_apply(g, nh, true);
             else if (nh->nlmsg_seq == seq || !(nh->nlmsg_flags & NLM_F_MULTI)) {
-                if (nh->nlmsg_type == RTM_NEWLINK || nh->nlmsg_type == RTM_DELLINK)
+                if (device_link_activity(nh))
                     dump_link_activity = true;
                 bool applied = signal_netlink_apply(g, nh);
                 /* A multicast change interleaved with a route dump can
@@ -625,6 +710,7 @@ void signal_netlink_invalidate(struct graph *g)
     signal_vrf_invalidate(g);
     for (struct node *n = g->nodes; n; n = n->next) {
         n->link_known = n->address_known = false;
+        observe_ra(n, -1);
         n->link_epoch++;
         n->address_epoch++;
         n->route_known = false;
@@ -697,7 +783,7 @@ bool signal_netlink_handle(struct graph *g, bool *link_activity)
             }
             if (nh->nlmsg_flags & NLM_F_MULTI)
                 continue; /* stale dump after an earlier failed resync */
-            if (nh->nlmsg_type == RTM_NEWLINK || nh->nlmsg_type == RTM_DELLINK)
+            if (device_link_activity(nh))
                 *link_activity = true;
             changed |= signal_netlink_apply(g, nh);
         }

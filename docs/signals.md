@@ -21,6 +21,37 @@ for external producers: only the kernel observers may update them.
 These are independent of node readiness. They cannot be supplied as
 configured requirements or injected through SIGNAL; WAIT can observe them.
 
+## IPv6 SLAAC and Router Advertisement observations
+
+- `slaac`: at least one usable non-link-local IPv6 address has the kernel
+  RA protocol tag (`IFA_PROTO = IFAPROT_KERNEL_RA`). Tentative and DAD-failed
+  addresses do not count. A complete address set with no usable IPv6
+  addresses is false; if an otherwise usable address has no protocol tag
+  and no tagged RA address exists, the result is unknown (null).
+- `ra_managed`, `ra_other`: the M and O bits of the kernel's cached
+  `IFLA_INET6_FLAGS` observation. They are not a guarantee of current RA
+  reception, DHCPv6 availability or router reachability. Zero bits are
+  reported as false, including when the kernel initializes them to zero.
+  Absent flags or lost notifications are unknown.
+
+All three are read-only, available through STATUS, WATCH and WAIT,
+not configurable readiness requirements or external SIGNAL names.
+They never appear in SAVE. Initial dumps and IPv6 IFINFO notifications
+on the existing RTNL socket provide the observations without polling.
+Userspace RA clients and older kernels may not provide the same metadata;
+no inference is made from the address lifetime or route protocol alone.
+
+The operating system or an external RA/DHCPv6 client owns IPv6 protocol
+policy. lnmgr does not read or write sysctl parameters, send Router
+Solicitations, or implement SLAAC. For generic IPv6 readiness use
+`ipv6` and `default6`, regardless of address or route origin.
+
+```sh
+lnmgr wait wan slaac --timeout 30
+lnmgr wait wan ra_managed --timeout 30
+lnmgr watch wan
+```
+
 ## Wi-Fi station observations
 
 For configured `wifi` nodes, nl80211 provides four read-only signals:
