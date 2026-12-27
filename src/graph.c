@@ -27,6 +27,7 @@
 #include "features/features_bridge_port.h"
 #include "features/features_address.h"
 #include "features/features_link_attrs.h"
+#include "features/features_offload.h"
 #include "features/features_route.h"
 #include "signal/signal_address.h"
 #include "signal/signal_route.h"
@@ -806,7 +807,8 @@ static bool activation_ready(struct node *n)
             (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);
         const struct feat_routes *r =
             (const struct feat_routes *)node_feature_find(n, FEAT_ROUTES);
-        if ((f && f->count) || (r && r->count) || feature_link_attrs_present(n))
+        if ((f && f->count) || (r && r->count) || feature_link_attrs_present(n) ||
+            node_feature_find(n, FEAT_OFFLOAD))
             return false;
     }
 
@@ -863,6 +865,7 @@ static bool graph_activate_node(struct graph *g, struct node *n)
     if (action_vrf_attach(n) != ACTION_OK ||
         (n->actions && n->actions->activate &&
          n->actions->activate(n) != ACTION_OK) ||
+        action_offload_activate(n) != ACTION_OK ||
         action_addresses_activate(n) != ACTION_OK ||
         action_routes_activate(n) != ACTION_OK) {
         n->state = NODE_FAILED;
@@ -1135,6 +1138,7 @@ int graph_save_json(struct graph *g, int fd)
         feature_overlay_save(n, fd);
         feature_macipvlan_save(n, fd);
         feature_link_attrs_save(n, fd);
+        feature_offload_save(n, fd);
 
         const struct feat_addresses *addresses =
             (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);

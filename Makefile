@@ -59,6 +59,7 @@ SRC = \
     src/signal/signal_nl80211.c \
     src/kernel/kernel_link.c \
     src/kernel/kernel_link_attrs.c \
+    src/kernel/kernel_ethtool.c \
     src/kernel/kernel_address.c \
     src/kernel/kernel_route.c \
     src/kernel/kernel_vlan.c \
@@ -73,6 +74,7 @@ SRC = \
     src/features/features_master.c \
     src/features/features_address.c \
     src/features/features_link_attrs.c \
+    src/features/features_offload.c \
     src/features/features_route.c \
     src/features/features_vlan.c \
     src/features/features_macipvlan.c \
@@ -115,7 +117,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload
 
 .PHONY: all clean test-protocol
 
@@ -272,3 +274,12 @@ test-basic-vpn: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-basic-vpn
 
 .PHONY: test-basic-vpn
+
+test-offload: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-offload tests/offload.c $^ \
+	    -Wl,--wrap=socket,--wrap=ioctl,--wrap=close \
+	    -Wl,--wrap=kernel_link_set_updown,--wrap=kernel_address_add
+	./build-test-offload
+	rm -f build-test-offload
+
+.PHONY: test-offload

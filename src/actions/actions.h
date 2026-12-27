@@ -16,6 +16,9 @@ action_result_t action_result(struct node *n, int ret,
 /* Apply optional link configuration after materialization, before UP. */
 action_result_t action_link_attrs_activate(struct node *n);
 
+/* Apply ethtool settings after link-specific activation, before addresses. */
+action_result_t action_offload_activate(struct node *n);
+
 /* Apply static local addresses after link-specific activation succeeds. */
 action_result_t action_addresses_activate(struct node *n);
 action_result_t action_routes_activate(struct node *n);

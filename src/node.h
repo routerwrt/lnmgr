@@ -136,6 +136,7 @@ typedef enum {
     FEAT_XFRM,
     FEAT_TUNTAP,
     FEAT_OVPN,
+    FEAT_OFFLOAD,
     FEAT_MAX
 } node_feature_type_t;
 

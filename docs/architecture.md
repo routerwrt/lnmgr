@@ -708,3 +708,32 @@ read from existing AF_UNSPEC RTNL link observations, with no new sockets,
 queries or timers. Duplicate observations are suppressed; removal or
 replacement clears stale mode state. WireGuard continues to use generic
 link observation only. SAVE remains configured intent.
+
+### Ethernet and software offloads
+
+A netdev node can optionally specify an `offload` object with boolean
+settings named like ethtool -K:
+
+    "offload": { "gro": false, "gso": false, "tso": false, "lro": false,
+                 "rx": true, "tx": true, "rxvlan": true, "txvlan": true,
+                 "sg": true }
+
+Only include features wanted on that particular device; omitted keys are
+not requested. Supported netdev capabilities depend on the driver.
+The object is validated offline (names and booleans, no kernel I/O).
+On activation, after link creation/attachment/administrative UP and
+before static addresses/routes, a short-lived ioctl socket discovers
+kernel feature names and batches the requested changes. Grouped features
+(tx checksums, TCP segmentation and scatter-gather) use the ethtool
+shorthand groups; only changeable members are requested. The group is
+effectively on if at least one member is active, off if none are active.
+Already-satisfied fixed groups are no-ops; unknown groups and effective
+state that cannot satisfy explicit intent fail activation with errno and
+operation offload_set. Kernel feature dependencies can change additional
+flags; there is no rollback or forced link cycle. Earlier activation
+actions may already have succeeded.
+
+No ethtool binary, new daemon socket or periodic task is required.
+As with other intent, auto:false never changes driver flags, and manual
+changes after activation are not reverted. SAVE contains only configured
+flags; runtime feature observation is separate.

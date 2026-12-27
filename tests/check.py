@@ -53,6 +53,12 @@ with tempfile.TemporaryDirectory(prefix="lnmgr check ") as tmp:
     check(config(obj("missing.7", "vlan", parent="missing", vid=7, auto=True,
                      addresses=["192.0.2.1/24", "fd00::1/64"]),
                  obj("missing", auto=True)), True)
+    check(config(obj("wan", auto=True, offload={
+        "gro": False, "gso": False, "tso": False, "lro": False,
+        "rx": True, "tx": True, "rxvlan": True, "txvlan": True, "sg": True})), True)
+    check(config(obj("wan", offload={"gro": "off"})), False, "invalid field 'offload'")
+    check(config(obj("wan", offload={"gros": False})), False, "invalid field 'offload'")
+    check(config(obj("svc", "monitor", offload={"gro": False})), False, "invalid feature 'offload'")
     check(config(), True)
     check('{"version":1,"nodes":[{"id":"a","type":"ethernet"}'
           '{"id":"b","type":"ethernet"},],}', True)

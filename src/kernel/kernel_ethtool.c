@@ -1,0 +1,187 @@
+#include <errno.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <linux/if.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
+
+#include "kernel/kernel_ethtool.h"
+
+const char *const offload_names[OFF_COUNT] = {
+    [OFF_GRO] = "gro", [OFF_GSO] = "gso", [OFF_TSO] = "tso",
+    [OFF_LRO] = "lro", [OFF_RX] = "rx", [OFF_TX] = "tx",
+    [OFF_RXVLAN] = "rxvlan", [OFF_TXVLAN] = "txvlan", [OFF_SG] = "sg",
+};
+
+/* The ethtool -K shorthand groups, expressed in kernel feature names,
+ * not private NETIF_F bit numbers. A wildcard matches any middle/suffix. */
+static const char *const patterns[OFF_COUNT] = {
+    [OFF_GRO] = "rx-gro",
+    [OFF_GSO] = "tx-generic-segmentation",
+    [OFF_TSO] = "tx-tcp*-segmentation",
+    [OFF_LRO] = "rx-lro",
+    [OFF_RX] = "rx-checksum",
+    [OFF_TX] = "tx-checksum-*",
+    [OFF_RXVLAN] = "rx-vlan-hw-parse",
+    [OFF_TXVLAN] = "tx-vlan-hw-insert",
+    [OFF_SG] = "tx-scatter-gather*",
+};
+
+static unsigned int field_for_name(const unsigned char *raw)
+{
+    char name[ETH_GSTRING_LEN + 1];
+    memcpy(name, raw, ETH_GSTRING_LEN);
+    name[ETH_GSTRING_LEN] = 0;
+    for (unsigned int i = 0; i < OFF_COUNT; i++) {
+        const char *p = patterns[i], *star = strchr(p, '*');
+        if (!star) {
+            if (!strcmp(name, p))
+                return OFF_BIT(i);
+            continue;
+        }
+        size_t prefix = star - p, suffix = strlen(star + 1);
+        size_t len = strlen(name);
+        if (len >= prefix + suffix && !memcmp(name, p, prefix) &&
+            !strcmp(name + len - suffix, star + 1))
+            return OFF_BIT(i);
+    }
+    return 0;
+}
+
+static int ethtool_ioctl(int fd, struct ifreq *ifr, void *data)
+{
+    ifr->ifr_data = data;
+    int ret = ioctl(fd, SIOCETHTOOL, ifr);
+    return ret < 0 ? -errno : ret;
+}
+
+int kernel_ethtool_set(const char *name, const struct offload_attrs *attrs)
+{
+    if (!attrs || (attrs->fields & ~OFF_MASK) ||
+        (attrs->enabled & ~attrs->fields))
+        return -EINVAL;
+    if (!attrs->fields)
+        return 0;
+    if (!name || !*name || strlen(name) >= IFNAMSIZ)
+        return -EINVAL;
+
+    struct ifreq ifr = {0};
+    memcpy(ifr.ifr_name, name, strlen(name) + 1);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -errno;
+
+    union {
+        struct ethtool_sset_info info;
+        unsigned char buf[sizeof(struct ethtool_sset_info) + sizeof(uint32_t)];
+    } set = {0};
+    struct ethtool_gstrings *names = NULL;
+    struct ethtool_gfeatures *state = NULL;
+    struct ethtool_sfeatures *req = NULL;
+    set.info.cmd = ETHTOOL_GSSET_INFO;
+    set.info.sset_mask = UINT64_C(1) << ETH_SS_FEATURES;
+    int ret = ethtool_ioctl(fd, &ifr, &set);
+    if (ret < 0)
+        goto out;
+    if (!(set.info.sset_mask & (UINT64_C(1) << ETH_SS_FEATURES)) ||
+        !set.info.data[0]) {
+        ret = -EOPNOTSUPP;
+        goto out;
+    }
+
+    /* The kernel supplies a small table, currently under 128 features.
+     * Bound allocations even if the kernel reports an unexpected size. */
+    unsigned int count = set.info.data[0];
+    if (count > 1024) {
+        ret = -EOVERFLOW;
+        goto out;
+    }
+    unsigned int blocks = (count + 31) / 32;
+    names = calloc(1, sizeof(*names) + count * ETH_GSTRING_LEN);
+    state = calloc(1, sizeof(*state) + blocks * sizeof(state->features[0]));
+    req = calloc(1, sizeof(*req) + blocks * sizeof(req->features[0]));
+    if (!names || !state || !req) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    names->cmd = ETHTOOL_GSTRINGS;
+    names->string_set = ETH_SS_FEATURES;
+    names->len = count;
+    ret = ethtool_ioctl(fd, &ifr, names);
+    if (ret < 0)
+        goto out;
+    state->cmd = ETHTOOL_GFEATURES;
+    state->size = blocks;
+    ret = ethtool_ioctl(fd, &ifr, state);
+    if (ret < 0)
+        goto out;
+    if (names->len != count || state->size != blocks) {
+        ret = -EPROTO;
+        goto out;
+    }
+
+    req->cmd = ETHTOOL_SFEATURES;
+    req->size = blocks;
+    unsigned int known = 0, active = 0;
+    bool changed = false;
+    for (unsigned int i = 0; i < count; i++) {
+        unsigned int group = field_for_name(names->data + i * ETH_GSTRING_LEN);
+        if (!(group & attrs->fields))
+            continue;
+        uint32_t bit = UINT32_C(1) << (i % 32);
+        const struct ethtool_get_features_block *s = &state->features[i / 32];
+        struct ethtool_set_features_block *r = &req->features[i / 32];
+        known |= group;
+        if (s->active & bit)
+            active |= group;
+        bool enable = !!(attrs->enabled & group);
+        if (!(s->available & bit) || (s->never_changed & bit))
+            continue;
+        /* Update requested (wanted) state even if dependencies currently
+         * keep the effective bit off. Omitted groups remain untouched. */
+        if (!!(s->requested & bit) != enable ||
+            !!(s->active & bit) != enable) {
+            changed = true;
+            r->valid |= bit;
+            if (enable)
+                r->requested |= bit;
+        }
+    }
+    if (known != attrs->fields) {
+        ret = -EOPNOTSUPP;
+        goto out;
+    }
+    if (changed) {
+        /* One batch gives the kernel a consistent view of dependencies. */
+        ret = ethtool_ioctl(fd, &ifr, req);
+        if (ret < 0)
+            goto out;
+        /* Even a nonnegative ioctl may mean the driver declined changes.
+         * Verify effective group state once, not as a monitoring loop. */
+        state->size = blocks;
+        ret = ethtool_ioctl(fd, &ifr, state);
+        if (ret < 0)
+            goto out;
+        if (state->size != blocks) {
+            ret = -EPROTO;
+            goto out;
+        }
+        active = 0;
+        for (unsigned int i = 0; i < count; i++)
+            if (state->features[i / 32].active & (UINT32_C(1) << (i % 32)))
+                active |= field_for_name(names->data + i * ETH_GSTRING_LEN);
+    }
+    /* A group is active if any matching kernel feature is active.
+     * A fixed feature already in the requested state is a valid no-op. */
+    ret = (active & attrs->fields) == attrs->enabled ? 0 : -EOPNOTSUPP;
+out:
+    free(req);
+    free(state);
+    free(names);
+    close(fd);
+    return ret;
+}

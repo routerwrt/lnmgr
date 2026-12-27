@@ -6,6 +6,7 @@
 #include "graph.h"
 #include "features/features_address.h"
 #include "features/features_link_attrs.h"
+#include "features/features_offload.h"
 #include "kernel/kernel_link.h"
 #include "features/features_route.h"
 
@@ -71,6 +72,16 @@ action_result_t action_link_attrs_activate(struct node *n)
             return action_result(n, ret, "link_set_alias", 0);
     }
     return ACTION_OK;
+}
+
+action_result_t action_offload_activate(struct node *n)
+{
+    const struct feat_offload *f =
+        (const struct feat_offload *)node_feature_find(n, FEAT_OFFLOAD);
+    if (!f)
+        return ACTION_OK;
+    return action_result(n, kernel_ethtool_set(n->id, &f->attrs),
+                         "offload_set", 0);
 }
 
 action_result_t action_addresses_activate(struct node *n)
