@@ -41,14 +41,16 @@ correctly for routers, hot-plug devices, and long-running systems.
 
 ### Rule 1: Presence-gated
 
-Auto-up only applies to nodes that are currently **present**.
+Auto-up requires an existing device or eligibility to materialize a
+configured virtual device.
 
 Externally provided physical devices, generic `netdev` nodes and
 `ppp` nodes must exist in the kernel first. For the latter two, auto
-permits configured static address/route actions only, not netdevice
-creation or administrative link-up.
-Configured bridges and VLANs are eligible for materialization before
-their netdevices exist.
+permits supported configured attributes, offloads and static address/route
+actions, not netdevice creation or administrative link-up.
+Supported virtual netdevices (including bridges, VLANs, bonds, tunnels,
+VRFs and peer pairs) can be materialized before observed kernel presence,
+subject to their configured topology prerequisites.
 
 ---
 
@@ -129,7 +131,7 @@ is permitted.
 Conditions:
 - enabled == true
 - auto == true
-- present == true
+- existing device present or eligible virtual device materialization
 - auto_latched == false
 - activation prerequisites satisfied
 - activated == false
@@ -146,7 +148,8 @@ activated    = false
 state        = NODE_INACTIVE
 
 Enabled absent netdevices report waiting during graph evaluation.
-Managed virtual device rematerialization on deletion remains future work.
+Managed virtual devices are not automatically recreated just because they
+were deleted. Explicit REPLACE or daemon restart can apply intent again.
 ---
 
 ## Non-Goals

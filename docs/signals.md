@@ -67,3 +67,13 @@ Potential additional observations include station association and
 authorization, tunnel availability, and external gateway/SLA monitors.
 Beaconing, association and connection-specific Wi-Fi observation are
 not implemented yet. Probing and policy remain outside the link manager.
+
+## Integrating an independent monitor
+
+A monitor may observe reachability, VPN/session state or other application
+conditions, publish true or false on change, and withdraw its last
+observation with unset when it can no longer make that determination.
+The daemon does not send probes or select alternative routes. A configured
+custom requirement may affect readiness; activation is not retried just
+because an observed condition changes. See the [service examples](getting-started.md#6-coordinate-services-without-embedding-policy)
+and [wait conditions](protocol.md#9-blocking-readiness-checks).

@@ -17,79 +17,103 @@ It exposes **state**, **intent**, and **structure** — not policy.
 - Server: `lnmgrd`
 - Clients: CLI, UI, automation tools
 
-Socket filesystem permissions control connectivity. ADD, DELETE and REPLACE additionally
-check Unix peer credentials (see section 15).
+Socket filesystem permissions control connectivity. ADD, DELETE, REPLACE
+and SIGNAL additionally check Unix peer credentials (see section 15 and
+[security](security.md)).
 
 ---
 
 ## 2. Session model
 
-- One request → one response
-- Requests are **line-based ASCII**
-- Responses are **single JSON objects**
-- No multiplexing
-- No implicit state between requests
-
-The daemon does **not** retain client state.
+Requests are newline-terminated text commands; responses are newline-delimited
+JSON objects. There is no multiplexing. HELLO, STATUS and DUMP can be
+followed by another request on the same connection. Read the complete
+response before sending the next command; close the connection when done.
+SAVE and graph/signal mutation commands end their request session.
+WAIT retains a pending connection for one response; SUBSCRIBE retains
+a connection for a snapshot and subsequent events.
 
 ---
 
-## 3. Version negotiation
+## 3. Protocol discovery
 
-Client → daemon:
-HELLO 1
+Client:
 
-Daemon → client:
-{ "type": "hello", "version": 1 }
+```text
+HELLO
+```
 
-If the version is unsupported:
-{ "error": "unsupported-version", "supported": [1] }
+Daemon:
 
-The client MUST send HELLO before any other command.
+```json
+{"type":"hello","version":1,"features":["status","dump","save","subscribe","subscribe-node","wait","add","delete","replace","signal"]}
+```
+
+HELLO takes no argument and is optional at the wire level. The CLI
+normally sends it automatically. Clients can inspect the reported version
+and features. There is no version-selection request.
 
 ---
 
 ## 4. Command format
 
-COMMAND [ARG...]
-
-- Commands are uppercase
-- Arguments are space-separated
-- One command per line
-- Trailing newline required
-
-Unknown commands return an error.
+Commands are uppercase; arguments are space-separated (ADD and REPLACE
+take one JSON object spanning the remainder of the line). A trailing
+newline is required. Unknown commands return JSON errors if the connection
+allows a response. The maximum runtime command length is 16384 bytes.
 
 ---
 
 ## 5. Core commands (v1)
 
-STATUS
-DUMP
-SAVE
-LOAD
-FLUSH
+| CLI | Wire request | Response |
+| --- | --- | --- |
+| status [node] | STATUS [node] | Current node status, or all-node status |
+| dump | DUMP | Graph IDs, kinds, enabled/auto intent, requirements, action availability and master observation |
+| save | SAVE | Startup-compatible JSON intent |
+| watch [node] | SUBSCRIBE [node] | Initial snapshot, then events |
+| wait node [condition] | WAIT node [condition] | One success or error |
+| add JSON | ADD JSON | Accepted intent or error |
+| replace JSON | REPLACE JSON | Accepted intent or error |
+| delete node | DELETE node | Graph removal or error |
+| signal node name value | SIGNAL node name value | Observation update or error |
+| check file | (offline) | Local validation via lnmgrd --check |
+
+The CLI dump also prints the HELLO reply. DUMP is not a configuration
+export or full runtime status listing. Use SAVE to export intent. The
+CLI writes request diagnostics to stderr; JSON responses go to stdout
+except error diagnostics for mutation/wait commands.
 
 ---
 
 ## 6. Node state model
 
-States: inactive, waiting, active, failed
-Explain: none, disabled, blocked, signal, failed
+The public state names include `up`, `waiting`, `failed` and `disabled`.
+The status enums also define `admin-down` and `unknown`; ordinary
+interface admin-down observations appear as waiting with signal false.
+Optional code values include signal, failed, blocked, disabled and admin.
+Internal graph state names (inactive, waiting, active, failed) are not
+the public readiness representation.
 
 ---
 
 ## 7. Errors
 
-Errors are always returned as JSON.
+When a command can be parsed and a response can be delivered, errors are
+JSON objects with an error field. Transport failures and incomplete
+responses are separate errors. WAIT and mutation commands use a success
+acknowledgement to determine CLI exit status; consumers of STATUS and
+other inspection output should inspect JSON for an error, not rely only
+on the CLI exit status.
 
 ---
 
 ## 8. Compatibility rules
 
-- Protocol version is mandatory
-- Fields may be added, never removed
-- Enums may be extended, never redefined
+The protocol and configuration version remain 1 in v0.6.
+Clients should handle optional/new fields and unknown enum values.
+JSON field order is not a contract. No automatic kernel mutation
+is implied by a new observation.
 
 ---
 
@@ -772,3 +796,34 @@ The whole object is null for absent devices or unavailable observation.
 A change to any effective group generates a WATCH event even when
 readiness is unchanged. No offload-specific WAIT conditions are added.
 SAVE exports only explicitly configured offload values.
+
+---
+
+## Device-specific observations
+
+STATUS and WATCH may contain additional runtime objects depending on the
+actual device kind. These are populated from kernel observations, not
+copied from intent. Generic netdev nodes can also expose supported
+kind-specific observations.
+
+| Runtime object | Contents |
+| --- | --- |
+| link | MTU, Ethernet address (or null), alias |
+| bond | Effective bonding options, active member/ifindex and available LACP aggregator information |
+| macvlan / ipvlan | Actual mode, flags and parent ifindex |
+| vrf | Actual VRF table and direct member master ifindex where applicable |
+| tunnel | Native IPv4/IPv6 tunnel and VTI attributes, including endpoints, underlay, keys/marks and applicable flags |
+| vxlan / geneve | Actual VNI, endpoints, encapsulation options and supported flags |
+| xfrm | External mode, interface ID, underlying device ifindex |
+| tuntap | Mode, ownership, effective flags, persistence and available queue counts |
+| ovpn | Actual p2p or mp mode |
+| offload | Effective booleans for all nine supported ethtool feature groups |
+| can | Actual CAN kind, physical controller state/timing/flags, available error counters and statistics |
+
+See [architecture](architecture.md) for the exact names, device restrictions,
+missing attributes and event behavior. In particular, VCAN/VXCAN report
+kind only in the CAN object, while physical controller observations
+may include `berr-counter` and `stats`. Missing values are not fabricated;
+they may be null or omitted depending on the field. These snapshots are
+not a guarantee that every driver-internal change generates a netlink
+notification. SAVE contains none of this runtime state.

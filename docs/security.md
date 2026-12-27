@@ -1,8 +1,33 @@
-# Security Model
+# Security model
 
-lnmgr relies on standard Unix permissions for authorization.
+The daemon configures Linux networking directly and normally runs as root.
+Offline configuration checking needs no elevated privileges or daemon.
 
-Access to the control socket determines who may observe or mutate
-the link graph.
+The local UNIX stream socket is `/run/lnmgr.sock`. By default the daemon
+sets its mode to 0666. Read-only HELLO, STATUS, DUMP, SAVE, SUBSCRIBE and
+WAIT are therefore available to local users able to reach the socket.
 
-lnmgr does not implement internal ACLs or per-node permissions.
+ADD, DELETE, REPLACE and SIGNAL additionally use Linux SO_PEERCRED:
+the peer UID must match the daemon's effective UID (normally root).
+Socket access alone does not authorize mutation. Kernel-derived signals
+cannot be overwritten even by authorized clients. No TCP listener,
+internal ACL, per-node privilege separation or remote authentication exists.
+
+Read access includes the configured topology, addresses and route intent.
+Do not place authentication credentials or other secrets in this graph.
+A user with socket access can retain WAIT/WATCH listeners up to the shared
+limit (32 by default). This bounds those listener allocations; it does not
+guarantee protection from denial of service or malicious local clients.
+The protocol accepts request lines synchronously; do not expose it to
+untrusted clients or forward it over a network without appropriate isolation.
+
+For multi-user hosts with untrusted accounts, arrange isolation or access
+control at deployment time. Post-start chmod alone is not a permanent
+access-control policy: the socket is recreated with default permissions on
+restart. Prefer a trusted local environment unless the deployment provides
+a reliable boundary.
+
+Configuration approval is separate from runtime authorization. Check
+does not guarantee that an authorized operation will be accepted by Linux,
+and actions are not transactional. See [protocol](protocol.md) for
+limits and error semantics.

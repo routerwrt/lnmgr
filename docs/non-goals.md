@@ -1,14 +1,24 @@
-# Non-goals
+# Scope and non-goals
 
-lnmgr will never:
+Link Manager manages explicitly configured topology and local static
+network configuration, and observes runtime state. It is not a policy engine.
 
-- Select a “best” interface
-- Perform automatic failover
-- Compute routes or implement routing protocols
-- Manage firewall rules
-- Infer user intent
-- Implement policy engines
-- Provide a GUI
-- Replace NetworkManager on desktops
+The following remain outside v0.6:
 
-These concerns belong above lnmgr.
+- Automatic selection of a "best" link, WAN failover or reachability probing.
+- DHCP, DNS, routing protocols, policy-routing rules and firewall rules.
+- Wi-Fi authentication, VPN key/session management and IPsec SAs.
+- Packet processing in userspace, tc shaping/classification rules and
+  hardware offload policy beyond explicitly configured interface features.
+- Interfaces or graph nodes inferred from discovered devices.
+- Continuous drift correction, automatic teardown on DELETE, rollback and
+  multi-node runtime transactions.
+- Network namespace placement, a GUI or desktop connection management.
+
+Link Manager is suitable for embedded systems, servers, labs and Linux
+installations using explicit network topology. It can coexist with
+other managers when interface ownership is deliberately separated.
+It is not a drop-in replacement for every ifupdown-ng executor or a
+complete desktop network management suite.
+
+See [getting started](getting-started.md) and [the configuration reference](configuration.md).

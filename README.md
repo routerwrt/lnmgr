@@ -1,36 +1,96 @@
-# lnmgr – Link Manager
+# Link Manager (lnmgr)
 
-lnmgr is a deterministic, event-driven link manager for Linux.
+**A small, event-driven network link and interface configuration manager for Linux.**
 
-It manages the administrative state and lifecycle of network links
-(physical and virtual) based on a declarative dependency graph and
-observed system signals.
+Link Manager is a standalone project, originally developed alongside RouterWRT.
+It runs on ordinary Linux distributions and embedded systems without an
+OpenWrt, UCI, systemd or other distribution-specific runtime dependency.
 
-lnmgr does **not** manage routing, firewalling, policy, preference,
-or user intent.
+The v0.6 milestone provides a declarative, dependency-aware alternative to
+many of the interface setup operations traditionally performed by ifupdown
+and its external executors. The daemon uses Linux netlink and ioctls directly;
+it does not need to launch ip, bridge, iw or ethtool to configure supported
+features. Those tools remain useful for independent inspection and debugging.
 
-## What lnmgr does
-- Brings links up and down explicitly
-- Reacts to kernel and userspace events
-- Manages virtual link constructs (bridges, VLANs, tunnels)
-- Assigns static IPv4/IPv6 addresses and routes
-- Emits observable state changes
+## Features
 
-## What lnmgr does not do
-- Choose between links
-- Infer dependencies
-- Run routing protocols or manage firewall rules
-- Implement network policy
+- Physical Ethernet, loopback, DSA and Wi-Fi AP bridge ports; hot-plug and
+  externally managed interfaces (including PPP).
+- VLAN-aware bridges, 802.1Q VLAN devices, all seven bonding modes, VRFs,
+  dummy, veth, MACVLAN and IPVLAN.
+- GRE, GRETAP, IPIP, SIT, IP6GRE, IP6GRETAP and IP6TNL; VXLAN and GENEVE;
+  VTI, VTI6 and XFRM interfaces.
+- Persistent TUN/TAP, IFB, WireGuard and upstream OpenVPN DCO netdevices.
+- SocketCAN controller setup, CAN FD, VCAN and VXCAN pairs.
+- MTU, Ethernet MAC address, alias, nine ethtool offload groups, multiple
+  static IPv4/IPv6 addresses and routes, including explicit routing tables.
+- Offline configuration validation with file, location and node diagnostics.
+- JSON status and event streams, one-shot readiness/change waits, external
+  boolean signals and runtime add/delete/replace of configuration nodes.
 
-## Check a configuration
+## Three distinct concepts
+
+| Concept | Meaning |
+| --- | --- |
+| Intent | What is configured in the dependency graph; exported by `save`. |
+| Activation | Optional, one-shot configuration of an enabled node with `auto: true`. |
+| Observation/readiness | What the kernel and external signal producers report; exposed through `status`, `watch` and `wait`. |
+
+An interface can be operational without having been activated by Link Manager.
+Manual changes are observed, not continuously reverted. Removing a node from
+the graph does not delete or bring down the kernel interface. Link Manager
+does not run DHCP, DNS, authentication, VPN key exchange, routing protocols,
+firewalling or failover policy; these remain separate components.
+
+## Build and try
+
+On Linux, in the source checkout:
 
 ```sh
-lnmgr check /etc/lnmgr.json
+make
+./lnmgr check examples/basic_virtual.json
 ```
 
-Validates the configuration offline using the same parser and graph
-preparation as daemon startup; no interfaces or running daemon are modified.
+A C compiler, GNU make, libc development files and compatible Linux UAPI
+headers are needed. Python 3 is used by some tests. Kernel support for a
+specific virtual device or driver feature is needed only to use that feature.
+
+Start with an isolated VM or other disposable Linux test environment.
+Use the [getting started guide](docs/getting-started.md) for a self-contained
+dummy interface example, manual installation and service setup, including
+coexistence with other network managers.
+
+## Command reference
+
+| Command | Purpose |
+| --- | --- |
+| `lnmgr check FILE` | Validate a configuration offline, without kernel actions. |
+| `lnmgr status [NODE]` | Current observations and activation diagnostics. |
+| `lnmgr watch [NODE]` | Initial snapshot followed by JSON events. |
+| `lnmgr wait NODE [CONDITION]` | Block until a level or change condition is satisfied. |
+| `lnmgr dump` | Inspect graph structure, action availability and master information. |
+| `lnmgr save` | Export current configuration intent to stdout. |
+| `lnmgr add 'JSON'` | Add one new node. |
+| `lnmgr replace 'JSON'` | Replace one existing node's complete intent (same type). |
+| `lnmgr delete NODE` | Remove a node from the graph only. |
+| `lnmgr signal NODE NAME true\|false\|unset` | Publish an external boolean observation. |
+
+The daemon normally runs as root; reading status, waiting and watching
+do not require root. Mutating commands require the daemon's effective UID.
+See the [security model](docs/security.md) before deploying on a multi-user host.
 
 ## Documentation
 
-See [`docs/`](docs/) for design and protocol documentation.
+- [Getting started on Linux](docs/getting-started.md): build, install, configure,
+  run and integrate with services.
+- [Configuration reference](docs/configuration.md): JSON fields, device
+  types, supported features and examples.
+- [Auto-up semantics](docs/auto.md): activation, readiness and lifecycle.
+- [Signals](docs/signals.md): kernel and external observations.
+- [Control protocol and commands](docs/protocol.md): wire format, wait
+  conditions, runtime graph changes and status fields.
+- [Architecture and device-specific details](docs/architecture.md).
+- [Design](docs/design.md), [scope and non-goals](docs/non-goals.md),
+  [security](docs/security.md).
+- [Configuration examples](examples/).
+- [Release notes](CHANGELOG.md).

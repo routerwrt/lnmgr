@@ -1,21 +1,27 @@
-# lnmgr – Design Overview
+# Link Manager design
 
 ## Core principles
 
-- Intent is explicit
-- Reality is observed
-- Policy is external
-- Links are managed, not guessed
+- Intent is explicit and exportable.
+- Kernel reality is observed separately.
+- Activation is one-shot, not continuous reconciliation.
+- Readiness and activation are independent.
+- Protocol and implementation are distribution-independent.
+- Policy remains external.
 
 ## Responsibilities
 
-- Kernel: creates interfaces and reports signals
-- lnmgr: manages administrative state, virtual link lifecycle, static addresses and routes
-- External tools: dynamic routing, firewalling, policy, UX
+- Linux: netdevices, protocol data paths, driver capabilities, routing
+  tables and notifications.
+- Link Manager: configured graph, dependency ordering, native link setup,
+  static addresses/routes, observation and readiness/change notification.
+- External components: DHCP, DNS, Wi-Fi and VPN sessions, dynamic routing,
+  reachability measurement, routing/firewall policy, service supervision
+  and user interfaces.
 
-## Non-negotiables
+The daemon is an executor and event source, not a replacement for every
+networking service. It can replace many interface setup scripts and
+external command invocations without taking over their policy decisions.
 
-- No inference
-- No policy
-- No per-node ACLs
-- No implicit graph mutation
+See [architecture](architecture.md), [auto-up semantics](auto.md) and
+[scope](non-goals.md).

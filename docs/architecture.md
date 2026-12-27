@@ -1,7 +1,7 @@
 # lnmgr Architecture
 
 This document describes the core invariants and responsibilities of lnmgr.
-It is intentionally short. If this grows, something went wrong.
+It also documents the supported device-specific behavior and observation limits.
 
 ## Core model
 
@@ -11,7 +11,8 @@ lnmgr separates **intent**, **activation**, and **readiness**.
 - **Activation**: optional one-time administrative action (e.g. `ip link set up`)
 - **Readiness**: operational usability from observed presence, signals and explicit dependencies
 
-These concepts are strictly independent.
+These concepts are distinct: dependencies can gate activation, but
+a successful activation is neither necessary nor sufficient for readiness.
 
 ## Node lifecycle
 
@@ -43,33 +44,33 @@ Signals **never** cause deactivation.
 - Activation does not require carrier; device-specific prerequisites (such as AP mode) still apply
 - Loss of signals does **not** trigger deactivation
 
-Deactivation of a previously activated device may occur on explicit intent
-change. Pure observation must not administratively change an interface.
+Graph DELETE, disabling a node and passive REPLACE do not deactivate an
+interface. Pure observation does not administratively change it.
 
 ## Signals
 
 Signals represent **operational conditions**, not commands.
 
-Examples:
-- carrier
-- association
-- tunnel up
-- SLA reachability
+Examples include kernel carrier, administrative state and AP mode, plus
+custom observations such as tunnel availability or SLA reachability
+published by an external producer.
 
-Signals may change frequently.
-They must never cause administrative state changes.
+Signals may change frequently. They do not cause deactivation or
+continuous reconciliation. A prerequisite becoming satisfied can permit
+the initial activation attempt of a dependent node.
 
 ## Netlink handling
 
 - Netlink dumps are treated as streams, not snapshots
 - After an initial dump, the graph is re-evaluated once to converge
 - Runtime events trigger re-evaluation
-- Events report effective state, signal, activation, presence and observed topology changes
+- Events report effective state, signals, activation, presence, topology and attributes
+- Event-driven targeted reads and resynchronization handle attributes and lost observations; no periodic polling is needed
 
 ## Layering
 
-- `graph/` implements the pure state machine
-- `actions/` perform side effects (activation / deactivation)
+- `src/graph.c` resolves dependencies and evaluates the graph
+- `src/actions/` and `src/kernel/` perform activation and kernel operations
 - `lnmgrd` observes kernel state and reports status
 - Policy is explicitly outside the graph
 
@@ -90,7 +91,7 @@ custom signals work through the existing observation and WAIT/WATCH
 interfaces. Deletion clears the old kernel observations; reappearance
 starts a new lifecycle, even if the interface name is reused.
 
-An explicit `auto: true` permits configured static address and route
+An explicit `auto: true` permits supported configured attributes, offload, static address and route
 actions once the external interface appears, but does not bring it up
 administratively or create it. The producer owns its administrative
 state. Use a typed L2 node for configured bridge or VLAN-parent intent;
@@ -107,8 +108,8 @@ prerequisite. Operational readiness still follows the VLAN's own RTNL
 signals. Existing VLAN interfaces are reused only when their parent, VID and
 protocol match the requested configuration.
 
-For this milestone, VLAN interfaces cannot themselves be enslaved to a
-bridge. Bridge VLAN filtering and membership are separate operations.
+VLAN interfaces can join a VRF but cannot themselves be enslaved to a
+bridge in this release. Bridge VLAN filtering and membership are separate operations.
 Automatic rematerialization on deletion of a virtual interface is not
 implemented. Passive virtual interfaces are observed without creation.
 
@@ -134,7 +135,7 @@ the corresponding bridge-local VID too.
 
 SAVE serializes the configured VLAN memberships and filtering policy.
 Existing bridges are accepted only with matching filtering policy (and
-default PVID 0 for aware bridges). This milestone adds requested memberships;
+default PVID 0 for aware bridges). Activation adds requested memberships;
 it does not remove stale memberships on existing devices or reconcile
 live configuration changes. Test changed VLAN configurations on a clean
 bridge or after reboot.
@@ -172,7 +173,7 @@ hostapd owns AP configuration and admin UP/DOWN. lnmgr only attaches the
 AP port and applies its explicit VLAN membership. No hostapd process
 control, SSID configuration or credentials belong in the link graph.
 
-This milestone observes AP eligibility for configured Wi-Fi bridge ports;
+The Wi-Fi observer tracks AP eligibility for configured Wi-Fi bridge ports;
 station connection/authorization signals, additional wireless modes
 (including four-address STA bridging), virtual interface creation and
 proactive detachment when the mode changes are future work. The nl80211
@@ -223,8 +224,8 @@ leaves both devices untouched, and external removal does not trigger
 automatic recreation. SAVE retains the declared peer, not observed state.
 
 See `examples/basic_virtual.json`. Kernel support for dummy/veth (built-in
-or available modules) is required. Network namespace placement and
-common link attributes are outside this milestone.
+or available modules) is required. Network namespace placement is not supported; common link attributes
+are supported as described below.
 
 ## Common link attributes
 
@@ -281,11 +282,17 @@ A `bond` node creates a native Linux bonding device. Members name it with
 `master`, just like bridge ports. The bond is an L2 producer: a VLAN may
 use it as its parent, and a bond may itself be a bridge port (including
 explicit bridge VLAN membership). Members can be Ethernet-like devices
-or virtual veths; nested bonds, Wi-Fi and VLAN members are outside this
-initial scope.
+or virtual veths; nested bonds, Wi-Fi and VLAN members are outside the
+supported scope.
 
-The optional `bond` intent object accepts the seven iproute2 mode names,
-`miimon` (milliseconds), `xmit_hash_policy`, `lacp_rate` and `min_links`.
+The optional `bond` intent object accepts five attributes:
+- `mode`: balance-rr, active-backup, balance-xor, broadcast, 802.3ad,
+  balance-tlb or balance-alb.
+- `miimon`: MII monitoring interval, in milliseconds.
+- `xmit_hash_policy`: layer2, layer3+4, layer2+3, encap2+3,
+  encap3+4 or vlan+srcmac.
+- `lacp_rate`: slow or fast.
+- `min_links`: minimum link count.
 Unspecified settings use kernel defaults; save only emits configured
 attributes. The kernel handles monitoring, member selection, distribution
 and LACP. No new polling or daemon timers are used. Configure an LACP peer
@@ -304,8 +311,8 @@ attach before the bond itself joins the bridge. Neither step requires
 carrier.
 
 Normal `auto`, graph-only deletion, explicit replacement and action-error
-semantics apply. Bond-specific observed details are not yet exposed;
-generic link/carrier/master observation still works.
+semantics apply. Bond-specific observation is described below, in addition
+to generic link/carrier/master observation.
 
 See `examples/basic_bond.json` (independent veth pairs, VLAN on a bond,
 and a separate bond in a bridge) and `examples/bond_lacp.json`. Kernel
@@ -355,7 +362,7 @@ existing named devices are adopted only if kind, lower link and settings match.
   `bridge` (default), `private`, `vepa`.
 - Generic link attributes, addresses and routes work as with other link
   types, except IPVLAN inherits its MAC and cannot specify `address`.
-- This milestone creates standalone upper links; direct MACVLAN/IPVLAN on
+- MACVLAN/IPVLAN support creates standalone upper links; direct MACVLAN/IPVLAN on
   another MACVLAN/IPVLAN and enslavement of these types are not supported.
   Normal Ethernet-like, VLAN, veth and bond lower links are supported when
   accepted by Linux. Kernel restrictions still apply.
