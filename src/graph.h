@@ -8,6 +8,7 @@
 #include "node.h"
 #include "actions/actions.h"
 #include "kernel/kernel_link_attrs.h"
+#include "kernel/kernel_ethtool.h"
 
 #ifdef LNMGR_DEBUG
 #define DPRINTF(fmt, ...) fprintf(stderr, fmt, ##__VA_ARGS__)
@@ -113,6 +114,8 @@ struct node {
     bool batadv_mesh_hint, batadv_refresh_pending;
     uint16_t offload_known, offload_enabled;
     bool offload_refresh_pending;
+    uint8_t ethtool_params_pending;
+    struct ethtool_param_observation *ethtool_params_observed[ET_PARAMS_COUNT];
     bool ovpn_mode_known;
     uint8_t ovpn_mode; /* actual kernel mode, not configured intent */
     struct macipvlan_observation *macipvlan_observed; /* allocated only for these kernel links */
@@ -211,6 +214,8 @@ bool graph_observe_link(struct node *n, unsigned int ifindex,
 bool graph_observe_link_attrs(struct node *n, const struct link_attrs *attrs);
 bool graph_observe_batadv(struct node *n, const struct batadv_observation *obs);
 bool graph_clear_link_attrs(struct node *n);
+bool graph_observe_ethtool_params(struct node *n, enum ethtool_param_kind kind,
+                                  const struct ethtool_param_observation *obs);
 bool graph_observe_offload(struct node *n, uint16_t known, uint16_t enabled);
 bool graph_observe_bond(struct node *n, const struct bond_observation *obs);
 bool graph_observe_tunnel(struct node *n, const struct tunnel_observation *obs);

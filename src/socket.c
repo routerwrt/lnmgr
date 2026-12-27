@@ -1193,6 +1193,52 @@ static bool json_emit_offload(int fd, const struct node *n)
     return fd_printf_nb(fd, " }");
 }
 
+static bool json_emit_ethtool_params(int fd, const struct node *n)
+{
+    static const char *const groups[] = { "channels", "rings", "pause" };
+    if (!netdev_node(n))
+        return true;
+    for (unsigned k = 0; k < ET_PARAMS_COUNT; k++) {
+        const struct ethtool_param_observation *o = n->ethtool_params_observed[k];
+        if (!fd_printf_nb(fd, ", \"%s\": ", groups[k]))
+            return false;
+        if (!o || !link_attrs_visible(n)) {
+            if (!write_all(fd, "null", 4))
+                return false;
+            continue;
+        }
+        if (!write_all(fd, "{ ", 2))
+            return false;
+        unsigned count = k == ET_PARAMS_PAUSE ? 3 : 4;
+        for (unsigned i = 0; i < count; i++) {
+            if (!fd_printf_nb(fd, "%s\"%s\": ", i ? ", " : "",
+                              ethtool_param_names[k][i]))
+                return false;
+            if (k == ET_PARAMS_PAUSE) {
+                if (!fd_printf_nb(fd, "%s", o->value[i] ? "true" : "false"))
+                    return false;
+            } else if (!o->max[i] && !o->value[i]) {
+                if (!write_all(fd, "null", 4))
+                    return false;
+            } else if (!fd_printf_nb(fd, "%" PRIu32, o->value[i]))
+                return false;
+        }
+        if (k != ET_PARAMS_PAUSE) {
+            if (!fd_printf_nb(fd, ", \"max\": { "))
+                return false;
+            for (unsigned i = 0; i < count; i++)
+                if (!fd_printf_nb(fd, "%s\"%s\": %" PRIu32, i ? ", " : "",
+                                  ethtool_param_names[k][i], o->max[i]))
+                    return false;
+            if (!write_all(fd, " }", 2))
+                return false;
+        }
+        if (!write_all(fd, " }", 2))
+            return false;
+    }
+    return true;
+}
+
 static bool json_emit_batadv(int fd, const struct node *n)
 {
     const struct batadv_observation *o = n->batadv_observed;
@@ -1496,7 +1542,8 @@ static bool json_emit_node_status(int fd, struct node *n,
            json_emit_bond(fd, n) && json_emit_macipvlan(fd, n) &&
            json_emit_vrf(fd, n) && json_emit_tunnel(fd, n) &&
            json_emit_overlay(fd, n) && json_emit_tuntap(fd, n) &&
-           json_emit_ovpn(fd, n) && json_emit_offload(fd, n) && json_emit_can(fd, n) &&
+           json_emit_ovpn(fd, n) && json_emit_offload(fd, n) &&
+           json_emit_ethtool_params(fd, n) && json_emit_can(fd, n) &&
            json_emit_batadv(fd, n);
 }
 

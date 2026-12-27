@@ -107,7 +107,12 @@ allowed where supported by the driver. Driver errors fail activation with
 `channels_set`, `rings_set` or `pause_set`. A driver's own changes to
 dependent parameters remain possible. No interface is forced down and no
 runtime enforcement is performed. SAVE contains configured keys only;
-STATUS/WATCH observation of these three objects is deferred.
+STATUS/WATCH expose the effective values of these groups, even if not
+configured. `channels` and `rings` also include a read-only `max` object
+with the same count keys. A zero maximum with a zero current count is
+reported as a null current value (not supported); a supported current
+count of zero remains zero. An unavailable group is null. The observed
+`max` object is not a configuration key.
 
 See [ethtool_params.json](../examples/ethtool_params.json) for all eleven
 fields (passive example; adapt to driver capabilities before enabling AUTO).

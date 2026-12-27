@@ -41,14 +41,33 @@ int signal_ethtool_apply(struct graph *g, const struct nlmsghdr *nh,
     if (nh->nlmsg_len < NLMSG_LENGTH(GENL_HDRLEN))
         return -EPROTO;
     const struct genlmsghdr *genl = NLMSG_DATA(nh);
-    if (genl->cmd != ETHTOOL_MSG_FEATURES_NTF)
+    unsigned header;
+    unsigned pending = 0;
+    switch (genl->cmd) {
+    case ETHTOOL_MSG_FEATURES_NTF:
+        header = ETHTOOL_A_FEATURES_HEADER;
+        break;
+    case ETHTOOL_MSG_CHANNELS_NTF:
+        header = ETHTOOL_A_CHANNELS_HEADER;
+        pending = 1u << ET_PARAMS_CHANNELS;
+        break;
+    case ETHTOOL_MSG_RINGS_NTF:
+        header = ETHTOOL_A_RINGS_HEADER;
+        pending = 1u << ET_PARAMS_RINGS;
+        break;
+    case ETHTOOL_MSG_PAUSE_NTF:
+        header = ETHTOOL_A_PAUSE_HEADER;
+        pending = 1u << ET_PARAMS_PAUSE;
+        break;
+    default:
         return 0;
+    }
 
     uint32_t index = 0;
     int rem = nh->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN);
     for (struct nlattr *a = (void *)((const char *)genl + GENL_HDRLEN);
          nla_ok(a, rem); a = nla_next(a, &rem)) {
-        if ((a->nla_type & NLA_TYPE_MASK) != ETHTOOL_A_FEATURES_HEADER)
+        if ((a->nla_type & NLA_TYPE_MASK) != header)
             continue;
         int left = a->nla_len - NLA_HDRLEN;
         for (struct nlattr *h = (void *)((char *)a + NLA_HDRLEN);
@@ -63,28 +82,44 @@ int signal_ethtool_apply(struct graph *g, const struct nlmsghdr *nh,
     if (rem || !index)
         return -EPROTO;
     for (struct node *n = g->nodes; n; n = n->next)
-        if (n->kernel_present && n->kernel_ifindex == index)
-            n->offload_refresh_pending = true;
+        if (n->kernel_present && n->kernel_ifindex == index) {
+            if (pending)
+                n->ethtool_params_pending |= pending;
+            else
+                n->offload_refresh_pending = true;
+        }
     return 0;
 }
 
 void signal_ethtool_resync(struct graph *g)
 {
-    for (struct node *n = g->nodes; n; n = n->next)
+    for (struct node *n = g->nodes; n; n = n->next) {
         n->offload_refresh_pending = n->kernel_present;
+        n->ethtool_params_pending = n->kernel_present ? ET_PARAMS_MASK : 0;
+    }
 }
 
 bool signal_ethtool_refresh(struct graph *g)
 {
     bool changed = false;
     for (struct node *n = g->nodes; n; n = n->next) {
-        if (!n->offload_refresh_pending)
-            continue;
-        n->offload_refresh_pending = false;
-        struct offload_attrs obs = {0};
-        if (n->link_known && n->kernel_present)
-            kernel_ethtool_get(n->id, &obs);
-        changed |= graph_observe_offload(n, obs.fields, obs.enabled);
+        bool present = n->link_known && n->kernel_present;
+        if (n->offload_refresh_pending) {
+            n->offload_refresh_pending = false;
+            struct offload_attrs obs = {0};
+            if (present)
+                kernel_ethtool_get(n->id, &obs);
+            changed |= graph_observe_offload(n, obs.fields, obs.enabled);
+        }
+        unsigned pending = n->ethtool_params_pending;
+        n->ethtool_params_pending = 0;
+        for (unsigned i = 0; i < ET_PARAMS_COUNT; i++) {
+            if (!(pending & (1u << i)))
+                continue;
+            struct ethtool_param_observation obs;
+            bool known = present && !kernel_ethtool_params_get(n->id, i, &obs);
+            changed |= graph_observe_ethtool_params(n, i, known ? &obs : NULL);
+        }
     }
     return changed;
 }
@@ -94,6 +129,9 @@ bool signal_ethtool_clear(struct graph *g)
     bool changed = false;
     for (struct node *n = g->nodes; n; n = n->next) {
         n->offload_refresh_pending = false;
+        n->ethtool_params_pending = 0;
+        for (unsigned i = 0; i < ET_PARAMS_COUNT; i++)
+            changed |= graph_observe_ethtool_params(n, i, NULL);
         changed |= graph_observe_offload(n, 0, 0);
     }
     return changed;

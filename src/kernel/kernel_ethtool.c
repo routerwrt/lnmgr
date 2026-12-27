@@ -223,7 +223,7 @@ const char *const ethtool_param_names[ET_PARAMS_COUNT][4] = {
  * than assuming the layout of the channel/ring/pause structures. */
 static const struct {
     uint32_t get, set;
-    size_t offset[4];
+    size_t offset[4], max_offset[4];
 } param_specs[ET_PARAMS_COUNT] = {
     [ET_PARAMS_CHANNELS] = {
         ETHTOOL_GCHANNELS, ETHTOOL_SCHANNELS,
@@ -231,6 +231,10 @@ static const struct {
           offsetof(struct ethtool_channels, tx_count),
           offsetof(struct ethtool_channels, other_count),
           offsetof(struct ethtool_channels, combined_count) },
+        { offsetof(struct ethtool_channels, max_rx),
+          offsetof(struct ethtool_channels, max_tx),
+          offsetof(struct ethtool_channels, max_other),
+          offsetof(struct ethtool_channels, max_combined) },
     },
     [ET_PARAMS_RINGS] = {
         ETHTOOL_GRINGPARAM, ETHTOOL_SRINGPARAM,
@@ -238,6 +242,10 @@ static const struct {
           offsetof(struct ethtool_ringparam, rx_mini_pending),
           offsetof(struct ethtool_ringparam, rx_jumbo_pending),
           offsetof(struct ethtool_ringparam, tx_pending) },
+        { offsetof(struct ethtool_ringparam, rx_max_pending),
+          offsetof(struct ethtool_ringparam, rx_mini_max_pending),
+          offsetof(struct ethtool_ringparam, rx_jumbo_max_pending),
+          offsetof(struct ethtool_ringparam, tx_max_pending) },
     },
     [ET_PARAMS_PAUSE] = {
         ETHTOOL_GPAUSEPARAM, ETHTOOL_SPAUSEPARAM,
@@ -260,6 +268,34 @@ static uint32_t param_value(const union param_data *data,
     uint32_t value;
     memcpy(&value, (const char *)data + param_specs[kind].offset[i], sizeof(value));
     return value;
+}
+
+int kernel_ethtool_params_get(const char *name, enum ethtool_param_kind kind,
+                              struct ethtool_param_observation *obs)
+{
+    if (!name || !*name || strlen(name) >= IFNAMSIZ || !obs ||
+        (unsigned)kind >= ET_PARAMS_COUNT)
+        return -EINVAL;
+    *obs = (struct ethtool_param_observation){0};
+    struct ifreq ifr = {0};
+    memcpy(ifr.ifr_name, name, strlen(name) + 1);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -errno;
+    union param_data data = { .cmd = param_specs[kind].get };
+    int ret = ethtool_ioctl(fd, &ifr, &data);
+    close(fd);
+    if (ret < 0)
+        return ret;
+    for (unsigned i = 0; i < (kind == ET_PARAMS_PAUSE ? 3u : 4u); i++) {
+        obs->value[i] = param_value(&data, kind, i);
+        if (kind != ET_PARAMS_PAUSE)
+            memcpy(&obs->max[i], (const char *)&data + param_specs[kind].max_offset[i],
+                   sizeof(obs->max[i]));
+        else
+            obs->value[i] = !!obs->value[i];
+    }
+    return 0;
 }
 
 int kernel_ethtool_params_set(const char *name, enum ethtool_param_kind kind,

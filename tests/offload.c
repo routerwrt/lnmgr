@@ -328,6 +328,64 @@ static void test_observation(void)
     graph_destroy(g);
 }
 
+static void test_params_observation(void)
+{
+    reset();
+    struct graph *g = load(PREFIX "\"auto\":false,\"channels\":{\"tx\":1}}");
+    assert(g);
+    struct node *n = graph_find_node(g, "test0");
+    struct ethtool_param_observation **o = n->ethtool_params_observed;
+    appear(g);
+    assert(n->ethtool_params_pending == ET_PARAMS_MASK);
+    assert(signal_ethtool_refresh(g));
+    assert(o[0] && o[1] && o[2]);
+    assert(!memcmp(o[0]->value, (uint32_t[]){2, 4, 1, 0}, sizeof(o[0]->value)));
+    assert(!memcmp(o[0]->max, (uint32_t[]){8, 8, 2, 8}, sizeof(o[0]->max)));
+    assert(!memcmp(o[1]->value, (uint32_t[]){512, 32, 64, 1024}, sizeof(o[1]->value)));
+    assert(!memcmp(o[1]->max, (uint32_t[]){4096, 256, 256, 4096}, sizeof(o[1]->max)));
+    assert(!memcmp(o[2]->value, (uint32_t[]){1, 1, 1, 0}, sizeof(o[2]->value)));
+    assert(!signal_ethtool_refresh(g));
+    assert(!feature_event(g, 11, ETHTOOL_MSG_RINGS_NTF));
+    assert(!signal_ethtool_refresh(g));
+    assert(param_reads[0] == 1 && param_reads[1] == 1 && param_reads[2] == 1);
+
+    channels.max_tx = 16;
+    assert(!feature_event(g, 10, ETHTOOL_MSG_CHANNELS_NTF));
+    assert(!feature_event(g, 10, ETHTOOL_MSG_CHANNELS_NTF));
+    assert(signal_ethtool_refresh(g) && o[0]->max[1] == 16);
+    assert(param_reads[0] == 2 && param_reads[1] == 1 && param_reads[2] == 1);
+    assert(!feature_event(g, 10, ETHTOOL_MSG_CHANNELS_NTF));
+    assert(!signal_ethtool_refresh(g) && param_reads[0] == 3);
+
+    rings.tx_pending = 256;
+    pause_params.autoneg = 0;
+    assert(!feature_event(g, 10, ETHTOOL_MSG_RINGS_NTF));
+    assert(!feature_event(g, 10, ETHTOOL_MSG_PAUSE_NTF));
+    assert(signal_ethtool_refresh(g));
+    assert(o[1]->value[3] == 256 && o[2]->value[0] == 0);
+    assert(param_reads[0] == 3 && param_reads[1] == 2 && param_reads[2] == 2);
+    fail_read = true;
+    assert(!feature_event(g, 10, ETHTOOL_MSG_RINGS_NTF));
+    assert(signal_ethtool_refresh(g) && o[0] && !o[1] && o[2]);
+    fail_read = false;
+    signal_ethtool_resync(g);
+    assert(signal_ethtool_refresh(g) && o[1]);
+    signal_netlink_invalidate(g);
+    observe_link(g, "test0", 10, 0, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
+    assert(n->ethtool_params_pending == ET_PARAMS_MASK);
+    signal_ethtool_refresh(g);
+    assert(observe_link(g, "test0", 10, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    assert(!o[0] && !o[1] && !o[2] && !n->ethtool_params_pending);
+    appear(g);
+    assert(signal_ethtool_refresh(g) && o[0] && o[1] && o[2]);
+    assert(signal_ethtool_clear(g) && !o[0] && !o[1] && !o[2]);
+    expect_saved(g, "\"channels\": { \"tx\": 1 }");
+    assert(!writes && !param_writes[0] && !param_writes[1] && !param_writes[2]);
+    assert(opens == closes);
+    graph_destroy(g);
+    puts("ethtool parameter notification/readback observation: OK");
+}
+
 static void test_params(void)
 {
     reset();
@@ -577,6 +635,7 @@ int main(void)
     assert(!load("{\"id\":\"svc\",\"type\":\"monitor\",\"offload\":{\"gro\":false}}"));
     test_observation();
     test_params();
+    test_params_observation();
     puts("ethtool offload intent, activation and observation: OK");
     return 0;
 }

@@ -775,7 +775,18 @@ remain authoritative. Unsupported groups or mismatches fail activation;
 there is no automatic link-down cycle, rollback or retry. Offline
 validation checks types and key names without hardware I/O. Passive
 nodes never apply settings. No extra process or polling is used, and
-SAVE preserves only intent. Runtime observation is deferred.
+SAVE preserves only intent.
+
+STATUS and WATCH expose current channels, rings and pause settings
+from GET ioctls and the reported maximum channel/ring counts in a nested
+`max` object. Pause flags are booleans. A failed GET leaves the affected
+group unknown (null); unsupported count categories report null current
+counts when both current and maximum are zero. The maximum retains the
+reported numeric value. Observation uses the existing ethtool multicast
+socket, with a read on discovery/resync and one GET per affected group
+per notification batch. Identical replies do not emit WATCH events;
+maximum-only changes do. No periodic refresh or extra polling is used.
+If the monitor is unavailable, the observed groups remain unknown.
 
 ### CAN, VCAN and VXCAN
 

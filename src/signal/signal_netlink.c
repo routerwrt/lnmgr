@@ -316,8 +316,10 @@ static bool apply_link_state(struct graph *g,
         changed |= clear_link_state(g, ifname);
 
     changed |= !n->link_known;
-    if (!n->link_known || !n->kernel_present)
+    if (!n->link_known || !n->kernel_present) {
         n->offload_refresh_pending = true;
+        n->ethtool_params_pending = ET_PARAMS_MASK;
+    }
     n->link_known = true;
     if (!n->kernel_present) {
         n->link_lifecycle++;

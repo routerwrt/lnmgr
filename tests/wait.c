@@ -2040,6 +2040,61 @@ static void test_offload_observation(void)
     graph_destroy(g);
 }
 
+static void test_ethtool_params_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"id\":\"test0\",\"type\":\"ethernet\","
+        "\"auto\":false,\"channels\":{\"tx\":1},\"rings\":{\"rx\":256},"
+        "\"pause\":{\"autoneg\":false}}"));
+    struct node *n = graph_find_node(g, "test0");
+    int w = request(g, "SUBSCRIBE test0\n", SOCKET_KEEP);
+    expect_line_contains(w, "\"channels\": null, \"rings\": null, \"pause\": null");
+    assert(observe_link(g, "test0", 10, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                        AF_UNSPEC, RTM_NEWLINK));
+    struct ethtool_param_observation c = {{0, 2, 0, 0}, {4, 8, 0, 0}};
+    struct ethtool_param_observation r = {{512, 0, 0, 1024}, {4096, 0, 0, 4096}};
+    struct ethtool_param_observation p = {{1, 0, 1, 0}, {0}};
+    assert(graph_observe_ethtool_params(n, ET_PARAMS_CHANNELS, &c));
+    assert(graph_observe_ethtool_params(n, ET_PARAMS_RINGS, &r));
+    assert(graph_observe_ethtool_params(n, ET_PARAMS_PAUSE, &p));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    const char *all = "\"channels\": { \"rx\": 0, \"tx\": 2, \"other\": null, \"combined\": null, "
+        "\"max\": { \"rx\": 4, \"tx\": 8, \"other\": 0, \"combined\": 0 } }, "
+        "\"rings\": { \"rx\": 512, \"rx-mini\": null, \"rx-jumbo\": null, \"tx\": 1024, "
+        "\"max\": { \"rx\": 4096, \"rx-mini\": 0, \"rx-jumbo\": 0, \"tx\": 4096 } }, "
+        "\"pause\": { \"autoneg\": true, \"rx\": false, \"tx\": true }";
+    expect_line_contains(w, all);
+    int fd = request(g, "STATUS test0\n", SOCKET_CLOSE);
+    expect_line_contains(fd, all);
+    close(fd);
+    fd = request(g, "STATUS\n", SOCKET_CLOSE);
+    expect_line_contains(fd, all);
+    close(fd);
+    assert(!graph_observe_ethtool_params(n, ET_PARAMS_CHANNELS, &c));
+    socket_notify_subscribers(g, true);
+    expect_pending(w);
+    c.max[1] = 16;
+    assert(graph_observe_ethtool_params(n, ET_PARAMS_CHANNELS, &c));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"max\": { \"rx\": 4, \"tx\": 16");
+    assert(graph_observe_ethtool_params(n, ET_PARAMS_RINGS, NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"rings\": null");
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
+    expect_line_filtered(fd, "\"channels\": { \"tx\": 1 }, \"rings\": { \"rx\": 256 }, \"pause\": { \"autoneg\": false }", "\"max\"");
+    close(fd);
+    assert(observe_link(g, "test0", 10, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"channels\": null, \"rings\": null, \"pause\": null");
+    close(w);
+    reap_disconnected();
+    graph_destroy(g);
+    puts("ethtool parameter STATUS/WATCH/SAVE: OK");
+}
+
 static void test_link_attribute_observation(void)
 {
     struct graph *g = graph_create();
@@ -3956,7 +4011,7 @@ int main(void)
     int up = request(g, "WAIT wan\n", SOCKET_KEEP);
     expect_pending(up);
     expect(request(g, "STATUS\n", SOCKET_CLOSE),
-           "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"waiting\", \"code\": \"signal\", \"present\": false, \"activated\": false, \"signals\": {\"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null, \"slaac\": null, \"ra_managed\": null, \"ra_other\": null}, \"addresses\": [], \"routes\": null, \"link\": null, \"offload\": null }] }\n");
+           "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"waiting\", \"code\": \"signal\", \"present\": false, \"activated\": false, \"signals\": {\"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null, \"slaac\": null, \"ra_managed\": null, \"ra_other\": null}, \"addresses\": [], \"routes\": null, \"link\": null, \"offload\": null, \"channels\": null, \"rings\": null, \"pause\": null }] }\n");
 
     wan->present = true;
     int present = request(g, "WAIT wan present\n", SOCKET_KEEP);
@@ -4015,11 +4070,11 @@ int main(void)
     expect_line_contains(watch, diagnostic);
     close(watch);
     snprintf(reply, sizeof(reply),
-             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null, \"slaac\": null, \"ra_managed\": null, \"ra_other\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null }, \"offload\": null }] }\n",
+             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null, \"slaac\": null, \"ra_managed\": null, \"ra_other\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null }, \"offload\": null, \"channels\": null, \"rings\": null, \"pause\": null }] }\n",
              diagnostic);
     expect(request(g, "STATUS\n", SOCKET_CLOSE), reply);
     snprintf(reply, sizeof(reply),
-             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null, \"slaac\": null, \"ra_managed\": null, \"ra_other\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null }, \"offload\": null }\n",
+             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null, \"slaac\": null, \"ra_managed\": null, \"ra_other\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null }, \"offload\": null, \"channels\": null, \"rings\": null, \"pause\": null }\n",
              diagnostic);
     expect(request(g, "STATUS wan\n", SOCKET_CLOSE), reply);
 
@@ -4100,6 +4155,7 @@ int main(void)
     test_ipv6_ra_observation();
     test_link_attribute_observation();
     test_offload_observation();
+    test_ethtool_params_observation();
     test_batadv_observation();
     test_bond_observation();
     test_macipvlan_observation();

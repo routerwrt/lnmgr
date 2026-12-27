@@ -19,10 +19,17 @@ struct offload_attrs {
 enum ethtool_param_kind {
     ET_PARAMS_CHANNELS, ET_PARAMS_RINGS, ET_PARAMS_PAUSE, ET_PARAMS_COUNT
 };
+#define ET_PARAMS_MASK ((1u << ET_PARAMS_COUNT) - 1u)
+struct ethtool_param_observation {
+    uint32_t value[4];
+    uint32_t max[4];
+};
 struct ethtool_params {
     uint8_t fields;
     uint32_t value[4];
 };
+int kernel_ethtool_params_get(const char *name, enum ethtool_param_kind kind,
+                              struct ethtool_param_observation *obs);
 extern const char *const ethtool_param_names[ET_PARAMS_COUNT][4];
 int kernel_ethtool_params_set(const char *name, enum ethtool_param_kind kind,
                               const struct ethtool_params *params);

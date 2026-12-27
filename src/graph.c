@@ -791,6 +791,32 @@ bool graph_observe_offload(struct node *n, uint16_t known, uint16_t enabled)
     return true;
 }
 
+bool graph_observe_ethtool_params(struct node *n, enum ethtool_param_kind kind,
+                                  const struct ethtool_param_observation *obs)
+{
+    if ((unsigned)kind >= ET_PARAMS_COUNT)
+        return false;
+    struct ethtool_param_observation *old = n->ethtool_params_observed[kind];
+    if (!obs) {
+        if (!old)
+            return false;
+        free(old);
+        n->ethtool_params_observed[kind] = NULL;
+    } else {
+        if (old && !memcmp(old, obs, sizeof(*old)))
+            return false;
+        if (!old) {
+            old = malloc(sizeof(*old));
+            if (!old)
+                return false;
+            n->ethtool_params_observed[kind] = old;
+        }
+        *old = *obs;
+    }
+    n->link_attr_revision++;
+    return true;
+}
+
 bool graph_observe_batadv(struct node *n, const struct batadv_observation *obs)
 {
     struct batadv_observation *old = n->batadv_observed;
@@ -832,6 +858,9 @@ bool graph_clear_link_attrs(struct node *n)
     n->batadv_refresh_pending = n->batadv_mesh_hint = false;
     changed |= graph_observe_batadv(n, NULL);
     n->offload_refresh_pending = false;
+    n->ethtool_params_pending = 0;
+    for (unsigned i = 0; i < ET_PARAMS_COUNT; i++)
+        changed |= graph_observe_ethtool_params(n, i, NULL);
     changed |= graph_observe_offload(n, 0, 0);
     changed |= graph_observe_bond(n, NULL);
     changed |= graph_observe_macipvlan(n, NULL);
