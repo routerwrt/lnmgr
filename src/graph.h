@@ -96,6 +96,11 @@ struct node {
     bool kernel_present; /* observed RTNL interface presence */
     unsigned int kernel_ifindex;
     unsigned int kernel_master_ifindex; /* 0 = no master */
+    /* Async nl80211 requests: zero means no current request. */
+    uint32_t wifi_mode_seq, wifi_sta_seq;
+    bool wifi_sta_pending;
+    uint8_t wifi_sta_event_known; /* connection facts supplied by MLME */
+    uint8_t wifi_peer[6]; /* known infrastructure peer; zero if unknown */
     uint32_t link_attr_revision;
     uint32_t link_mtu;
     uint8_t link_address[LINK_ADDRESS_SIZE];

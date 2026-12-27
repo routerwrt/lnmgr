@@ -13,6 +13,7 @@
 #include <linux/if.h>
 
 #include "signal_netlink.h"
+#include "signal_nl80211.h"
 #include "graph.h"
 #include "node.h"
 #include "signal_address.h"
@@ -135,6 +136,8 @@ static bool clear_link_state(struct graph *g, const char *ifname)
     changed |= graph_set_signal(g, ifname, "carrier",  false);
     changed |= graph_set_signal(g, ifname, "admin_up", false);
     changed |= graph_set_signal(g, ifname, "running",  false);
+    if (n->kind == KIND_LINK_WIFI)
+        changed |= signal_nl80211_clear_sta(n);
     if (n->kind == KIND_LINK_WIFI && n->topo.is_bridge_port) {
         changed |= graph_set_signal(g, ifname, "ap_mode", false);
         for (struct signal *s = n->signals; s; s = s->next)
@@ -289,6 +292,9 @@ static bool apply_link_state(struct graph *g,
     changed |= graph_set_signal(g, ifname, "running",
                                 !!(flags & IFF_RUNNING));
 
+    if (n->kind == KIND_LINK_WIFI && !(flags & IFF_UP))
+        changed |= signal_nl80211_link_down(g, n);
+
     DPRINTF("link %s: carrier=%d admin=%d running=%d\n",
             ifname,
             !!(flags & IFF_LOWER_UP),
@@ -318,6 +324,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     unsigned int master = 0;
     uint32_t lower = 0;
     bool remote_lower = false;
+    bool wireless = false;
     struct link_attrs attrs = {0};
     struct bond_observation bond = {0};
     struct macipvlan_observation macipvlan = {0};
@@ -348,6 +355,9 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
         case IFLA_LINK_NETNSID:
             remote_lower = true;
             break;
+        case IFLA_WIRELESS:
+            wireless = true;
+            break;
         case IFLA_LINKINFO:
             if (nh->nlmsg_type == RTM_NEWLINK &&
                 (kernel_bond_parse_linkinfo(rta, &bond) ||
@@ -374,6 +384,13 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     }
 
     if (!ifname || attrlen)
+        return false;
+
+    /* WEXT emits AF_UNSPEC NEWLINK with IFNAME and WIRELESS, not a
+     * complete link snapshot. It may be queued behind real link changes.
+     * Do not infer missing attributes, membership or presence from it.
+     * The caller still records link_activity for the nl80211 refresh. */
+    if (nh->nlmsg_type == RTM_NEWLINK && wireless && !attrs.mtu_known)
         return false;
 
     /* Dump rows are already snapshots. Only live notifications trigger
@@ -612,6 +629,8 @@ void signal_netlink_invalidate(struct graph *g)
         n->address_epoch++;
         n->route_known = false;
         n->route_epoch++;
+        if (n->kind == KIND_LINK_WIFI)
+            signal_nl80211_clear_sta(n);
         for (struct signal *s = n->signals; s; s = s->next)
             if (!strcmp(s->name, "ap_mode"))
                 s->observed = false;

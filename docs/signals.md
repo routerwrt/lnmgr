@@ -21,6 +21,44 @@ for external producers: only the kernel observers may update them.
 These are independent of node readiness. They cannot be supplied as
 configured requirements or injected through SIGNAL; WAIT can observe them.
 
+## Wi-Fi station observations
+
+For configured `wifi` nodes, nl80211 provides four read-only signals:
+
+- `sta_mode`: actual interface type is station (managed).
+- `sta_authenticated`: the infrastructure peer is 802.11 authenticated.
+- `sta_associated`: the station is associated with its AP.
+- `sta_authorized`: the controlled port permits regular data traffic.
+
+These are not implicit readiness requirements. They are available via
+STATUS, WATCH and WAIT; an explicit configured requirement may use them.
+Unknown and inapplicable observations are null, not false. The mode is
+false for a known non-STA type; connection flags are then unknown.
+A known STA disconnect or admin-down reports false connection flags.
+Successful CONNECT/ROAM establishes authentication and association, not
+authorization. Roaming invalidates the previous peer authorization.
+
+The observer receives config and (when available) mlme multicast
+notifications. It asynchronously queries interface type and station
+flags on startup and relevant kernel activity, not on a timer.
+Only masked, reported station flags are used; a TDLS peer or ambiguous
+peer cannot establish infrastructure readiness. Drivers that omit
+peer identification may require a connection event before a station
+dump can establish peer state. Incomplete dumps do not manufacture
+negative observations. Lost notifications invalidate the cached state.
+
+Not every driver/supplicant emits a port-authorization notification.
+A later link or MLME event can refresh the station flags, but a change
+without a kernel notification may not be observed immediately (or at
+all until further activity). Neither carrier nor association is used
+as a substitute for authorization. These are link observations, not
+proof that DHCP, Internet or an encrypted tunnel is operational.
+
+```sh
+lnmgr wait wlan0 sta_authorized --timeout 60
+lnmgr watch wlan0
+```
+
 ## Explicit requirements and external signals
 
 The optional node `signals` array declares additional boolean
@@ -63,10 +101,9 @@ Custom values are runtime observations, never persisted by SAVE.
 
 ## Future signal producers
 
-Potential additional observations include station association and
-authorization, tunnel availability, and external gateway/SLA monitors.
-Beaconing, association and connection-specific Wi-Fi observation are
-not implemented yet. Probing and policy remain outside the link manager.
+Potential additional observations include AP beaconing, tunnel availability
+and external gateway/SLA monitors. Probing and policy remain outside
+the link manager.
 
 ## Integrating an independent monitor
 

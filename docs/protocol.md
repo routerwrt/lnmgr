@@ -168,7 +168,7 @@ names, not implicit requirements or discovered observations.
 | `ipv6` / `no_ipv6` | At least one / no usable global-scope IPv6 address |
 | `default4` / `no_default4` | At least one / no observed ordinary IPv4 default route in the selected routing table on this node |
 | `default6` / `no_default6` | At least one / no observed ordinary IPv6 default route in the selected routing table on this node |
-| any other signal name | Corresponding observed node signal is true (e.g. running, ap_mode, associated) |
+| any other signal name | Corresponding observed node signal is true (e.g. running, ap_mode, sta_authorized) |
 
 Level conditions return immediately if already satisfied. Unknown observations
 satisfy neither polarity. A configured signal's initial false value is not
@@ -830,6 +830,7 @@ The daemon checks the kernel-supplied Unix peer UID against its effective
 UID before inspecting the request. Unauthorized clients receive
 `{ "error": "permission denied" }`. Read-only commands remain unrestricted.
 External producers cannot set `running`, `admin_up`, `carrier`, `ap_mode`,
+`sta_mode`, `sta_authenticated`, `sta_associated`, `sta_authorized`,
 `ipv4`, `ipv6`, `default4`, `default6`, or any other built-in WAIT
 predicate name; these are rejected as read-only signals, even for root.
 

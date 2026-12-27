@@ -33,7 +33,8 @@ static uint32_t find_group(const struct nlattr *groups, const char *name)
 }
 
 /* Resolve the family (u16) and multicast group (u32). */
-static int genl_resolve_family(int fd, const char *name, const char *group_name, uint32_t *group)
+static int genl_resolve_family(int fd, const char *name, const char *group_name, uint32_t *group,
+                               const char *extra_name, uint32_t *extra)
 {
     struct {
         struct nlmsghdr nlh;
@@ -92,6 +93,8 @@ static int genl_resolve_family(int fd, const char *name, const char *group_name,
                 break;
             case CTRL_ATTR_MCAST_GROUPS:
                 *group = find_group(a, group_name);
+                if (extra_name)
+                    *extra = find_group(a, extra_name);
                 break;
             }
         }
@@ -100,7 +103,8 @@ static int genl_resolve_family(int fd, const char *name, const char *group_name,
     return -ENOENT;
 }
 
-int signal_genl_subscribe(const char *family, const char *group, uint16_t *id)
+int signal_genl_subscribe_extra(const char *family, const char *group,
+                                const char *extra, uint16_t *id)
 {
     if (strlen(family) >= GENL_NAMSIZ)
         return -1;
@@ -112,15 +116,24 @@ int signal_genl_subscribe(const char *family, const char *group, uint16_t *id)
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
         goto fail;
-    uint32_t group_id = 0;
-    int family_id = genl_resolve_family(fd, family, group, &group_id);
+    uint32_t group_id = 0, extra_id = 0;
+    int family_id = genl_resolve_family(fd, family, group, &group_id, extra, &extra_id);
     if (family_id < 0 ||
         setsockopt(fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
                    &group_id, sizeof(group_id)) < 0)
         goto fail;
+    /* The optional group must not disable the primary observer. */
+    if (extra_id)
+        (void)setsockopt(fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                         &extra_id, sizeof(extra_id));
     *id = (uint16_t)family_id;
     return fd;
 fail:
     close(fd);
     return -1;
+}
+
+int signal_genl_subscribe(const char *family, const char *group, uint16_t *id)
+{
+    return signal_genl_subscribe_extra(family, group, NULL, id);
 }

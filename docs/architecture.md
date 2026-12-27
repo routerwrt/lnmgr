@@ -173,10 +173,14 @@ hostapd owns AP configuration and admin UP/DOWN. lnmgr only attaches the
 AP port and applies its explicit VLAN membership. No hostapd process
 control, SSID configuration or credentials belong in the link graph.
 
-The Wi-Fi observer tracks AP eligibility for configured Wi-Fi bridge ports;
-station connection/authorization signals, additional wireless modes
+The Wi-Fi observer also exposes station mode, authentication, association
+and authorization signals on Wi-Fi nodes, independently of the AP bridge
+prerequisite. It uses asynchronous GET_STATION snapshots and MLME events
+on the same nl80211 socket. Multipart station dumps are serialized and
+discarded when invalidated by a newer connection event. No scan is
+initiated and no timer is introduced. Additional wireless modes
 (including four-address STA bridging), virtual interface creation and
-proactive detachment when the mode changes are future work. The nl80211
+proactive detachment when the mode changes remain future work. The nl80211
 family must be available to establish AP eligibility.
 
 ## Master membership observation
@@ -268,7 +272,10 @@ Aliases from the kernel are JSON-escaped; valid UTF-8 is preserved.
 
 The existing RTM_GETLINK dump and RTM_NEWLINK notifications supply these
 observations without additional queries or polling. AF_BRIDGE partial
-notifications are ignored. Duplicate observations do not produce new WATCH
+notifications are ignored. Abbreviated WEXT RTM_NEWLINK notifications
+(IFLA_WIRELESS without IFLA_MTU) do not replace the link snapshot or
+change presence, membership or flags; link activity still triggers the
+existing nl80211 refresh. Duplicate observations do not produce new WATCH
 events. Link removal/rename clears old values, and lost notifications make
 the object unknown until the existing resync completes. REPLACE preserves
 actual observations. Attribute changes neither alter readiness nor trigger

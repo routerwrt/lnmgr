@@ -4,10 +4,15 @@
 #include "graph.h"
 
 /*
- * Observe AP mode for configured Wi-Fi bridge ports.
- * fd() subscribes to config events; sync() requests interface snapshots.
+ * Observe AP mode for bridge ports and STA state for configured Wi-Fi.
+ * fd() subscribes to config/mlme; sync() requests interface snapshots.
  * handle() drains notifications and async replies.
  */
+#define WIFI_STA_SIGNAL_COUNT 4
+extern const char *const wifi_sta_signals[WIFI_STA_SIGNAL_COUNT];
+bool signal_nl80211_is_sta_signal(const char *name);
+bool signal_nl80211_clear_sta(struct node *n);
+bool signal_nl80211_link_down(struct graph *g, struct node *n);
 int  signal_nl80211_fd(void);
 int signal_nl80211_sync(struct graph *g);
 bool signal_nl80211_invalidate(struct graph *g);

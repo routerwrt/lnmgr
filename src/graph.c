@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include "graph.h"
+#include "signal/signal_nl80211.h"
 #include "actions/actions.h"
 #include "actions/actions_bridge_port.h"
 #include "actions/actions_bond.h"
@@ -1280,6 +1281,14 @@ int graph_save_json(struct graph *g, int fd)
 
 static int graph_build_node_topology(struct node *n)
 {
+    /* Explicit null until nl80211 supplies an observation. Neither the
+     * mode nor connection flags are implicit readiness requirements. */
+    if (n->kind == KIND_LINK_WIFI)
+        for (size_t i = 0; i < WIFI_STA_SIGNAL_COUNT; i++)
+            if (!find_signal(n, wifi_sta_signals[i]) &&
+                node_add_signal(n, wifi_sta_signals[i], false) < 0)
+                return -ENOMEM;
+
     struct feat_parent *fp =
         (struct feat_parent *)node_feature_find(n, FEAT_PARENT);
     struct feat_vlan *fv =

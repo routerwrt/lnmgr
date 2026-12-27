@@ -16,6 +16,8 @@ features. Those tools remain useful for independent inspection and debugging.
 
 - Physical Ethernet, loopback, DSA and Wi-Fi AP bridge ports; hot-plug and
   externally managed interfaces (including PPP).
+- Event-driven Wi-Fi station mode, authentication, association and port
+  authorization observations.
 - VLAN-aware bridges, 802.1Q VLAN devices, all seven bonding modes, VRFs,
   dummy, veth, MACVLAN and IPVLAN.
 - GRE, GRETAP, IPIP, SIT, IP6GRE, IP6GRETAP and IP6TNL; VXLAN and GENEVE;

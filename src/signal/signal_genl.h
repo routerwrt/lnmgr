@@ -28,3 +28,6 @@ static inline bool nla_read(const struct nlattr *nla, void *out, size_t size)
 
 /* Resolve and subscribe to a named kernel generic-netlink multicast group. */
 int signal_genl_subscribe(const char *family, const char *group, uint16_t *id);
+/* Optionally join a second group on the same socket. */
+int signal_genl_subscribe_extra(const char *family, const char *group,
+                                const char *extra, uint16_t *id);

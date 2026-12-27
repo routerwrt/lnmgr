@@ -21,6 +21,7 @@
 #include "protocol.h"
 #include "signal/signal_address.h"
 #include "signal/signal_route.h"
+#include "signal/signal_nl80211.h"
 #include "kernel/kernel_bond.h"
 #include "bond_message.h"
 #include "macipvlan_message.h"
@@ -2797,6 +2798,7 @@ static void test_signal_protocol(void)
 
     const char *reserved[] = {
         "running", "admin_up", "carrier", "ap_mode",
+        "sta_mode", "sta_authenticated", "sta_associated", "sta_authorized",
         "ipv4", "ipv6", "default4", "default6", "present", "up", "routes_changed"
     };
     for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
@@ -3688,6 +3690,64 @@ static void test_control_stream(void)
     puts("nonblocking control stream: OK");
 }
 
+static void test_sta_signals(void)
+{
+    struct graph *g = graph_create();
+    assert(g && graph_prepare(g) == 0);
+    assert(config_add_node_json(g, "{\"id\":\"wlan0\",\"type\":\"wifi\","
+                               "\"enabled\":true,\"auto\":false}") == 0);
+    struct node *wlan = graph_find_node(g, "wlan0");
+    observe_link(g, "wlan0", 5, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    int watchers[WIFI_STA_SIGNAL_COUNT], waiters[WIFI_STA_SIGNAL_COUNT];
+    for (size_t i = 0; i < WIFI_STA_SIGNAL_COUNT; i++) {
+        char cmd[128], field[96];
+        snprintf(field, sizeof(field), "\"%s\": null", wifi_sta_signals[i]);
+        int fd = request(g, "STATUS wlan0\n", SOCKET_CLOSE);
+        expect_line_contains(fd, field);
+        close(fd);
+        watchers[i] = request(g, "SUBSCRIBE wlan0\n", SOCKET_KEEP);
+        expect_line_contains(watchers[i], field);
+        snprintf(cmd, sizeof(cmd), "WAIT wlan0 %s --timeout 0\n", wifi_sta_signals[i]);
+        expect(request(g, cmd, SOCKET_CLOSE), LNMGR_WAIT_TIMEOUT);
+        snprintf(cmd, sizeof(cmd), "WAIT wlan0 %s\n", wifi_sta_signals[i]);
+        waiters[i] = request(g, cmd, SOCKET_KEEP);
+        expect_pending(waiters[i]);
+        assert(graph_set_signal(g, "wlan0", wifi_sta_signals[i], false));
+    }
+    socket_notify_subscribers(g, true);
+    for (size_t i = 0; i < WIFI_STA_SIGNAL_COUNT; i++) {
+        char field[96];
+        snprintf(field, sizeof(field), "\"%s\": false", wifi_sta_signals[i]);
+        expect_line_contains(watchers[i], field);
+        expect_pending(waiters[i]);
+        assert(graph_set_signal(g, "wlan0", wifi_sta_signals[i], true));
+    }
+    socket_notify_subscribers(g, true);
+    for (size_t i = 0; i < WIFI_STA_SIGNAL_COUNT; i++) {
+        char field[96];
+        snprintf(field, sizeof(field), "\"%s\": true", wifi_sta_signals[i]);
+        expect_line_contains(watchers[i], field);
+        expect(waiters[i], ok);
+    }
+    graph_evaluate(g);
+    assert(wlan->state == NODE_ACTIVE && !wlan->activated);
+    assert(signal_nl80211_clear_sta(wlan));
+    socket_notify_subscribers(g, true);
+    for (size_t i = 0; i < WIFI_STA_SIGNAL_COUNT; i++) {
+        char field[96];
+        snprintf(field, sizeof(field), "\"%s\": null", wifi_sta_signals[i]);
+        expect_line_contains(watchers[i], field);
+        close(watchers[i]);
+    }
+    assert(reap_disconnected() == WIFI_STA_SIGNAL_COUNT);
+    int fd = request(g, "SAVE\n", SOCKET_CLOSE);
+    expect_line_filtered(fd, "\"signals\": []", "sta_");
+    close(fd);
+    graph_destroy(g);
+    puts("STA status/watch/wait and intent: OK");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -3861,6 +3921,7 @@ int main(void)
     test_external_netdevs();
     test_signal_intent();
     test_signal_protocol();
+    test_sta_signals();
     reap_disconnected();
     test_runtime_nodes();
     test_runtime_replace();

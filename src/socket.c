@@ -20,6 +20,7 @@
 #include "enum_str.h"
 #include "actions/actions.h"
 #include "graph.h"
+#include "signal/signal_nl80211.h"
 #include "kernel/kernel_address.h"
 #include "kernel/kernel_stats.h"
 #include "kernel/kernel_ethtool.h"
@@ -258,7 +259,8 @@ static struct wait_sample observed_signal(const struct node *n, const char *name
 {
     struct wait_sample sample = {0};
     bool link_signal = !strcmp(name, "carrier") || !strcmp(name, "admin_up") ||
-                       !strcmp(name, "running") || !strcmp(name, "ap_mode");
+                       !strcmp(name, "running") || !strcmp(name, "ap_mode") ||
+                       signal_nl80211_is_sta_signal(name);
     if (link_signal && (!n->link_known || !n->kernel_present))
         return sample;
 
@@ -1900,6 +1902,8 @@ static bool can_mutate(int fd)
  * built-in WAIT predicates. Internal netlink producers are unchanged. */
 static bool reserved_signal(const char *name)
 {
+    if (signal_nl80211_is_sta_signal(name))
+        return true;
     static const char *const reserved[] = {
         "running", "admin_up", "carrier", "ap_mode",
         "ipv4", "ipv6", "default4", "default6",

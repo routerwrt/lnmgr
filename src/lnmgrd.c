@@ -319,7 +319,7 @@ int main(int argc, char **argv)
             changed = true;
             link_activity = true;
         }
-        /* Re-query present AP candidates on RTNL changes (including a
+        /* Re-query present Wi-Fi candidates on RTNL changes (including a
          * newly discovered wlan interface and driver/admin state changes).
          * Config notifications cover type-only changes.
          */
