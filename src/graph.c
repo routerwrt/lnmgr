@@ -892,7 +892,8 @@ static bool activation_ready(struct node *n)
         const struct feat_routes *r =
             (const struct feat_routes *)node_feature_find(n, FEAT_ROUTES);
         if ((f && f->count) || (r && r->count) || feature_link_attrs_present(n) ||
-            node_feature_find(n, FEAT_OFFLOAD) || n->kind == KIND_LINK_CAN)
+            node_feature_find(n, FEAT_OFFLOAD) || feature_ethtool_params_present(n) ||
+            n->kind == KIND_LINK_CAN)
             return false;
     }
 
@@ -950,6 +951,7 @@ static bool graph_activate_node(struct graph *g, struct node *n)
     if (action_vrf_attach(n) != ACTION_OK ||
         (n->actions && n->actions->activate &&
          n->actions->activate(n) != ACTION_OK) ||
+        action_ethtool_params_activate(n) != ACTION_OK ||
         action_offload_activate(n) != ACTION_OK ||
         action_addresses_activate(n) != ACTION_OK ||
         action_routes_activate(n) != ACTION_OK) {
@@ -1225,6 +1227,7 @@ int graph_save_stream(struct graph *g, FILE *out)
         feature_macipvlan_save(n, out);
         feature_link_attrs_save(n, out);
         feature_offload_save(n, out);
+        feature_ethtool_params_save(n, out);
         feature_can_save(n, out);
 
         const struct feat_addresses *addresses =

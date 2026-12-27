@@ -8,6 +8,7 @@
 #include "graph.h"
 #include "features/features_can.h"
 #include "features/features_link_attrs.h"
+#include "features/features_offload.h"
 #include "kernel/kernel_virtual.h"
 
 const char *const can_field_names[CF_COUNT] = {
@@ -135,7 +136,8 @@ int feature_can_validate_node(struct node *n)
         return 0;
     if (!kernel_virtual_name_valid(n->id) || n->topo.master || n->topo.parent ||
         node_feature_find(n, FEAT_LINK_ADDRESS) || node_feature_find(n, FEAT_ADDRESSES) ||
-        node_feature_find(n, FEAT_ROUTES) || node_feature_find(n, FEAT_OFFLOAD))
+        node_feature_find(n, FEAT_ROUTES) || node_feature_find(n, FEAT_OFFLOAD) ||
+        feature_ethtool_params_present(n))
         return -EINVAL;
     const struct feat_mtu *mtu = (const struct feat_mtu *)node_feature_find(n, FEAT_MTU);
     /* Physical controller MTU is selected by the kernel's FD mode. */

@@ -41,6 +41,13 @@ static struct ethtool_get_features_block actual[BLOCKS];
 static struct ethtool_set_features_block last[BLOCKS];
 static unsigned int opens, closes, reads, writes, ups, address_adds;
 static bool up, refuse, bad_count, missing_name, fail_write, fail_read;
+static struct ethtool_channels channels;
+static struct ethtool_ringparam rings;
+static struct ethtool_pauseparam pause_params;
+static unsigned param_reads[ET_PARAMS_COUNT], param_writes[ET_PARAMS_COUNT];
+static bool require_params_first;
+static int param_errno;
+
 
 int __wrap_socket(int domain, int type, int protocol);
 int __wrap_close(int fd);
@@ -75,6 +82,21 @@ static void reset(void)
     actual[46 / 32].requested &= ~bit(46);
     opens = closes = reads = writes = ups = address_adds = 0;
     up = refuse = bad_count = missing_name = fail_write = fail_read = false;
+    channels = (struct ethtool_channels){
+        .max_rx = 8, .max_tx = 8, .max_other = 2, .max_combined = 8,
+        .rx_count = 2, .tx_count = 4, .other_count = 1, .combined_count = 0,
+    };
+    rings = (struct ethtool_ringparam){
+        .rx_max_pending = 4096, .rx_mini_max_pending = 256,
+        .rx_jumbo_max_pending = 256, .tx_max_pending = 4096,
+        .rx_pending = 512, .rx_mini_pending = 32, .rx_jumbo_pending = 64,
+        .tx_pending = 1024,
+    };
+    pause_params = (struct ethtool_pauseparam){ .autoneg = 1, .rx_pause = 1, .tx_pause = 1 };
+    memset(param_reads, 0, sizeof(param_reads));
+    memset(param_writes, 0, sizeof(param_writes));
+    require_params_first = false;
+    param_errno = 0;
 }
 int __wrap_socket(int domain, int type, int protocol)
 {
@@ -99,7 +121,43 @@ int __wrap_ioctl(int fd, unsigned long op, ...)
     assert(!strcmp(ifr->ifr_name, "test0"));
     void *data = ifr->ifr_data;
     switch (*(uint32_t *)data) {
+    case ETHTOOL_GCHANNELS:
+        param_reads[ET_PARAMS_CHANNELS]++;
+        if (fail_read) { errno = ENODEV; return -1; }
+        *(struct ethtool_channels *)data = channels;
+        return 0;
+    case ETHTOOL_SCHANNELS:
+        param_writes[ET_PARAMS_CHANNELS]++;
+        if (param_errno) { errno = param_errno; return -1; }
+        if (!refuse)
+            channels = *(struct ethtool_channels *)data;
+        return 0;
+    case ETHTOOL_GRINGPARAM:
+        param_reads[ET_PARAMS_RINGS]++;
+        if (fail_read) { errno = EOPNOTSUPP; return -1; }
+        *(struct ethtool_ringparam *)data = rings;
+        return 0;
+    case ETHTOOL_SRINGPARAM:
+        param_writes[ET_PARAMS_RINGS]++;
+        if (param_errno) { errno = param_errno; return -1; }
+        if (!refuse)
+            rings = *(struct ethtool_ringparam *)data;
+        return 0;
+    case ETHTOOL_GPAUSEPARAM:
+        param_reads[ET_PARAMS_PAUSE]++;
+        if (fail_read) { errno = EOPNOTSUPP; return -1; }
+        *(struct ethtool_pauseparam *)data = pause_params;
+        return 0;
+    case ETHTOOL_SPAUSEPARAM:
+        param_writes[ET_PARAMS_PAUSE]++;
+        if (param_errno) { errno = param_errno; return -1; }
+        if (!refuse)
+            pause_params = *(struct ethtool_pauseparam *)data;
+        return 0;
     case ETHTOOL_GSSET_INFO: {
+        if (require_params_first)
+            for (unsigned i = 0; i < ET_PARAMS_COUNT; i++)
+                assert(param_reads[i] == 2 && param_writes[i] == 1);
         struct ethtool_sset_info *i = data;
         assert(i->sset_mask == (UINT64_C(1) << ETH_SS_FEATURES));
         i->data[0] = bad_count ? UINT32_MAX : COUNT;
@@ -270,6 +328,145 @@ static void test_observation(void)
     graph_destroy(g);
 }
 
+static void test_params(void)
+{
+    reset();
+    /* The C50 needs TX only. Preserve all omitted channel counts. */
+    struct ethtool_params a = { .fields = 2, .value = { 0, 1 } };
+    assert(!kernel_ethtool_params_set("test0", ET_PARAMS_CHANNELS, &a));
+    assert(channels.rx_count == 2 && channels.tx_count == 1 &&
+           channels.other_count == 1 && channels.combined_count == 0 &&
+           channels.max_rx == 8 && channels.max_tx == 8);
+    assert(param_reads[0] == 2 && param_writes[0] == 1);
+    assert(!kernel_ethtool_params_set("test0", ET_PARAMS_CHANNELS, &a));
+    assert(param_reads[0] == 3 && param_writes[0] == 1);
+    a = (struct ethtool_params){ .fields = 15, .value = { 0, 0, 2, 4 } };
+    assert(!kernel_ethtool_params_set("test0", ET_PARAMS_CHANNELS, &a));
+    assert(!channels.rx_count && !channels.tx_count &&
+           channels.other_count == 2 && channels.combined_count == 4);
+    a = (struct ethtool_params){ .fields = 1, .value = { 256 } };
+    assert(!kernel_ethtool_params_set("test0", ET_PARAMS_RINGS, &a));
+    assert(rings.rx_pending == 256 && rings.rx_mini_pending == 32 &&
+           rings.rx_jumbo_pending == 64 && rings.tx_pending == 1024);
+    a = (struct ethtool_params){ .fields = 15, .value = { 256, 0, 128, 256 } };
+    assert(!kernel_ethtool_params_set("test0", ET_PARAMS_RINGS, &a));
+    assert(rings.rx_pending == 256 && !rings.rx_mini_pending &&
+           rings.rx_jumbo_pending == 128 && rings.tx_pending == 256);
+    a = (struct ethtool_params){ .fields = 2, .value = { 0, 0 } };
+    assert(!kernel_ethtool_params_set("test0", ET_PARAMS_PAUSE, &a));
+    assert(pause_params.autoneg == 1 && !pause_params.rx_pause && pause_params.tx_pause == 1);
+    a = (struct ethtool_params){ .fields = 7, .value = { 0, 1, 0 } };
+    assert(!kernel_ethtool_params_set("test0", ET_PARAMS_PAUSE, &a));
+    assert(!pause_params.autoneg && pause_params.rx_pause == 1 && !pause_params.tx_pause);
+    a.value[0] = 2;
+    unsigned previous = opens;
+    assert(kernel_ethtool_params_set("test0", ET_PARAMS_PAUSE, &a) == -EINVAL);
+    assert(kernel_ethtool_params_set("test0", ET_PARAMS_COUNT, &a) == -EINVAL);
+    assert(opens == previous);
+    a = (struct ethtool_params){ .fields = 2, .value = { 0, 1 } };
+    fail_read = true;
+    assert(kernel_ethtool_params_set("test0", ET_PARAMS_RINGS, &a) == -EOPNOTSUPP);
+    assert(param_writes[1] == 2);
+    fail_read = false;
+    param_errno = EBUSY;
+    assert(kernel_ethtool_params_set("test0", ET_PARAMS_CHANNELS, &a) == -EBUSY);
+    param_errno = 0;
+    refuse = true;
+    assert(kernel_ethtool_params_set("test0", ET_PARAMS_CHANNELS, &a) == -EOPNOTSUPP);
+    assert(opens == closes);
+
+    reset();
+    struct graph *g = load(PREFIX "\"auto\":true,"
+        "\"channels\":{\"tx\":1},\"rings\":{\"rx\":256,\"tx\":256},"
+        "\"pause\":{\"autoneg\":false,\"rx\":false,\"tx\":false},"
+        "\"offload\":{\"gro\":false},\"addresses\":[\"192.0.2.1/24\"]}");
+    assert(g);
+    graph_evaluate(g);
+    assert(!opens && !ups);
+    require_params_first = true;
+    appear(g);
+    struct node *n = graph_find_node(g, "test0");
+    assert(n->activated && ups == 1 && address_adds == 1 && writes == 1);
+    expect_saved(g, "\"channels\": { \"tx\": 1 }");
+    expect_saved(g, "\"rings\": { \"rx\": 256, \"tx\": 256 }");
+    expect_saved(g, "\"pause\": { \"autoneg\": false, \"rx\": false, \"tx\": false }");
+    channels.tx_count = 3;
+    previous = opens;
+    graph_evaluate(g);
+    assert(opens == previous && channels.tx_count == 3);
+    expect_saved(g, "\"channels\": { \"tx\": 1 }");
+    graph_destroy(g);
+
+    reset();
+    g = load(PREFIX "\"auto\":true,\"channels\":{\"tx\":1}}");
+    assert(g);
+    param_errno = EBUSY;
+    appear(g);
+    n = graph_find_node(g, "test0");
+    assert(!n->activated && n->state == NODE_FAILED && n->action_errno == EBUSY &&
+           !strcmp(n->action_operation, "channels_set"));
+    graph_evaluate(g);
+    assert(param_writes[0] == 1 && opens == closes);
+    graph_destroy(g);
+
+    reset();
+    g = load(PREFIX "\"auto\":false,\"channels\":{\"tx\":1},"
+             "\"rings\":{\"rx\":256},\"pause\":{\"rx\":false}}");
+    assert(g);
+    appear(g);
+    assert(!opens && !ups);
+    graph_destroy(g);
+
+    /* An initial configuration containing every supported field, including
+     * zeros, must survive SAVE without adding any runtime values. */
+    g = load(PREFIX "\"auto\":true,"
+             "\"channels\":{\"rx\":0,\"tx\":0,\"other\":2,\"combined\":4},"
+             "\"rings\":{\"rx\":256,\"rx-mini\":0,\"rx-jumbo\":128,\"tx\":256},"
+             "\"pause\":{\"autoneg\":false,\"rx\":true,\"tx\":false}}");
+    assert(g);
+    expect_saved(g, "\"channels\": { \"rx\": 0, \"tx\": 0, \"other\": 2, \"combined\": 4 }");
+    expect_saved(g, "\"rings\": { \"rx\": 256, \"rx-mini\": 0, \"rx-jumbo\": 128, \"tx\": 256 }");
+    expect_saved(g, "\"pause\": { \"autoneg\": false, \"rx\": true, \"tx\": false }");
+    appear(g);
+    n = graph_find_node(g, "test0");
+    assert(n->activated && channels.combined_count == 4 &&
+           rings.rx_jumbo_pending == 128 && !pause_params.tx_pause);
+    graph_destroy(g);
+
+    reset();
+    g = load(PREFIX "\"auto\":true,\"rings\":{\"rx\":256},\"pause\":{\"rx\":false}}");
+    assert(g);
+    param_errno = EOPNOTSUPP;
+    appear(g);
+    n = graph_find_node(g, "test0");
+    assert(n->state == NODE_FAILED && !strcmp(n->action_operation, "rings_set"));
+    assert(!param_writes[ET_PARAMS_PAUSE] && !writes);
+    graph_destroy(g);
+    reset();
+    g = load(PREFIX "\"auto\":true,\"pause\":{\"rx\":false}}");
+    assert(g);
+    refuse = true;
+    appear(g);
+    n = graph_find_node(g, "test0");
+    assert(n->state == NODE_FAILED && n->action_errno == EOPNOTSUPP &&
+           !strcmp(n->action_operation, "pause_set"));
+    graph_destroy(g);
+
+    assert(!load(PREFIX "\"channels\":{}}"));
+    assert(!load(PREFIX "\"channels\":{\"tx\":-1}}"));
+    assert(!load(PREFIX "\"channels\":{\"rx\":4294967296}}"));
+    assert(!load(PREFIX "\"channels\":{\"tx\":true}}"));
+    assert(!load(PREFIX "\"channels\":{\"combined\":1,\"combined\":2}}"));
+    assert(!load(PREFIX "\"rings\":{\"rx_mini\":16}}"));
+    assert(!load(PREFIX "\"rings\":{\"tx\":1.5}}"));
+    assert(!load(PREFIX "\"pause\":{\"autoneg\":1}}"));
+    assert(!load(PREFIX "\"pause\":{\"rx\":null}}"));
+    assert(!load(PREFIX "\"pause\":{\"rx\":true,\"rx\":false}}"));
+    assert(!load("{\"id\":\"svc\",\"type\":\"monitor\",\"channels\":{\"tx\":1}}"));
+    assert(!load("{\"id\":\"can0\",\"type\":\"can\",\"rings\":{\"rx\":1}}"));
+    puts("ethtool channels, rings and pause intent/activation: OK");
+}
+
 int main(void)
 {
     reset();
@@ -379,6 +576,7 @@ int main(void)
     assert(!load(PREFIX "\"offload\":{\"gros\":false}}"));
     assert(!load("{\"id\":\"svc\",\"type\":\"monitor\",\"offload\":{\"gro\":false}}"));
     test_observation();
+    test_params();
     puts("ethtool offload intent, activation and observation: OK");
     return 0;
 }

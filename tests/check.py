@@ -59,6 +59,12 @@ with tempfile.TemporaryDirectory(prefix="lnmgr check ") as tmp:
     check(config(obj("wan", offload={"gro": "off"})), False, "invalid field 'offload'")
     check(config(obj("wan", offload={"gros": False})), False, "invalid field 'offload'")
     check(config(obj("svc", "monitor", offload={"gro": False})), False, "invalid feature 'offload'")
+    check(config(obj("wan", auto=True, channels={"tx": 1},
+                     rings={"rx": 256, "rx-mini": 0, "rx-jumbo": 0, "tx": 256},
+                     pause={"autoneg": False, "rx": False, "tx": True})), True)
+    check(config(obj("wan", channels={"tx": -1})), False, "invalid field 'channels'")
+    check(config(obj("wan", rings={"rx": 4294967296})), False, "invalid field 'rings'")
+    check(config(obj("wan", pause={"rx": 1})), False, "invalid field 'pause'")
     check(config(), True)
     check('{"version":1,"nodes":[{"id":"a","type":"ethernet"}'
           '{"id":"b","type":"ethernet"},],}', True)

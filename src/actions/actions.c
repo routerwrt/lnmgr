@@ -75,6 +75,22 @@ action_result_t action_link_attrs_activate(struct node *n)
     return ACTION_OK;
 }
 
+action_result_t action_ethtool_params_activate(struct node *n)
+{
+    static const char *const operations[ET_PARAMS_COUNT] = {
+        [ET_PARAMS_CHANNELS] = "channels_set",
+        [ET_PARAMS_RINGS] = "rings_set",
+        [ET_PARAMS_PAUSE] = "pause_set",
+    };
+    for (unsigned kind = 0; kind < ET_PARAMS_COUNT; kind++) {
+        const struct feat_ethtool_params *f = feature_ethtool_params_find(n, kind);
+        if (f && action_result(n, kernel_ethtool_params_set(n->id, kind, &f->params),
+                               operations[kind], 0) != ACTION_OK)
+            return ACTION_FAIL;
+    }
+    return ACTION_OK;
+}
+
 action_result_t action_offload_activate(struct node *n)
 {
     const struct feat_offload *f =

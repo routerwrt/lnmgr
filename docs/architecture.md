@@ -764,6 +764,19 @@ As with other intent, auto:false never changes driver flags, and manual
 changes after activation are not reverted. SAVE contains only configured
 flags; runtime feature observation is separate.
 
+### Ethernet channels, rings and pause
+
+Optional independent `channels`, `rings` and `pause` objects share the
+ethtool ioctl backend. After link activation and before offloads and
+static addresses/routes, explicitly configured groups are read, updated
+only if needed, and verified once with a readback. Unspecified fields are
+copied from the GET reply; hardware dependencies and driver validation
+remain authoritative. Unsupported groups or mismatches fail activation;
+there is no automatic link-down cycle, rollback or retry. Offline
+validation checks types and key names without hardware I/O. Passive
+nodes never apply settings. No extra process or polling is used, and
+SAVE preserves only intent. Runtime observation is deferred.
+
 ### CAN, VCAN and VXCAN
 
 Physical SocketCAN controllers (`type: can`) are supplied by the kernel

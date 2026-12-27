@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -209,4 +210,114 @@ int kernel_ethtool_get(const char *name, struct offload_attrs *observed)
         return -EINVAL;
     *observed = (struct offload_attrs){0};
     return ethtool_features(name, NULL, observed);
+}
+
+
+const char *const ethtool_param_names[ET_PARAMS_COUNT][4] = {
+    [ET_PARAMS_CHANNELS] = { "rx", "tx", "other", "combined" },
+    [ET_PARAMS_RINGS] = { "rx", "rx-mini", "rx-jumbo", "tx" },
+    [ET_PARAMS_PAUSE] = { "autoneg", "rx", "tx", NULL },
+};
+
+/* All eleven parameters are u32 in UAPI. Use named field offsets rather
+ * than assuming the layout of the channel/ring/pause structures. */
+static const struct {
+    uint32_t get, set;
+    size_t offset[4];
+} param_specs[ET_PARAMS_COUNT] = {
+    [ET_PARAMS_CHANNELS] = {
+        ETHTOOL_GCHANNELS, ETHTOOL_SCHANNELS,
+        { offsetof(struct ethtool_channels, rx_count),
+          offsetof(struct ethtool_channels, tx_count),
+          offsetof(struct ethtool_channels, other_count),
+          offsetof(struct ethtool_channels, combined_count) },
+    },
+    [ET_PARAMS_RINGS] = {
+        ETHTOOL_GRINGPARAM, ETHTOOL_SRINGPARAM,
+        { offsetof(struct ethtool_ringparam, rx_pending),
+          offsetof(struct ethtool_ringparam, rx_mini_pending),
+          offsetof(struct ethtool_ringparam, rx_jumbo_pending),
+          offsetof(struct ethtool_ringparam, tx_pending) },
+    },
+    [ET_PARAMS_PAUSE] = {
+        ETHTOOL_GPAUSEPARAM, ETHTOOL_SPAUSEPARAM,
+        { offsetof(struct ethtool_pauseparam, autoneg),
+          offsetof(struct ethtool_pauseparam, rx_pause),
+          offsetof(struct ethtool_pauseparam, tx_pause) },
+    },
+};
+
+union param_data {
+    uint32_t cmd;
+    struct ethtool_channels channels;
+    struct ethtool_ringparam rings;
+    struct ethtool_pauseparam pause;
+};
+
+static uint32_t param_value(const union param_data *data,
+                            enum ethtool_param_kind kind, unsigned i)
+{
+    uint32_t value;
+    memcpy(&value, (const char *)data + param_specs[kind].offset[i], sizeof(value));
+    return value;
+}
+
+int kernel_ethtool_params_set(const char *name, enum ethtool_param_kind kind,
+                              const struct ethtool_params *params)
+{
+    if (!name || !*name || strlen(name) >= IFNAMSIZ || !params ||
+        (unsigned)kind >= ET_PARAMS_COUNT ||
+        (params->fields & ~(kind == ET_PARAMS_PAUSE ? 7u : 15u)))
+        return -EINVAL;
+    if (!params->fields)
+        return 0;
+    if (kind == ET_PARAMS_PAUSE)
+        for (unsigned i = 0; i < 3; i++)
+            if ((params->fields & (1u << i)) && params->value[i] > 1)
+                return -EINVAL;
+
+    struct ifreq ifr = {0};
+    memcpy(ifr.ifr_name, name, strlen(name) + 1);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -errno;
+
+    union param_data data = { .cmd = param_specs[kind].get };
+    int ret = ethtool_ioctl(fd, &ifr, &data);
+    if (ret < 0)
+        goto out;
+    bool changed = false;
+    for (unsigned i = 0; i < 4; i++) {
+        if (!(params->fields & (1u << i)))
+            continue;
+        if (param_value(&data, kind, i) == params->value[i])
+            continue;
+        memcpy((char *)&data + param_specs[kind].offset[i],
+               &params->value[i], sizeof(params->value[i]));
+        changed = true;
+    }
+    if (!changed) {
+        ret = 0;
+        goto out;
+    }
+    data.cmd = param_specs[kind].set;
+    ret = ethtool_ioctl(fd, &ifr, &data);
+    if (ret < 0)
+        goto out;
+    /* Drivers can round or decline parameters even after accepting SET.
+     * Verify requested fields once, without reconciling omitted fields. */
+    data = (union param_data){ .cmd = param_specs[kind].get };
+    ret = ethtool_ioctl(fd, &ifr, &data);
+    if (ret < 0)
+        goto out;
+    ret = 0;
+    for (unsigned i = 0; i < 4; i++)
+        if ((params->fields & (1u << i)) &&
+            param_value(&data, kind, i) != params->value[i]) {
+            ret = -EOPNOTSUPP;
+            break;
+        }
+out:
+    close(fd);
+    return ret;
 }

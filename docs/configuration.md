@@ -88,6 +88,9 @@ On compatible device types, the optional fields are:
 | `address` | Six-octet Ethernet MAC address (not an IP address). |
 | `alias` | Interface description up to 255 bytes; empty string clears it. |
 | `offload` | Object of explicit boolean ethtool-style feature settings. |
+| `channels` | Optional unsigned `rx`, `tx`, `other`, `combined` counts (ethtool -L). |
+| `rings` | Optional unsigned `rx`, `rx-mini`, `rx-jumbo`, `tx` descriptor counts (ethtool -G). |
+| `pause` | Optional booleans `autoneg`, `rx`, `tx` (ethtool -A). |
 
 The nine offload keys are `gro`, `gso`, `tso`, `lro`, `rx`, `tx`,
 `rxvlan`, `txvlan`, and `sg`. Only explicitly requested settings are
@@ -95,6 +98,22 @@ changed; fixed and unsupported features are subject to kernel validation.
 STATUS/WATCH report effective groups, not desired settings. See
 [link attributes](architecture.md#common-link-attributes) and
 [offload details](architecture.md#ethernet-and-software-offloads).
+
+The three ethtool parameter objects are independent of `offload`. Include
+only fields supported and wanted on the target device. The daemon reads
+current values, preserves omitted fields in the request, skips unchanged
+settings, and verifies the requested values after SET. Zero counts are
+allowed where supported by the driver. Driver errors fail activation with
+`channels_set`, `rings_set` or `pause_set`. A driver's own changes to
+dependent parameters remain possible. No interface is forced down and no
+runtime enforcement is performed. SAVE contains configured keys only;
+STATUS/WATCH observation of these three objects is deferred.
+
+See [ethtool_params.json](../examples/ethtool_params.json) for all eleven
+fields (passive example; adapt to driver capabilities before enabling AUTO).
+For example, `"channels": {"tx": 1}` replaces `ethtool -L wan tx 1`
+without making an RX channel request. Adjusting channels or rings can
+disrupt traffic; use a local console or spare interface for testing.
 
 ## Static addressing and routing
 

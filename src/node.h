@@ -143,6 +143,9 @@ typedef enum {
     FEAT_TUNTAP,
     FEAT_OVPN,
     FEAT_OFFLOAD,
+    FEAT_CHANNELS,
+    FEAT_RINGS,
+    FEAT_PAUSE,
     FEAT_CAN,
     FEAT_MAX
 } node_feature_type_t;

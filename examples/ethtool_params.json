@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "test0",
+      "type": "ethernet",
+      "enabled": true,
+      "auto": false,
+      "channels": {
+        "rx": 2,
+        "tx": 1,
+        "other": 0,
+        "combined": 0
+      },
+      "rings": {
+        "rx": 256,
+        "rx-mini": 0,
+        "rx-jumbo": 0,
+        "tx": 256
+      },
+      "pause": {
+        "autoneg": false,
+        "rx": false,
+        "tx": false
+      }
+    }
+  ]
+}

@@ -27,8 +27,9 @@ statistics, optional wait deadlines and event-driven Wi-Fi STA observations.
   VTI, VTI6 and XFRM interfaces.
 - Persistent TUN/TAP, IFB, WireGuard and upstream OpenVPN DCO netdevices.
 - SocketCAN controller setup, CAN FD, VCAN and VXCAN pairs.
-- MTU, Ethernet MAC address, alias, nine ethtool offload groups, multiple
-  static IPv4/IPv6 addresses and routes, including explicit routing tables.
+- MTU, Ethernet MAC address, alias, nine ethtool offload groups, Ethernet
+  channel counts, ring sizes and pause configuration, multiple static
+  IPv4/IPv6 addresses and routes, including explicit routing tables.
 - Offline configuration validation with file, location and node diagnostics.
 - JSON status and bounded, nonblocking event streams, one-shot readiness/change
   waits with optional timeouts, external boolean signals and runtime
