@@ -408,8 +408,6 @@ int main(int argc, char **argv)
         goto out;
 
     const char *request = large_cmd ? large_cmd : cmd;
-    if (!want_wait && !expected)
-        fprintf(stderr, "sending command: %s\n", request);
     if (send_command(fd, request) < 0) {
         perror("lnmgr: send command");
         goto out;
