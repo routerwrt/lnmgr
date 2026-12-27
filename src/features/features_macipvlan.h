@@ -1,4 +1,5 @@
 #pragma once
+#include <stdio.h>
 
 #include "features/features.h"
 #include "kernel/kernel_macipvlan.h"
@@ -16,5 +17,5 @@ const char *ipvlan_flag_name(uint16_t value);
 
 bool feature_macipvlan_kind(node_kind_t kind);
 int feature_macipvlan_validate_node(struct graph *g, struct node *n);
-void feature_macipvlan_save(struct node *n, int fd);
+void feature_macipvlan_save(struct node *n, FILE *out);
 void feature_macipvlan_attrs(struct node *n, struct macipvlan_attrs *attrs);

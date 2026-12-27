@@ -109,3 +109,43 @@ for args in (["wan", "custom"], ["wan", "custom", "01"], ["wan", "custom", "0"],
                           capture_output=True, timeout=3)
     assert proc.returncode != 0 and b"usage:" in proc.stderr, proc.stderr
 print("signal CLI: OK")
+
+# Exercise the read buffer across HELLO and subsequent frames, including
+# graphs larger than any fixed 8 KiB line-buffer.
+def frames(verb, command, hello_chunks, reply_chunks, expected, success):
+    server, client = socket.socketpair()
+    with server, client:
+        env = dict(os.environ, LNMGR_TEST_FD=str(client.fileno()))
+        with subprocess.Popen(["./build-test-wait-cli", verb],
+                              stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env,
+                              pass_fds=(client.fileno(),)) as proc:
+            client.close()
+            server.settimeout(3)
+            with server.makefile("rb") as stream:
+                assert stream.readline() == b"HELLO\n"
+                for chunk in hello_chunks:
+                    server.sendall(chunk)
+                if command:
+                    assert stream.readline() == command
+                    for chunk in reply_chunks:
+                        server.sendall(chunk)
+                server.shutdown(socket.SHUT_WR)
+            out, err = proc.communicate(timeout=3)
+            assert (proc.returncode == 0) == success, (out, err)
+            assert out == expected, (len(out), len(expected), err)
+
+HELLO = b'{ "type": "hello", "version": 1 }\n'
+BIG = b'{"type":"status","nodes":[' + b','.join(
+    b'{"id":"wan%d"}' % i for i in range(1200)) + b']}\n'
+frames("status", b"STATUS\n", [HELLO[:4], HELLO[4:] + BIG[:80]],
+       [BIG[80:4096], BIG[4096:-1], BIG[-1:]], BIG, True)
+frames("status", b"STATUS\n", [HELLO], [BIG[:-1]], b"", False)
+frames("status", None, [HELLO[:-1]], [], b"", False)
+frames("watch", b"SUBSCRIBE\n", [HELLO + SNAPSHOT[:7]],
+       [SNAPSHOT[7:] + EVENT + EVENT[:-1]], SNAPSHOT + EVENT, False)
+frames("watch", b"SUBSCRIBE\n", [HELLO], [SNAPSHOT + EVENT],
+       SNAPSHOT + EVENT, True)
+error = b'{ "error": "unknown node" }\n'
+frames("status", b"STATUS\n", [HELLO], [error], error, False)
+print("CLI stream framing: OK")

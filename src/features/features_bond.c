@@ -109,25 +109,25 @@ static int bond_validate(struct graph *g, struct node *n,
     return 0;
 }
 
-void feature_bond_save(struct node *n, int fd)
+void feature_bond_save(struct node *n, FILE *out)
 {
     const struct feat_bond *f =
         (const struct feat_bond *)node_feature_find(n, FEAT_BOND);
     if (!f)
         return;
-    dprintf(fd, ", \"bond\": {");
+    fprintf(out, ", \"bond\": {");
     bool first = true;
     for (unsigned int opt = 0; opt < BOND_OPTION_COUNT; opt++) {
         if (!(f->attrs.mask & (1u << opt)))
             continue;
-        dprintf(fd, "%s \"%s\": ", first ? "" : ",", options[opt].name);
+        fprintf(out, "%s \"%s\": ", first ? "" : ",", options[opt].name);
         first = false;
         if (options[opt].values)
-            dprintf(fd, "\"%s\"", options[opt].values[f->attrs.value[opt]]);
+            fprintf(out, "\"%s\"", options[opt].values[f->attrs.value[opt]]);
         else
-            dprintf(fd, "%" PRIu32, f->attrs.value[opt]);
+            fprintf(out, "%" PRIu32, f->attrs.value[opt]);
     }
-    dprintf(fd, " }");
+    fprintf(out, " }");
 }
 
 const struct node_feature_ops feature_bond_ops = {

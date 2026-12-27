@@ -2,6 +2,7 @@
 #define LNMGR_SOCKET_H
 
 #include "lnmgr_status.h"
+#include <stdint.h>
 
 struct graph;
 
@@ -29,6 +30,16 @@ int socket_listen(const char *path);
  *  -1  → protocol error, caller should close fd
  */
 int socket_handle_client(int fd, struct graph *g);
+
+/* Short-lived control requests: one command per ready event. */
+#define SOCKET_MAX_PENDING_CLIENTS 16
+#define SOCKET_COMMAND_TIMEOUT_MS 5000
+#define SOCKET_MAX_REPLY_QUEUE (256u * 1024u)
+#define SOCKET_MAX_QUEUED_BYTES (1024u * 1024u)
+void socket_client_open(int fd);
+bool socket_is_pending(const void *ptr);
+int socket_client_event(void *ptr, struct graph *g, uint32_t events);
+int socket_client_timeout(void);
 
 /* cleanup */
 void socket_close(int fd, const char *path);

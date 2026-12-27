@@ -313,17 +313,17 @@ const struct node_feature_ops feature_tunnel_ops = {
     .parse = parse, .validate = validate, .resolve = resolve,
 };
 
-void feature_tunnel_save(struct node *n, int fd)
+void feature_tunnel_save(struct node *n, FILE *out)
 {
     const struct feat_tunnel *f = (const struct feat_tunnel *)node_feature_find(n, FEAT_TUNNEL);
     if (!f)
         return;
-    dprintf(fd, ", \"tunnel\": {");
+    fprintf(out, ", \"tunnel\": {");
     bool first = true;
     for (unsigned int k = 0; k < ARRAY_SIZE(names); k++) {
         if (!(f->fields & FIELD(k)))
             continue;
-        dprintf(fd, "%s \"%s\": ", first ? "" : ",", names[k]);
+        fprintf(out, "%s \"%s\": ", first ? "" : ",", names[k]);
         first = false;
         switch (k) {
         case LOCAL: case REMOTE: {
@@ -331,61 +331,61 @@ void feature_tunnel_save(struct node *n, int fd)
             const void *addr = f->family == AF_INET6 ?
                 (const void *)(k == LOCAL ? f->ip6.local : f->ip6.remote) :
                 (const void *)(k == LOCAL ? &f->attrs.local : &f->attrs.remote);
-            dprintf(fd, "\"%s\"", inet_ntop(f->family, addr, buf, sizeof(buf)));
+            fprintf(out, "\"%s\"", inet_ntop(f->family, addr, buf, sizeof(buf)));
             break;
         }
         case DEV:
-            dprintf(fd, "\"%s\"", f->dev);
+            fprintf(out, "\"%s\"", f->dev);
             break;
         case TTL: case TOS: {
             unsigned int v = k == TTL ? f->attrs.ttl : f->attrs.tos;
             if (v == (k == TTL ? 0u : 1u))
-                dprintf(fd, "\"inherit\"");
+                fprintf(out, "\"inherit\"");
             else
-                dprintf(fd, "%u", v);
+                fprintf(out, "%u", v);
             break;
         }
         case HOPLIMIT:
             if (!f->ip6.hoplimit)
-                dprintf(fd, "\"inherit\"");
+                fprintf(out, "\"inherit\"");
             else
-                dprintf(fd, "%u", (unsigned int)f->ip6.hoplimit);
+                fprintf(out, "%u", (unsigned int)f->ip6.hoplimit);
             break;
         case TCLASS: case FLOWLABEL:
             if (f->ip6.flags & (k == TCLASS ? IP6_TNL_F_USE_ORIG_TCLASS :
                                               IP6_TNL_F_USE_ORIG_FLOWLABEL))
-                dprintf(fd, "\"inherit\"");
+                fprintf(out, "\"inherit\"");
             else
-                dprintf(fd, "%u", k == TCLASS ? f->ip6.flowinfo >> 20 :
+                fprintf(out, "%u", k == TCLASS ? f->ip6.flowinfo >> 20 :
                                                f->ip6.flowinfo & 0xfffffu);
             break;
         case ENCAPLIMIT:
             if (f->ip6.flags & IP6_TNL_F_IGN_ENCAP_LIMIT)
-                dprintf(fd, "\"none\"");
+                fprintf(out, "\"none\"");
             else
-                dprintf(fd, "%u", (unsigned int)f->ip6.encaplimit);
+                fprintf(out, "%u", (unsigned int)f->ip6.encaplimit);
             break;
         case MODE:
-            dprintf(fd, "\"%s\"", mode_name(f->ip6.proto));
+            fprintf(out, "\"%s\"", mode_name(f->ip6.proto));
             break;
         case KEY: case IKEY: case OKEY:
-            dprintf(fd, "%u", k == OKEY ? f->attrs.okey : f->attrs.ikey);
+            fprintf(out, "%u", k == OKEY ? f->attrs.okey : f->attrs.ikey);
             break;
         case FWMARK:
-            dprintf(fd, "%u", f->attrs.fwmark);
+            fprintf(out, "%u", f->attrs.fwmark);
             break;
         case PMTUDISC:
-            dprintf(fd, "%s", f->attrs.pmtudisc ? "true" : "false");
+            fprintf(out, "%s", f->attrs.pmtudisc ? "true" : "false");
             break;
         default: {
             uint16_t flag = k <= OCSUM ? TUN_GRE_CSUM : TUN_GRE_SEQ;
             uint16_t flags = k == OCSUM || k == OSEQ ? f->attrs.oflags : f->attrs.iflags;
-            dprintf(fd, "%s", flags & flag ? "true" : "false");
+            fprintf(out, "%s", flags & flag ? "true" : "false");
             break;
         }
         }
     }
-    dprintf(fd, " }");
+    fprintf(out, " }");
 }
 
 static int xfrm_parse(const char *js, const jsmntok_t *toks,
@@ -465,19 +465,19 @@ const struct node_feature_ops feature_xfrm_ops = {
     .parse = xfrm_parse, .validate = xfrm_validate, .resolve = xfrm_resolve,
 };
 
-void feature_xfrm_save(struct node *n, int fd)
+void feature_xfrm_save(struct node *n, FILE *out)
 {
     const struct feat_xfrm *f = (const struct feat_xfrm *)node_feature_find(n, FEAT_XFRM);
     if (!f)
         return;
     if (f->external) {
-        dprintf(fd, ", \"xfrm\": { \"external\": true }");
+        fprintf(out, ", \"xfrm\": { \"external\": true }");
         return;
     }
-    dprintf(fd, ", \"xfrm\": { \"if_id\": %u", f->if_id);
+    fprintf(out, ", \"xfrm\": { \"if_id\": %u", f->if_id);
     if (f->dev[0])
-        dprintf(fd, ", \"dev\": \"%s\"", f->dev);
+        fprintf(out, ", \"dev\": \"%s\"", f->dev);
     if (f->external_set)
-        dprintf(fd, ", \"external\": false");
-    dprintf(fd, " }");
+        fprintf(out, ", \"external\": false");
+    fprintf(out, " }");
 }

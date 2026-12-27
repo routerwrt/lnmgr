@@ -75,23 +75,23 @@ int feature_tuntap_validate_node(struct node *n)
     return 0;
 }
 
-void feature_tuntap_save(struct node *n, int fd)
+void feature_tuntap_save(struct node *n, FILE *out)
 {
     const struct feat_tuntap *f =
         (const struct feat_tuntap *)node_feature_find(n, FEAT_TUNTAP);
     if (!f)
         return;
-    dprintf(fd, ", \"tuntap\": {");
+    fprintf(out, ", \"tuntap\": {");
     bool first = true;
     for (unsigned int k = 0; k < ARRAY_SIZE(names); k++) {
         if (!(f->attrs.fields & TT_FIELD(k)))
             continue;
-        dprintf(fd, "%s \"%s\": ", first ? "" : ",", names[k]);
+        fprintf(out, "%s \"%s\": ", first ? "" : ",", names[k]);
         first = false;
         if (k == TT_USER || k == TT_GROUP)
-            dprintf(fd, "%u", k == TT_USER ? f->attrs.user : f->attrs.group);
+            fprintf(out, "%u", k == TT_USER ? f->attrs.user : f->attrs.group);
         else
-            dprintf(fd, "%s", f->attrs.flags & TT_FIELD(k) ? "true" : "false");
+            fprintf(out, "%s", f->attrs.flags & TT_FIELD(k) ? "true" : "false");
     }
-    dprintf(fd, " }");
+    fprintf(out, " }");
 }

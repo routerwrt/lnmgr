@@ -76,6 +76,8 @@ In terminal 2, inspect it:
 ```
 
 WATCH sends an initial snapshot, then changes as newline-delimited JSON.
+The daemon requires Linux epoll support (CONFIG_EPOLL=y). A slow WATCH
+consumer may be disconnected; reconnect for a fresh snapshot.
 In another terminal, with iproute2 available for independent testing:
 
 ```sh

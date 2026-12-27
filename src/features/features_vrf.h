@@ -1,4 +1,5 @@
 #pragma once
+#include <stdio.h>
 
 #include "features/features.h"
 
@@ -8,4 +9,4 @@ struct feat_vrf {
 };
 
 extern const struct node_feature_ops feature_vrf_ops;
-void feature_vrf_save(struct node *n, int fd);
+void feature_vrf_save(struct node *n, FILE *out);

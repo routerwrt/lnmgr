@@ -145,30 +145,30 @@ int feature_can_validate_node(struct node *n)
     return 0;
 }
 
-void feature_can_save(struct node *n, int fd)
+void feature_can_save(struct node *n, FILE *out)
 {
     const struct feat_can *f = (const struct feat_can *)node_feature_find(n, FEAT_CAN);
     if (!f)
         return;
     const struct can_attrs *a = &f->attrs;
     bool first = true;
-    dprintf(fd, ", \"can\": {");
+    fprintf(out, ", \"can\": {");
     for (unsigned int k = 0; k < CF_COUNT; k++) {
         if (!(a->fields & CAN_FIELD(k)))
             continue;
-        dprintf(fd, "%s \"%s\": ", first ? "" : ",", can_field_names[k]);
+        fprintf(out, "%s \"%s\": ", first ? "" : ",", can_field_names[k]);
         first = false;
         if (k == CF_SAMPLE_POINT || k == CF_DSAMPLE_POINT)
-            dprintf(fd, "0.%03u", a->values[k]);
+            fprintf(out, "0.%03u", a->values[k]);
         else
-            dprintf(fd, "%u", a->values[k]);
+            fprintf(out, "%u", a->values[k]);
     }
     for (unsigned int k = 0; k < CAN_MODE_COUNT; k++) {
         if (!(a->mask & can_modes[k].bit))
             continue;
-        dprintf(fd, "%s \"%s\": %s", first ? "" : ",", can_modes[k].name,
+        fprintf(out, "%s \"%s\": %s", first ? "" : ",", can_modes[k].name,
                 a->flags & can_modes[k].bit ? "true" : "false");
         first = false;
     }
-    dprintf(fd, " }");
+    fprintf(out, " }");
 }

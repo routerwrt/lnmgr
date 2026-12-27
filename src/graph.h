@@ -1,5 +1,6 @@
 #ifndef LNMGR_GRAPH_H
 #define LNMGR_GRAPH_H
+#include <stdio.h>
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -226,6 +227,7 @@ bool graph_unset_signal(struct graph *g, const char *node_id, const char *signal
 
 int graph_flush(struct graph *g);
 
+int graph_save_stream(struct graph *g, FILE *out);
 int graph_save_json(struct graph *g, int fd);
 
 void graph_materialize_topology(struct graph *g);

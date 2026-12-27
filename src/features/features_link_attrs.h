@@ -1,4 +1,5 @@
 #pragma once
+#include <stdio.h>
 
 #include "features/features.h"
 #include "kernel/kernel_link_attrs.h"
@@ -23,4 +24,4 @@ extern const struct node_feature_ops feature_link_address_ops;
 extern const struct node_feature_ops feature_alias_ops;
 
 bool feature_link_attrs_present(struct node *n);
-void feature_link_attrs_save(struct node *n, int fd);
+void feature_link_attrs_save(struct node *n, FILE *out);

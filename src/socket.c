@@ -10,6 +10,8 @@
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <time.h>
+#include <limits.h>
 
 #include "socket.h"
 #include "config.h"
@@ -41,6 +43,7 @@ struct listener {
     struct listener *next;
     struct listener **prev;
     bool watch;
+    bool pending;
 };
 
 struct signal_state {
@@ -91,6 +94,21 @@ struct waiter {
     char args[];        /* node followed by condition, both NUL-terminated */
 };
 
+/* Pending commands have their own budget, independent of WAIT/WATCH.
+ * Response storage is allocated only after the socket becomes full. */
+struct pending_client {
+    struct listener listener;
+    char *line, *out;
+    size_t len, cap, out_len, out_off, out_cap;
+    int64_t deadline;
+    bool close_after_write, output_failed;
+};
+
+static struct listener *clients;
+static unsigned int client_count;
+static size_t queued_capacity;
+static struct pending_client *reply_client;
+
 static struct listener *subscribers;
 static struct listener *waiters;
 static unsigned int listener_count;
@@ -118,6 +136,7 @@ static int listener_add(struct listener *l, struct listener **head, int fd,
 
     l->fd = fd;
     l->watch = watch;
+    l->pending = false;
     l->next = *head;
     l->prev = head;
     if (*head)
@@ -154,9 +173,40 @@ static void free_subscriber(struct subscriber *s)
     free(s);
 }
 
+static void client_release_output(struct pending_client *c)
+{
+    queued_capacity -= c->out_cap;
+    free(c->out);
+    c->out = NULL;
+    c->out_cap = c->out_len = c->out_off = 0;
+}
+
+static void client_free(struct pending_client *c, bool close_fd)
+{
+    struct listener *l = &c->listener;
+    *l->prev = l->next;
+    if (l->next)
+        l->next->prev = l->prev;
+    if (close_fd)
+        close(l->fd);
+    client_release_output(c);
+    free(c->line);
+    free(c);
+    client_count--;
+}
+
+bool socket_is_pending(const void *ptr)
+{
+    return ((const struct listener *)ptr)->pending;
+}
+
 void socket_listener_reap(void *ptr)
 {
     struct listener *l = ptr;
+    if (l->pending) {
+        client_free((struct pending_client *)l, true);
+        return;
+    }
     *l->prev = l->next;
     if (l->next)
         l->next->prev = l->prev;
@@ -385,40 +435,88 @@ static int handle_wait_cmd(int fd, struct graph *g, char *args)
     return SOCKET_KEEP;
 }
 
+static bool queue_output(struct pending_client *c, const char *buf, size_t len)
+{
+    if (c->output_failed || len > SOCKET_MAX_REPLY_QUEUE - c->out_len)
+        goto fail;
+    size_t need = c->out_len + len;
+    if (need > c->out_cap) {
+        size_t cap = c->out_cap ? c->out_cap : 1024;
+        while (cap < need)
+            cap *= 2;
+        if (cap - c->out_cap > SOCKET_MAX_QUEUED_BYTES - queued_capacity)
+            cap = need;
+        if (cap - c->out_cap > SOCKET_MAX_QUEUED_BYTES - queued_capacity)
+            goto fail;
+        char *out = realloc(c->out, cap);
+        if (!out)
+            goto fail;
+        queued_capacity += cap - c->out_cap;
+        c->out = out;
+        c->out_cap = cap;
+    }
+    memcpy(c->out + c->out_len, buf, len);
+    c->out_len += len;
+    return true;
+fail:
+    c->output_failed = true;
+    return false;
+}
+
+/* WATCH is best effort. Ordinary replies can queue a bounded unsent suffix
+ * and drain it via EPOLLOUT, without ever waiting on the socket here. */
 static bool write_all(int fd, const char *buf, size_t len)
 {
+    struct pending_client *c = reply_client;
+    if (c && c->listener.fd != fd)
+        c = NULL;
+    if (c && c->output_failed)
+        return false;
     while (len > 0) {
-        ssize_t n = write(fd, buf, len);
-
+        if (c && c->out_len)
+            return queue_output(c, buf, len);
+        ssize_t n = send(fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n > 0) {
             buf += n;
-            len -= n;
+            len -= (size_t)n;
             continue;
         }
-
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-            return false;   /* slow subscriber */
-
-        return false;       /* fatal */
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (c && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return queue_output(c, buf, len);
+        if (c)
+            c->output_failed = true;
+        return false;
     }
-
     return true;
 }
 
 static bool fd_printf_nb(int fd, const char *fmt, ...)
 {
-    va_list ap;
+    char local[256];
+    va_list ap, copy;
     va_start(ap, fmt);
-    int rc = vdprintf(fd, fmt, ap);
+    va_copy(copy, ap);
+    int len = vsnprintf(local, sizeof(local), fmt, ap);
     va_end(ap);
-
-    if (rc < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK ||
-            errno == EPIPE  || errno == ECONNRESET)
-            return false;
+    char *buf = local;
+    bool ok = false;
+    if (len >= 0) {
+        if ((size_t)len >= sizeof(local)) {
+            buf = malloc((size_t)len + 1);
+            if (!buf || vsnprintf(buf, (size_t)len + 1, fmt, copy) != len)
+                goto out;
+        }
+        ok = write_all(fd, buf, (size_t)len);
     }
-
-    return true;
+out:
+    va_end(copy);
+    if (buf != local)
+        free(buf);
+    if (!ok && reply_client && reply_client->listener.fd == fd)
+        reply_client->output_failed = true;
+    return ok;
 }
 
 /* Keep JSON valid even for an arbitrary kernel alias. Pass valid UTF-8
@@ -1445,7 +1543,7 @@ fail:
 
 int socket_listen(const char *path)
 {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return -1;
 
@@ -1470,37 +1568,56 @@ fail:
     return -1;
 }
 
-/* Grow only for long requests; never execute a truncated or unterminated
- * line. The newline is the framing boundary, including for ADD JSON. */
-static int read_line(int fd, char **line, size_t *capacity)
+/* Peek up to the newline so a coalesced next request remains in the
+ * kernel buffer. At most one command is executed per epoll dispatch.
+ * 1 = complete line, 0 = would block, -ENODATA = clean EOF. */
+static int read_command(struct pending_client *c)
 {
-    size_t i = 0;
+    int fd = c->listener.fd;
     for (;;) {
-        char c;
-        ssize_t r = read(fd, &c, 1);
-        if (r < 0 && errno == EINTR)
-            return -EINTR;
-        if (r <= 0)
-            return i ? -EINVAL : 0;
-        if (c == '\n') {
-            (*line)[i] = 0;
-            return 1;
+        char chunk[1024];
+        ssize_t n = recv(fd, chunk, sizeof(chunk), MSG_PEEK | MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                return 0;
+            return -errno;
         }
-        if (!c)
-            return -EINVAL;
-        if (i == LNMGR_COMMAND_MAX)
+        if (!n)
+            return c->len ? -EINVAL : -ENODATA;
+        char *nl = memchr(chunk, '\n', (size_t)n);
+        size_t take = nl ? (size_t)(nl - chunk) + 1 : (size_t)n;
+        if (take > LNMGR_COMMAND_MAX + 1 - c->len)
             return -E2BIG;
-        if (i + 1 == *capacity) {
-            size_t cap = *capacity * 2;
+        size_t need = c->len + take;
+        if (need > c->cap) {
+            size_t cap = c->cap ? c->cap : 256;
+            while (cap < need)
+                cap *= 2;
             if (cap > LNMGR_COMMAND_MAX + 1)
                 cap = LNMGR_COMMAND_MAX + 1;
-            char *buf = realloc(*line, cap);
-            if (!buf)
+            char *line = realloc(c->line, cap);
+            if (!line)
                 return -ENOMEM;
-            *line = buf;
-            *capacity = cap;
+            c->line = line;
+            c->cap = cap;
         }
-        (*line)[i++] = c;
+        n = recv(fd, c->line + c->len, take, MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                return 0;
+            return -errno;
+        }
+        if (!n)
+            return -EINVAL;
+        if (memchr(c->line + c->len, '\0', (size_t)n))
+            return -EINVAL;
+        c->len += (size_t)n;
+        if (c->line[c->len - 1] == '\n') {
+            c->line[c->len - 1] = 0;
+            return 1;
+        }
+        if (c->len > LNMGR_COMMAND_MAX)
+            return -E2BIG;
     }
 }
 
@@ -1604,11 +1721,21 @@ static bool reply_dump(int fd, struct graph *g)
     return true;
 }
 
+static ssize_t save_write(void *cookie, const char *buf, size_t len)
+{
+    return write_all(*(int *)cookie, buf, len) ? (ssize_t)len : -1;
+}
+
 static bool reply_save(int fd, struct graph *g)
 {
-    graph_save_json(g, fd);
-
-    return true;
+    cookie_io_functions_t io = { .write = save_write };
+    FILE *out = fopencookie(&fd, "w", io);
+    if (!out)
+        return false;
+    bool ok = graph_save_stream(g, out) == 0;
+    if (fclose(out) == EOF)
+        ok = false;
+    return ok;
 }
 
 /* Mutating the graph can initiate privileged kernel operations. Keep
@@ -1816,8 +1943,7 @@ static int handle_command(int fd, struct graph *g, char *line)
     if (strcmp(line, "DUMP") == 0)
         return reply_dump(fd, g) ? SOCKET_CONTINUE : SOCKET_ERROR;
     if (strcmp(line, "SAVE") == 0) {
-        reply_save(fd, g);
-        return SOCKET_MUTATE;
+        return reply_save(fd, g) ? SOCKET_CLOSE : SOCKET_ERROR;
     }
     if (!strcmp(line, "SIGNAL") || !strncmp(line, "SIGNAL ", 7))
         return handle_signal_cmd(fd, g, line + (line[6] ? 7 : 6));
@@ -1825,35 +1951,173 @@ static int handle_command(int fd, struct graph *g, char *line)
            SOCKET_CONTINUE : SOCKET_ERROR;
 }
 
-int socket_handle_client(int fd, struct graph *g)
+static int64_t monotonic_ms(void)
 {
-    size_t capacity = 256;
-    char *line = malloc(capacity);
-    if (!line) {
-        wait_reply(fd, "out of memory");
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
+        return -1;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Called before epoll_wait, when no batch holds pointers to clients. */
+int socket_client_timeout(void)
+{
+    int64_t now = monotonic_ms();
+    int timeout = -1;
+    for (struct listener *l = clients, *next; l; l = next) {
+        next = l->next;
+        struct pending_client *c = (struct pending_client *)l;
+        int64_t left = c->deadline - now;
+        if (now < 0 || left <= 0) {
+            client_free(c, true);
+            continue;
+        }
+        if (timeout < 0 || left < timeout)
+            timeout = (int)left;
+    }
+    return timeout;
+}
+
+static bool client_arm(struct pending_client *c, int op)
+{
+    struct epoll_event event = {
+        .events = c->out_len ? EPOLLOUT : EPOLLIN,
+        .data.ptr = &c->listener,
+    };
+    return epoll_ctl(listener_epfd, op, c->listener.fd, &event) == 0;
+}
+
+/* Takes ownership even on rejection. */
+void socket_client_open(int fd)
+{
+    if (client_count >= SOCKET_MAX_PENDING_CLIENTS) {
+        wait_reply(fd, "too many pending clients");
+        close(fd);
+        return;
+    }
+    struct pending_client *c = calloc(1, sizeof(*c));
+    int64_t now = monotonic_ms();
+    if (!c || now < 0) {
+        free(c);
+        close(fd);
+        return;
+    }
+    c->listener.fd = fd;
+    c->listener.pending = true;
+    c->deadline = now + SOCKET_COMMAND_TIMEOUT_MS;
+    if (!client_arm(c, EPOLL_CTL_ADD)) {
+        free(c);
+        close(fd);
+        return;
+    }
+    c->listener.next = clients;
+    c->listener.prev = &clients;
+    if (clients)
+        clients->prev = &c->listener.next;
+    clients = &c->listener;
+    client_count++;
+}
+
+static void command_error(int fd, int rc)
+{
+    if (rc != -ENODATA)
+        wait_reply(fd, rc == -E2BIG ? "command too long" :
+                       rc == -ENOMEM ? "out of memory" : "invalid request");
+}
+
+/* One ready pending client, with a bounded read/flush per dispatch.
+ * Transfer fd ownership to WAIT/WATCH only after removing its registration. */
+int socket_client_event(void *ptr, struct graph *g, uint32_t events)
+{
+    struct pending_client *c = ptr;
+    int fd = c->listener.fd;
+    if (events & (EPOLLERR | EPOLLHUP)) {
+        client_free(c, true);
         return SOCKET_CLOSE;
     }
+    if (c->out_len) {
+        size_t left = c->out_len - c->out_off;
+        if (left > 65536)
+            left = 65536;
+        ssize_t n = send(fd, c->out + c->out_off, left,
+                         MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+                return SOCKET_KEEP;
+            client_free(c, true);
+            return SOCKET_CLOSE;
+        }
+        c->out_off += (size_t)n;
+        if (c->out_off < c->out_len)
+            return SOCKET_KEEP;
+        client_release_output(c);
+        if (c->close_after_write || !client_arm(c, EPOLL_CTL_MOD)) {
+            client_free(c, true);
+            return SOCKET_CLOSE;
+        }
+        return SOCKET_KEEP;
+    }
+    int rc = read_command(c);
+    if (!rc)
+        return SOCKET_KEEP;
+    if (rc < 0) {
+        command_error(fd, rc);
+        client_free(c, true);
+        return SOCKET_CLOSE;
+    }
+    if (epoll_ctl(listener_epfd, EPOLL_CTL_DEL, fd, NULL) < 0) {
+        client_free(c, true);
+        return SOCKET_CLOSE;
+    }
+    /* A WATCH snapshot and subsequent events never queue. WAIT replies
+     * are already atomic best-effort sends; only other replies use EPOLLOUT. */
+    if (strncmp(c->line, "SUBSCRIBE", 9))
+        reply_client = c;
+    int result = handle_command(fd, g, c->line);
+    reply_client = NULL;
+    c->len = 0;
+    if (result == SOCKET_KEEP) {
+        client_free(c, false);
+        return result;
+    }
 
+    int64_t now = monotonic_ms();
+    c->deadline = now + SOCKET_COMMAND_TIMEOUT_MS;
+    if (now >= 0 && !c->output_failed && result != SOCKET_ERROR &&
+        (result == SOCKET_CONTINUE || c->out_len)) {
+        c->close_after_write = result != SOCKET_CONTINUE;
+        if (client_arm(c, EPOLL_CTL_ADD))
+            return result == SOCKET_CONTINUE ? SOCKET_KEEP : result;
+    }
+    client_free(c, true);
+    return result == SOCKET_CONTINUE ? SOCKET_CLOSE : result;
+}
+
+/* Synchronous unit-test entry point for complete, half-closed socketpair
+ * requests. Production uses socket_client_open/event exclusively. */
+int socket_handle_client(int fd, struct graph *g)
+{
+    struct pending_client c = { .listener.fd = fd };
     int result;
-    for (;;) {
-        int rc = read_line(fd, &line, &capacity);
+    do {
+        int rc = read_command(&c);
         if (rc <= 0) {
-            if (rc < 0 && rc != -EINTR)
-                wait_reply(fd, rc == -E2BIG ? "command too long" :
-                           rc == -ENOMEM ? "out of memory" : "invalid request");
+            if (rc < 0)
+                command_error(fd, rc);
             result = SOCKET_CLOSE;
             break;
         }
-        result = handle_command(fd, g, line);
-        if (result != SOCKET_CONTINUE)
-            break;
-    }
-    free(line);
+        result = handle_command(fd, g, c.line);
+        c.len = 0;
+    } while (result == SOCKET_CONTINUE);
+    free(c.line);
     return result;
 }
 
 void socket_close(int fd, const char *path)
 {
+    while (clients)
+        socket_listener_reap(clients);
     while (waiters)
         socket_listener_reap(waiters);
     while (subscribers)

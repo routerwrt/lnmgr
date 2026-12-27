@@ -45,12 +45,12 @@ static int vrf_validate(struct graph *g, struct node *n,
            0 : FAIL_TOPOLOGY;
 }
 
-void feature_vrf_save(struct node *n, int fd)
+void feature_vrf_save(struct node *n, FILE *out)
 {
     const struct feat_vrf *f =
         (const struct feat_vrf *)node_feature_find(n, FEAT_VRF);
     if (f)
-        dprintf(fd, ", \"vrf\": { \"table\": %" PRIu32 " }", f->table);
+        fprintf(out, ", \"vrf\": { \"table\": %" PRIu32 " }", f->table);
 }
 
 const struct node_feature_ops feature_vrf_ops = {

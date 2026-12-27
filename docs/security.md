@@ -18,7 +18,11 @@ Do not place authentication credentials or other secrets in this graph.
 A user with socket access can retain WAIT/WATCH listeners up to the shared
 limit (32 by default). This bounds those listener allocations; it does not
 guarantee protection from denial of service or malicious local clients.
-The protocol accepts request lines synchronously; do not expose it to
+Incomplete command connections have a separate bounded budget and deadline;
+ordinary replies have bounded, on-demand output queues. A slow WATCH
+consumer is disconnected instead of blocking the event loop. These
+measures do not isolate expensive graph or kernel operations or guarantee
+service when all client slots are occupied. Do not expose the protocol to
 untrusted clients or forward it over a network without appropriate isolation.
 
 For multi-user hosts with untrusted accounts, arrange isolation or access

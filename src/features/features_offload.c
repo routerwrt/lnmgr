@@ -54,20 +54,20 @@ const struct node_feature_ops feature_offload_ops = {
     .parse = offload_parse, .validate = offload_validate,
 };
 
-void feature_offload_save(struct node *n, int fd)
+void feature_offload_save(struct node *n, FILE *out)
 {
     const struct feat_offload *f =
         (const struct feat_offload *)node_feature_find(n, FEAT_OFFLOAD);
     if (!f)
         return;
-    dprintf(fd, ", \"offload\": {");
+    fprintf(out, ", \"offload\": {");
     bool first = true;
     for (unsigned int k = 0; k < OFF_COUNT; k++) {
         if (!(f->attrs.fields & OFF_BIT(k)))
             continue;
-        dprintf(fd, "%s \"%s\": %s", first ? "" : ",", offload_names[k],
+        fprintf(out, "%s \"%s\": %s", first ? "" : ",", offload_names[k],
                 f->attrs.enabled & OFF_BIT(k) ? "true" : "false");
         first = false;
     }
-    dprintf(fd, " }");
+    fprintf(out, " }");
 }

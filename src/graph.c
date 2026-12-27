@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <errno.h>
+#include <unistd.h>
 
 #include "graph.h"
 #include "actions/actions.h"
@@ -1108,21 +1109,21 @@ static int node_cmp_id(const void *a, const void *b)
     return strcmp(na->id, nb->id);
 }
 
-static void save_vlans(int fd, const struct l2_vlan *v)
+static void save_vlans(FILE *out, const struct l2_vlan *v)
 {
-    dprintf(fd, "[");
+    fprintf(out, "[");
     for (; v; v = v->next) {
-        dprintf(fd, "{ \"vid\": %u", v->vid);
+        fprintf(out, "{ \"vid\": %u", v->vid);
         if (v->pvid)
-            dprintf(fd, ", \"pvid\": true");
+            fprintf(out, ", \"pvid\": true");
         if (v->untagged)
-            dprintf(fd, ", \"untagged\": true");
-        dprintf(fd, " }%s", v->next ? "," : "");
+            fprintf(out, ", \"untagged\": true");
+        fprintf(out, " }%s", v->next ? "," : "");
     }
-    dprintf(fd, "]");
+    fprintf(out, "]");
 }
 
-int graph_save_json(struct graph *g, int fd)
+int graph_save_stream(struct graph *g, FILE *out)
 {
     size_t count = 0;
     for (struct node *n = g->nodes; n; n = n->next)
@@ -1138,17 +1139,17 @@ int graph_save_json(struct graph *g, int fd)
 
     qsort(arr, count, sizeof(*arr), node_cmp_id);
 
-    dprintf(fd, "{ \"version\": 1, \"nodes\": [");
+    fprintf(out, "{ \"version\": 1, \"nodes\": [");
 
     bool first = true;
     for (i = 0; i < count; i++) {
         struct node *n = arr[i];
 
         if (!first)
-            dprintf(fd, ",");
+            fprintf(out, ",");
         first = false;
 
-        dprintf(fd,
+        fprintf(out,
             "{ \"id\": \"%s\", \"type\": \"%s\", "
             "\"enabled\": %s, \"auto\": %s",
             n->id,
@@ -1157,43 +1158,43 @@ int graph_save_json(struct graph *g, int fd)
             n->auto_up ? "true" : "false");
 
         if (n->topo.master)
-            dprintf(fd, ", \"master\": \"%s\"", n->topo.master->id);
+            fprintf(out, ", \"master\": \"%s\"", n->topo.master->id);
         if (n->topo.parent && !feature_tunnel_kind(n->kind) && n->kind != KIND_LINK_XFRM && !feature_overlay_kind(n->kind))
-            dprintf(fd, ", \"parent\": \"%s\"", n->topo.parent->id);
+            fprintf(out, ", \"parent\": \"%s\"", n->topo.parent->id);
         if (n->kind == KIND_LINK_VLAN)
-            dprintf(fd, ", \"vid\": %u", n->topo.vid);
+            fprintf(out, ", \"vid\": %u", n->topo.vid);
 
         const struct feat_peer *peer =
             (const struct feat_peer *)node_feature_find(n, FEAT_PEER);
         if (peer)
-            dprintf(fd, ", \"peer\": \"%s\"", peer->name);
+            fprintf(out, ", \"peer\": \"%s\"", peer->name);
 
         if (n->topo.is_bridge && n->topo.vlan_filtering) {
-            dprintf(fd, ", \"bridge\": { \"vlan_filtering\": true, \"vlans\": ");
-            save_vlans(fd, n->topo.vlans);
-            dprintf(fd, " }");
+            fprintf(out, ", \"bridge\": { \"vlan_filtering\": true, \"vlans\": ");
+            save_vlans(out, n->topo.vlans);
+            fprintf(out, " }");
         } else if (n->topo.is_bridge_port && n->topo.vlans) {
-            dprintf(fd, ", \"bridge-port\": { \"vlans\": ");
-            save_vlans(fd, n->topo.vlans);
-            dprintf(fd, " }");
+            fprintf(out, ", \"bridge-port\": { \"vlans\": ");
+            save_vlans(out, n->topo.vlans);
+            fprintf(out, " }");
         }
 
-        feature_bond_save(n, fd);
-        feature_vrf_save(n, fd);
-        feature_tunnel_save(n, fd);
-        feature_tuntap_save(n, fd);
-        feature_ovpn_save(n, fd);
-        feature_xfrm_save(n, fd);
-        feature_overlay_save(n, fd);
-        feature_macipvlan_save(n, fd);
-        feature_link_attrs_save(n, fd);
-        feature_offload_save(n, fd);
-        feature_can_save(n, fd);
+        feature_bond_save(n, out);
+        feature_vrf_save(n, out);
+        feature_tunnel_save(n, out);
+        feature_tuntap_save(n, out);
+        feature_ovpn_save(n, out);
+        feature_xfrm_save(n, out);
+        feature_overlay_save(n, out);
+        feature_macipvlan_save(n, out);
+        feature_link_attrs_save(n, out);
+        feature_offload_save(n, out);
+        feature_can_save(n, out);
 
         const struct feat_addresses *addresses =
             (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);
         if (addresses) {
-            dprintf(fd, ", \"addresses\": [");
+            fprintf(out, ", \"addresses\": [");
             for (unsigned int j = 0; j < addresses->count; j++) {
                 char text[IP_ADDRESS_TEXT_SIZE];
                 if (ip_address_format(&addresses->addresses[j], text,
@@ -1201,15 +1202,15 @@ int graph_save_json(struct graph *g, int fd)
                     free(arr);
                     return -1;
                 }
-                dprintf(fd, "%s\"%s\"", j ? "," : "", text);
+                fprintf(out, "%s\"%s\"", j ? "," : "", text);
             }
-            dprintf(fd, "]");
+            fprintf(out, "]");
         }
 
         const struct feat_routes *routes =
             (const struct feat_routes *)node_feature_find(n, FEAT_ROUTES);
         if (routes) {
-            dprintf(fd, ", \"routes\": [");
+            fprintf(out, ", \"routes\": [");
             for (unsigned int j = 0; j < routes->count; j++) {
                 char text[IP_ROUTE_JSON_SIZE];
                 if (ip_route_format_json(&routes->routes[j], text,
@@ -1217,41 +1218,64 @@ int graph_save_json(struct graph *g, int fd)
                     free(arr);
                     return -1;
                 }
-                dprintf(fd, "%s%s", j ? "," : "", text);
+                fprintf(out, "%s%s", j ? "," : "", text);
             }
-            dprintf(fd, "]");
+            fprintf(out, "]");
         }
 
         /* signals */
-        dprintf(fd, ", \"signals\": [");
+        fprintf(out, ", \"signals\": [");
         bool sfirst = true;
         for (struct signal *s = n->signals; s; s = s->next) {
             if (!s->configured)
                 continue;
             if (!sfirst)
-                dprintf(fd, ",");
+                fprintf(out, ",");
             sfirst = false;
-            dprintf(fd, "\"%s\"", s->name);
+            fprintf(out, "\"%s\"", s->name);
         }
-        dprintf(fd, "]");
+        fprintf(out, "]");
 
         /* requires */
-        dprintf(fd, ", \"requires\": [");
+        fprintf(out, ", \"requires\": [");
         bool rfirst = true;
         for (struct require *r = n->requires; r; r = r->next) {
             if (!rfirst)
-                dprintf(fd, ",");
+                fprintf(out, ",");
             rfirst = false;
-            dprintf(fd, "\"%s\"", r->node->id);
+            fprintf(out, "\"%s\"", r->node->id);
         }
-        dprintf(fd, "]");
+        fprintf(out, "]");
 
-        dprintf(fd, " }");
+        fprintf(out, " }");
+        if (ferror(out)) {
+            free(arr);
+            return -1;
+        }
     }
 
-    dprintf(fd, "] }\n");
     free(arr);
-    return 0;
+    /* Never terminate an already failed frame. */
+    if (ferror(out) || fprintf(out, "] }\n") < 0 || fflush(out) == EOF)
+        return -1;
+    return ferror(out) ? -1 : 0;
+}
+
+/* Used by standalone callers and tests; preserve ownership of fd. */
+int graph_save_json(struct graph *g, int fd)
+{
+    int copy = dup(fd);
+    if (copy < 0)
+        return -1;
+    FILE *out = fdopen(copy, "w");
+    if (!out) {
+        close(copy);
+        return -1;
+    }
+    int ret = graph_save_stream(g, out);
+    if (fclose(out) == EOF)
+        ret = -1;
+    return ret;
 }
 
 static int graph_build_node_topology(struct node *n)

@@ -1,4 +1,5 @@
 #pragma once
+#include <stdio.h>
 
 #include "features/features.h"
 #include "kernel/kernel_ethtool.h"
@@ -9,4 +10,4 @@ struct feat_offload {
 };
 
 extern const struct node_feature_ops feature_offload_ops;
-void feature_offload_save(struct node *n, int fd);
+void feature_offload_save(struct node *n, FILE *out);

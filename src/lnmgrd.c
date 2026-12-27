@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /*
  * lnmgrd — Link Manager Daemon
  *
@@ -252,7 +253,8 @@ int main(int argc, char **argv)
     int exit_status = 0;
     while (running) {
         int count = epoll_wait(epfd, events,
-                               sizeof(events) / sizeof(events[0]), -1);
+                               sizeof(events) / sizeof(events[0]),
+                               socket_client_timeout());
         if (count < 0) {
             if (errno == EINTR)
                 continue;
@@ -263,6 +265,9 @@ int main(int argc, char **argv)
 
         uint32_t sig_events = 0, nl_events = 0, wifi_events = 0,
                  ctl_events = 0, ethtool_events = 0;
+
+        struct epoll_event pending[32];
+        int pending_count = 0;
 
         /* Reap disconnected listeners first, while every returned pointer
          * is still valid. Notifications can free other listeners; accepting
@@ -281,6 +286,8 @@ int main(int argc, char **argv)
                 ethtool_events |= mask;
             else if (tag == &ctl_fd)
                 ctl_events |= mask;
+            else if (socket_is_pending(tag))
+                pending[pending_count++] = events[i];
             else if (mask & (EPOLLERR | EPOLLHUP))
                 socket_listener_reap(tag);
         }
@@ -354,25 +361,12 @@ int main(int argc, char **argv)
             changed = nl_activity = false;
         }
 
-        /* ---------- control socket ---------- */
-        if (ctl_events & EPOLLIN) {
-            int cfd = accept(ctl_fd, NULL, NULL);
-
-            if (cfd < 0) {
-                if (errno == EINTR)
-                    continue;   /* retry event loop */
-
-                perror("accept");
-                continue;       /* do NOT exit daemon */
-            }
-
-            DPRINTF("cfd accept: %d\n", cfd);
-
-            int r = socket_handle_client(cfd, g);
-
+        /* ---------- pending control requests ---------- */
+        for (int i = 0; i < pending_count; i++) {
+            int r = socket_client_event(pending[i].data.ptr, g, pending[i].events);
             if (r == SOCKET_ADDED || r == SOCKET_REPLACED) {
-                /* Refresh the current device facts before evaluating
-                 * newly added or explicitly replaced intent. */
+                /* Preserve one mutation's observation/evaluation boundary
+                 * before handling another command from the same batch. */
                 signal_netlink_sync(g);
                 if (wifi_fd >= 0)
                     signal_nl80211_sync(g);
@@ -382,13 +376,23 @@ int main(int argc, char **argv)
             } else if (r == SOCKET_MUTATE) {
                 changed = true;
             }
-
-            if (r != SOCKET_KEEP) /* close one-shot client */
-                close(cfd);
-
-            DPRINTF("CDF Socket done\n");
+            if (changed) {
+                if (config_valid)
+                    graph_evaluate(g);
+                socket_notify_subscribers(g, true);
+                changed = false;
+            }
         }
- 
+
+        /* Accept one connection per batch; read it on its own epoll event. */
+        if (ctl_events & EPOLLIN) {
+            int cfd = accept4(ctl_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (cfd >= 0)
+                socket_client_open(cfd);
+            else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
+                perror("accept");
+        }
+
         if (ctl_events & (EPOLLERR | EPOLLHUP)) {
             fprintf(stderr, "control socket error\n");
             exit_status = 1;

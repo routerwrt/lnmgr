@@ -187,24 +187,24 @@ int feature_macipvlan_validate_node(struct graph *g, struct node *n)
     return 0;
 }
 
-void feature_macipvlan_save(struct node *n, int fd)
+void feature_macipvlan_save(struct node *n, FILE *out)
 {
     bool ipvlan = n->kind == KIND_LINK_IPVLAN;
     const struct feat_macipvlan *f = (const struct feat_macipvlan *)
         node_feature_find(n, ipvlan ? FEAT_IPVLAN : FEAT_MACVLAN);
     if (!f)
         return;
-    dprintf(fd, ", \"%s\": {", ipvlan ? "ipvlan" : "macvlan");
+    fprintf(out, ", \"%s\": {", ipvlan ? "ipvlan" : "macvlan");
     if (f->attrs.mode_set)
-        dprintf(fd, " \"mode\": \"%s\"", macipvlan_mode_name(ipvlan, f->attrs.mode));
+        fprintf(out, " \"mode\": \"%s\"", macipvlan_mode_name(ipvlan, f->attrs.mode));
     if (f->attrs.flags_set) {
         if (f->attrs.mode_set)
-            dprintf(fd, ",");
+            fprintf(out, ",");
         if (ipvlan)
-            dprintf(fd, " \"flag\": \"%s\"",
+            fprintf(out, " \"flag\": \"%s\"",
                     ipvlan_flag_name(f->attrs.flags));
         else
-            dprintf(fd, " \"nopromisc\": %s", f->attrs.flags ? "true" : "false");
+            fprintf(out, " \"nopromisc\": %s", f->attrs.flags ? "true" : "false");
     }
-    dprintf(fd, " }");
+    fprintf(out, " }");
 }

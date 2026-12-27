@@ -696,7 +696,7 @@ static void test_bond_observation(void)
     fd = request(g, "STATUS\n", SOCKET_CLOSE);
     expect_line_contains(fd, "\"ad_num_ports\": 1");
     close(fd);
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"bond\": { \"mode\": \"active-backup\", \"miimon\": 200 }", "ad_num_ports");
     close(fd);
 
@@ -811,10 +811,10 @@ static void test_macipvlan_observation(void)
     fd = request(g, "STATUS\n", SOCKET_CLOSE);
     expect_line_contains(fd, "\"mode\": \"l3s\", \"flag\": \"vepa\"");
     close(fd);
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"macvlan\": { \"mode\": \"bridge\" }", "parent_ifindex");
     close(fd);
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"ipvlan\": { \"mode\": \"l2\", \"flag\": \"bridge\" }", "l3s");
     close(fd);
 
@@ -1009,7 +1009,7 @@ static void test_tunnel_observation(void)
     assert(observe_tunnel(g, "gre0", 10, "gre", &t, true, false));
     socket_notify_subscribers(g, true);
     expect_line_contains(w[0], "\"remote\": \"192.0.2.30\", \"dev_ifindex\": null, \"ttl\": 32");
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"tunnel\": { \"remote\": \"192.0.2.20\", \"ttl\": 64, \"key\": 100 }", "192.0.2.30");
     close(fd);
 
@@ -1136,7 +1136,7 @@ static void test_tunnel6_observation(void)
     socket_notify_subscribers(g, true);
     expect_line_contains(w[1], "\"dev_ifindex\": null, \"hoplimit\": 32");
 
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"remote\": \"fd00:60::20\", \"key\": 100, \"hoplimit\": 64, \"tclass\": 46, \"flowlabel\": 74565, \"encaplimit\": 4", "fd00:60::30");
     close(fd);
 
@@ -1289,10 +1289,10 @@ static void test_ipsec_observation(void)
     int fd = request(g, "STATUS x0\n", SOCKET_CLOSE);
     expect_line_contains(fd, "\"if_id\": 301");
     close(fd);
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"xfrm\": { \"if_id\": 300 }", "\"if_id\": 301");
     close(fd);
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"fwmark\": 42", "\"fwmark\": 99");
     close(fd);
     signal_netlink_invalidate(g);
@@ -1496,7 +1496,7 @@ static void test_overlay_observation(void)
     assert(observe_overlay(g, "vx4", 70, true, &a, true, false, false, true));
     socket_notify_subscribers(g, true);
     expect_line_contains(w[0], "\"dev_ifindex\": null");
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"vxlan\": { \"id\": 1000, \"remote\": \"192.0.2.20\", \"ttl\": 64, \"learning\": true }", "192.0.2.30");
     close(fd);
 
@@ -1630,7 +1630,7 @@ static void test_tuntap_observation(void)
     assert(!observe_tuntap(g, "tt0", 40, up, &o, true));
     socket_notify_subscribers(g, true);
     expect_pending(w);
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"tuntap\": { \"user\": 1000, \"pi\": false, \"multi_queue\": true }",
                          "\"numqueues\"");
     close(fd);
@@ -1728,7 +1728,7 @@ static void test_ovpn_observation(void)
     assert(!observe_ovpn(g, "ov0", 40, "ovpn", 2, false));
     socket_notify_subscribers(g, true);
     expect_pending(w);
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"ovpn\": { \"mode\": \"mp\" }", "\"mode\": \"p2p\"");
     close(fd);
 
@@ -1912,7 +1912,7 @@ static void test_can_observation(void)
     expect_line_contains(w, "\"loopback\": false, \"listen-only\": false, \"triple-sampling\": false, "
         "\"one-shot\": false, \"berr-reporting\": false, \"fd\": false, "
         "\"fd-non-iso\": false, \"presume-ack\": false, \"cc-len8-dlc\": false");
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"can\": { \"bitrate\": 250000, \"loopback\": false }", "\"berr-counter\"");
     close(fd);
 
@@ -1995,7 +1995,7 @@ static void test_offload_observation(void)
     assert(graph_observe_offload(n, OFF_BIT(OFF_GRO), 0));
     socket_notify_subscribers(g, true);
     expect_line_contains(w, "\"gro\": false, \"gso\": null");
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"offload\": { \"gro\": false }", "\"gso\"");
     close(fd);
     assert(observe_link(g, "test0", 10, 0, 0, AF_UNSPEC, RTM_DELLINK));
@@ -2058,7 +2058,7 @@ static void test_link_attribute_observation(void)
     expect_line_contains(fd, expected);
     close(fd);
     reap_disconnected();
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(fd, "\"mtu\": 1400, \"address\": \"02:00:00:00:00:10\", \"alias\": \"Configured\"",
                          "Manual");
     close(fd);
@@ -2218,7 +2218,7 @@ static void test_address_observation(void)
     /* Observed signals cannot be injected and never leak into SAVE. */
     assert(!graph_set_signal(g, "wan", "ipv4", true));
     assert(graph_add_signal(g, "wan", "ipv6") < 0);
-    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    fd = request(g, "SAVE\n", SOCKET_CLOSE);
     char saved[1024] = {0};
     ssize_t len = read(fd, saved, sizeof(saved) - 1);
     assert(len > 0 && !strstr(saved, "addresses") && !strstr(saved, "ipv4") &&
@@ -2322,10 +2322,10 @@ static void test_external_netdevs(void)
 
     /* A legacy name is still accepted; SAVE uses the canonical name. */
     assert(node_kind_lookup_name("link") == node_kind_lookup_name("netdev"));
-    int save = request(g, "SAVE\n", SOCKET_MUTATE);
+    int save = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_contains(save, "\"type\": \"netdev\"");
     close(save);
-    save = request(g, "SAVE\n", SOCKET_MUTATE);
+    save = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_contains(save, "\"type\": \"ppp\"");
     close(save);
 
@@ -2525,7 +2525,7 @@ static void test_route_observation(void)
     /* Passive observation never mutates intent or permits spoofing signals. */
     assert(!graph_set_signal(g, "wan", "default4", true));
     assert(graph_add_signal(g, "wan", "default6") < 0);
-    int fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    int fd = request(g, "SAVE\n", SOCKET_CLOSE);
     char saved[1024] = {0};
     assert(read(fd, saved, sizeof(saved) - 1) > 0);
     assert(!strstr(saved, "routes") && !strstr(saved, "default4") && !strstr(saved, "fe80"));
@@ -2642,7 +2642,7 @@ static void test_vrf_observation(void)
     assert(!leaf->vrf_context_unknown);
 
     /* SAVE records configuration only, even after manual moves. */
-    status = request(g, "SAVE\n", SOCKET_MUTATE);
+    status = request(g, "SAVE\n", SOCKET_CLOSE);
     char saved[2048] = {0};
     assert(read(status, saved, sizeof(saved) - 1) > 0);
     assert(strstr(saved, "\"master\": \"blue\"") && strstr(saved, "\"table\": 1000"));
@@ -2677,7 +2677,7 @@ static void test_signal_intent(void)
     expect_line_contains(watch, "\"gateway_reachable\": false");
     assert(wan->state == NODE_ACTIVE);
     expect_pending(waiting);
-    int save = request(g, "SAVE\n", SOCKET_MUTATE);
+    int save = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(save, "\"signals\": []", "gateway_reachable");
     close(save);
 
@@ -2689,7 +2689,7 @@ static void test_signal_intent(void)
     socket_notify_subscribers(g, true);
     assert(wan->state == NODE_WAITING);
     expect_line_contains(watch, "\"gateway_reachable\": false");
-    save = request(g, "SAVE\n", SOCKET_MUTATE);
+    save = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(save, "\"signals\": [\"gateway_reachable\"]", "\"carrier\"");
     close(save);
 
@@ -2718,7 +2718,7 @@ static void test_signal_intent(void)
     socket_notify_subscribers(g, true);
     assert(wan->state == NODE_WAITING);
     expect_line_contains(watch, "\"carrier\": false");
-    save = request(g, "SAVE\n", SOCKET_MUTATE);
+    save = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(save, "\"signals\": []", "\"carrier\"");
     close(save);
     close(watch);
@@ -2733,7 +2733,7 @@ static void test_signal_intent(void)
     struct node *wlan = graph_find_node(g, "wlan0");
     assert(wlan && wlan->signals && !strcmp(wlan->signals->name, "ap_mode") &&
            wlan->signals->required && !wlan->signals->configured);
-    save = request(g, "SAVE\n", SOCKET_MUTATE);
+    save = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(save, "\"signals\": []", "\"ap_mode\"");
     close(save);
     graph_destroy(g);
@@ -2767,7 +2767,7 @@ static void test_signal_protocol(void)
     int status = request(g, "STATUS wan\n", SOCKET_CLOSE);
     expect_line_filtered(status, "\"carrier\": true", "gateway_reachable");
     close(status);
-    int save = request(g, "SAVE\n", SOCKET_MUTATE);
+    int save = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_filtered(save, "\"signals\": []", "gateway_reachable");
     close(save);
     expect(request(g, "WAIT wan carrier\n", SOCKET_CLOSE), ok);
@@ -2849,7 +2849,7 @@ static void test_signal_protocol(void)
            "{ \"type\": \"signal\", \"node\": \"wan\", \"signal\": \"gateway_reachable\", \"value\": null, \"changed\": true }\n");
     expect_line_contains(watch, "\"gateway_reachable\": null");
     assert(wan->state == NODE_WAITING);
-    save = request(g, "SAVE\n", SOCKET_MUTATE);
+    save = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_contains(save, "\"signals\": [\"gateway_reachable\"]");
     close(save);
     status = request(g, "STATUS wan\n", SOCKET_CLOSE);
@@ -3001,7 +3001,7 @@ static void test_runtime_nodes(void)
     expect_line_contains(watch, "\"change\": \"add\", \"id\": \"br-test.100\"");
     expect(request(g, "DELETE br-test\n", SOCKET_CLOSE),
            "{ \"error\": \"node is referenced\" }\n");
-    int intent = request(g, "SAVE\n", SOCKET_MUTATE);
+    int intent = request(g, "SAVE\n", SOCKET_CLOSE);
     expect_line_contains(intent, "\"addresses\": [\"192.0.2.100/24\",\"fd00:100::1/64\"]");
     close(intent);
     expect(request(g, "DELETE br-test.100\n", SOCKET_CLOSE), LNMGR_DELETE_OK);
@@ -3032,7 +3032,7 @@ static void test_runtime_nodes(void)
     assert(port->kernel_master_ifindex == 10 && action_calls == previous_calls);
     expect(request(g, "DELETE port\n", SOCKET_CLOSE), LNMGR_DELETE_OK);
     expect_line_contains(watch, "\"change\": \"delete\", \"id\": \"port\"");
-    int saved = request(g, "SAVE\n", SOCKET_MUTATE);
+    int saved = request(g, "SAVE\n", SOCKET_CLOSE);
     char buf[1024];
     ssize_t len = read(saved, buf, sizeof(buf)-1);
     assert(len > 0);
@@ -3129,7 +3129,7 @@ static void test_runtime_replace(void)
 
     /* A removed custom requirement remains observable if it had a value;
      * an unobserved, omitted requirement disappears. SAVE contains intent. */
-    int saved = request(g, "SAVE\n", SOCKET_MUTATE);
+    int saved = request(g, "SAVE\n", SOCKET_CLOSE);
     char buf[1024];
     ssize_t len = read(saved, buf, sizeof(buf)-1);
     assert(len > 0);
@@ -3388,6 +3388,175 @@ static void test_selective_watch(void)
     puts("selective watch: OK");
 }
 
+static int pending_pair(int sndbuf)
+{
+    int fd[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    if (sndbuf)
+        assert(setsockopt(fd[1], SOL_SOCKET, SO_SNDBUF,
+                          &sndbuf, sizeof(sndbuf)) == 0);
+    socket_client_open(fd[1]);
+    return fd[0];
+}
+
+static void dispatch_client(struct graph *g)
+{
+    struct epoll_event event;
+    assert(epoll_wait(epfd, &event, 1, 1000) == 1);
+    assert(socket_is_pending(event.data.ptr));
+    socket_client_event(event.data.ptr, g, event.events);
+}
+
+static void test_control_stream(void)
+{
+    struct graph *g = graph_create();
+    assert(g);
+    struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
+    assert(wan);
+    wan->enabled = true;
+    int slow = pending_pair(0);
+    assert(write(slow, "HEL", 3) == 3);
+    dispatch_client(g);
+    expect_pending(slow);
+
+    int fast = pending_pair(0);
+    assert(write(fast, "HELLO\nSTATUS wan\n", 17) == 17);
+    dispatch_client(g);
+    expect_line_contains(fast, "\"type\": \"hello\"");
+    dispatch_client(g);
+    expect_line_contains(fast, "\"type\": \"status\"");
+    close(fast);
+    dispatch_client(g);
+
+    assert(write(slow, "LO\n", 3) == 3);
+    dispatch_client(g);
+    expect_line_contains(slow, "\"type\": \"hello\"");
+    close(slow);
+    dispatch_client(g);
+
+    /* WATCH still disconnects rather than retaining an event backlog. */
+    slow = pending_pair(32768);
+    assert(write(slow, "SUBSCRIBE wan\n", 14) == 14);
+    dispatch_client(g);
+    expect_line_contains(slow, "\"type\": \"snapshot\"");
+    fast = pending_pair(0);
+    assert(write(fast, "SUBSCRIBE wan\n", 14) == 14);
+    dispatch_client(g);
+    expect_line_contains(fast, "\"type\": \"snapshot\"");
+    for (unsigned int i = 0; i < 128; i++) {
+        assert(graph_set_signal(g, "wan", "test_signal", (i % 2) != 0));
+        socket_notify_subscribers(g, true);
+        expect_line_contains(fast, "\"type\": \"event\"");
+    }
+    char discard[1024];
+    ssize_t drained;
+    do {
+        drained = recv(slow, discard, sizeof(discard), MSG_DONTWAIT);
+        assert(drained >= 0);
+    } while (drained);
+    close(slow);
+    close(fast);
+    assert(reap_disconnected() == 1);
+
+    /* A complete request without a newline must never become a command. */
+    fast = pending_pair(0);
+    assert(write(fast, "STATUS", 6) == 6);
+    assert(shutdown(fast, SHUT_WR) == 0);
+    dispatch_client(g);
+    expect(fast, "{ \"error\": \"invalid request\" }\n");
+
+    /* A stalled status/SAVE reader must not prevent another command.
+     * Drain the queued suffix in small reads and compare all bytes. */
+    for (unsigned int i = 0; i < 160; i++) {
+        char id[32];
+        snprintf(id, sizeof(id), "lm%03u", i);
+        assert(graph_add_node(g, id, KIND_LINK_ETHERNET));
+    }
+    FILE *expected = tmpfile();
+    assert(expected);
+    assert(graph_save_stream(g, expected) == 0);
+    long size = ftell(expected);
+    assert(size > 8192);
+    rewind(expected);
+    char *want = malloc((size_t)size);
+    char *got = malloc((size_t)size);
+    assert(want && got);
+    assert(fread(want, 1, (size_t)size, expected) == (size_t)size);
+    fclose(expected);
+
+    slow = pending_pair(4096);
+    assert(write(slow, "SAVE\n", 5) == 5);
+    dispatch_client(g);
+    fast = pending_pair(0);
+    assert(write(fast, "HELLO\n", 6) == 6);
+    dispatch_client(g);
+    expect_line_contains(fast, "\"type\": \"hello\"");
+    close(fast);
+    dispatch_client(g);
+    size_t off = 0;
+    for (;;) {
+        char buf[1024];
+        ssize_t n = recv(slow, buf, sizeof(buf), MSG_DONTWAIT);
+        if (!n)
+            break;
+        if (n < 0) {
+            assert(errno == EAGAIN || errno == EWOULDBLOCK);
+            dispatch_client(g);
+            continue;
+        }
+        assert(off + (size_t)n <= (size_t)size);
+        memcpy(got + off, buf, (size_t)n);
+        off += (size_t)n;
+    }
+    assert(off == (size_t)size && !memcmp(got, want, off));
+    close(slow);
+    free(want);
+    free(got);
+
+    /* The reply budget aborts oversized backlogs; no false final newline
+     * is sent. The same client slot and queue capacity are reusable. */
+    for (unsigned int i = 160; i < 4000; i++) {
+        char id[32];
+        snprintf(id, sizeof(id), "lm%04u", i);
+        assert(graph_add_node(g, id, KIND_LINK_ETHERNET));
+    }
+    slow = pending_pair(4096);
+    assert(write(slow, "SAVE\n", 5) == 5);
+    dispatch_client(g);
+    do {
+        drained = recv(slow, discard, sizeof(discard), MSG_DONTWAIT);
+        assert(drained >= 0);
+        if (drained)
+            assert(!memchr(discard, '\n', (size_t)drained));
+    } while (drained);
+    close(slow);
+
+    /* Pending request slots are distinct from WAIT/WATCH and expire. */
+    int stalled[SOCKET_MAX_PENDING_CLIENTS];
+    for (unsigned int i = 0; i < SOCKET_MAX_PENDING_CLIENTS; i++)
+        stalled[i] = pending_pair(0);
+    expect(pending_pair(0), "{ \"error\": \"too many pending clients\" }\n");
+    int wait = request(g, "WAIT wan never\n", SOCKET_KEEP);
+    expect_pending(wait);
+    assert(socket_client_timeout() >= 0);
+    sleep(SOCKET_COMMAND_TIMEOUT_MS / 1000 + 1);
+    assert(socket_client_timeout() == -1);
+    for (unsigned int i = 0; i < SOCKET_MAX_PENDING_CLIENTS; i++)
+        expect(stalled[i], "");
+    expect_pending(wait);
+    close(wait);
+    assert(reap_disconnected() == 1);
+
+    fast = pending_pair(0);
+    assert(write(fast, "HELLO\n", 6) == 6);
+    dispatch_client(g);
+    expect_line_contains(fast, "\"type\": \"hello\"");
+    close(fast);
+    dispatch_client(g);
+    graph_destroy(g);
+    puts("nonblocking control stream: OK");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -3566,6 +3735,7 @@ int main(void)
     test_runtime_replace();
     test_replace_topology();
     test_selective_watch();
+    test_control_stream();
     close(epfd);
     return 0;
 }

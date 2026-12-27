@@ -276,9 +276,30 @@ process open-file limit leaves room for the daemon's own descriptors
 and transient requests. The epoll event batch size is independent of
 the configured limit.
 
-The budget limits retained listeners, not all potential local denial
-of service: the control socket still uses synchronous command reads
-and filesystem permissions. Restrict its access to trusted clients.
+Ordinary control connections have a separate, fixed budget of 16 pending
+clients. Incomplete requests and stalled replies expire after five seconds
+(from acceptance or the last completed command). Partial input does not
+extend the deadline. The daemon uses nonblocking socket I/O and waits for
+read/write readiness in epoll; no periodic timer is needed when idle.
+Registered WAIT/WATCH listeners are not subject to this deadline.
+
+When a one-shot reply cannot be sent immediately, the unsent suffix is
+queued on demand (up to 256 KiB per client, 1 MiB of allocated reply
+buffers across pending clients). A reply exceeding available space is
+aborted by closing the connection, rather than blocking the daemon.
+WATCH snapshots and events remain best-effort: a subscriber that cannot
+accept output is disconnected, not given an unbounded event queue.
+
+The CLI assembles complete newline-delimited frames, preserving surplus
+bytes across HELLO and subsequent replies. It grows its buffer for large
+snapshots and exports. Truncated input is an error and is not printed as
+a complete JSON frame; a WATCH ending at a frame boundary after at least
+one response retains its normal EOF behavior. Consumers should reconnect
+and obtain a fresh snapshot after a disconnect.
+
+These bounds reduce socket backpressure risks, but do not guarantee
+protection against local denial of service. Restrict access to trusted
+clients.
 
 ---
 

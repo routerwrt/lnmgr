@@ -109,7 +109,7 @@ bool feature_link_attrs_present(struct node *n)
            node_feature_find(n, FEAT_ALIAS);
 }
 
-void feature_link_attrs_save(struct node *n, int fd)
+void feature_link_attrs_save(struct node *n, FILE *out)
 {
     const struct feat_mtu *mtu =
         (const struct feat_mtu *)node_feature_find(n, FEAT_MTU);
@@ -118,13 +118,13 @@ void feature_link_attrs_save(struct node *n, int fd)
     const struct feat_alias *alias =
         (const struct feat_alias *)node_feature_find(n, FEAT_ALIAS);
     if (mtu)
-        dprintf(fd, ", \"mtu\": %u", mtu->mtu);
+        fprintf(out, ", \"mtu\": %u", mtu->mtu);
     if (address) {
-        dprintf(fd, ", \"address\": \"");
+        fprintf(out, ", \"address\": \"");
         for (size_t i = 0; i < LINK_ADDRESS_SIZE; i++)
-            dprintf(fd, "%s%02x", i ? ":" : "", (unsigned int)address->address[i]);
-        dprintf(fd, "\"");
+            fprintf(out, "%s%02x", i ? ":" : "", (unsigned int)address->address[i]);
+        fprintf(out, "\"");
     }
     if (alias)
-        dprintf(fd, ", \"alias\": \"%s\"", alias->alias);
+        fprintf(out, ", \"alias\": \"%s\"", alias->alias);
 }

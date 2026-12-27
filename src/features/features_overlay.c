@@ -223,39 +223,39 @@ const struct node_feature_ops feature_geneve_ops = {
     .validate = validate, .resolve = resolve,
 };
 
-void feature_overlay_save(struct node *n, int fd)
+void feature_overlay_save(struct node *n, FILE *out)
 {
     const struct feat_overlay *f = feature_overlay_find(n);
     if (!f)
         return;
     const struct overlay_attrs *a = &f->attrs;
-    dprintf(fd, ", \"%s\": {", node_kind_lookup(n->kind)->name);
+    fprintf(out, ", \"%s\": {", node_kind_lookup(n->kind)->name);
     bool first = true;
     for (unsigned int k = 0; k < OV_COUNT; k++) {
         if (!(a->fields & OV_FIELD(k)))
             continue;
-        dprintf(fd, "%s \"%s\": ", first ? "" : ",", names[k]);
+        fprintf(out, "%s \"%s\": ", first ? "" : ",", names[k]);
         first = false;
         uint32_t v = a->value[k];
         switch (k) {
         case OV_REMOTE: case OV_GROUP: case OV_LOCAL: {
             char buf[INET6_ADDRSTRLEN];
-            dprintf(fd, "\"%s\"", inet_ntop(a->family,
+            fprintf(out, "\"%s\"", inet_ntop(a->family,
                     k == OV_LOCAL ? a->local : a->remote, buf, sizeof(buf)));
             break;
         }
-        case OV_DEV: dprintf(fd, "\"%s\"", f->dev); break;
-        case OV_SRCPORT: dprintf(fd, "[%u,%u]", (unsigned)a->srcport[0], (unsigned)a->srcport[1]); break;
-        case OV_DF: dprintf(fd, "\"%s\"", df_names[v]); break;
+        case OV_DEV: fprintf(out, "\"%s\"", f->dev); break;
+        case OV_SRCPORT: fprintf(out, "[%u,%u]", (unsigned)a->srcport[0], (unsigned)a->srcport[1]); break;
+        case OV_DF: fprintf(out, "\"%s\"", df_names[v]); break;
         case OV_CSUM: case OV_ZERO_TX: case OV_ZERO_RX: case OV_LEARNING:
-            dprintf(fd, "%s", v ? "true" : "false"); break;
+            fprintf(out, "%s", v ? "true" : "false"); break;
         default:
             if ((k == OV_TTL && v == OV_TTL_INHERIT) || (k == OV_TOS && v == 1))
-                dprintf(fd, "\"inherit\"");
+                fprintf(out, "\"inherit\"");
             else
-                dprintf(fd, "%u", v);
+                fprintf(out, "%u", v);
             break;
         }
     }
-    dprintf(fd, " }");
+    fprintf(out, " }");
 }

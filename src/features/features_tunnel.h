@@ -1,4 +1,5 @@
 #pragma once
+#include <stdio.h>
 
 #include <net/if.h>
 #include "features/features.h"
@@ -19,7 +20,7 @@ extern const struct node_feature_ops feature_tunnel_ops;
 bool feature_tunnel_kind(node_kind_t kind);
 bool feature_tunnel6_kind(node_kind_t kind);
 int feature_tunnel_validate_node(struct node *n);
-void feature_tunnel_save(struct node *n, int fd);
+void feature_tunnel_save(struct node *n, FILE *out);
 
 struct feat_xfrm {
     struct node_feature base;
@@ -30,4 +31,4 @@ struct feat_xfrm {
 };
 extern const struct node_feature_ops feature_xfrm_ops;
 bool feature_vti_kind(node_kind_t kind);
-void feature_xfrm_save(struct node *n, int fd);
+void feature_xfrm_save(struct node *n, FILE *out);

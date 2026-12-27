@@ -59,11 +59,11 @@ int feature_vpn_validate_node(struct node *n)
            !node_feature_find(n, FEAT_LINK_ADDRESS) ? 0 : -EINVAL;
 }
 
-void feature_ovpn_save(struct node *n, int fd)
+void feature_ovpn_save(struct node *n, FILE *out)
 {
     const struct feat_ovpn *f =
         (const struct feat_ovpn *)node_feature_find(n, FEAT_OVPN);
     if (f)
-        dprintf(fd, ", \"ovpn\": { \"mode\": \"%s\" }",
+        fprintf(out, ", \"ovpn\": { \"mode\": \"%s\" }",
                 f->mode == LNMGR_OVPN_MP ? "mp" : "p2p");
 }

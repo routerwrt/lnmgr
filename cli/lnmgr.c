@@ -35,7 +35,9 @@ static int connect_socket(void)
 static int write_all(int fd, const char *buf, size_t len)
 {
     while (len > 0) {
-        ssize_t n = write(fd, buf, len);
+        ssize_t n = send(fd, buf, len, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR)
+            continue;
         if (n <= 0)
             return -1;
         buf += n;
@@ -54,59 +56,130 @@ static int send_command(int fd, const char *cmd)
     return 0;
 }
 
-static void read_and_print_stream(int fd)
+/* Keep unread bytes across protocol frames. Grow only for a long JSON
+ * line: a graph snapshot or SAVE can be much larger than a command. */
+struct line_reader {
+    int fd;
+    char *buf;
+    size_t len, cap, consumed;
+};
+
+static ssize_t next_line(struct line_reader *r)
 {
-    char buf[4096];
-    ssize_t n;
-
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        fwrite(buf, 1, n, stdout);
-
-        /* optional: flush for interactive use */
-        fflush(stdout);
+    size_t scanned = 0;
+    if (r->consumed) {
+        r->len -= r->consumed;
+        memmove(r->buf, r->buf + r->consumed, r->len);
+        r->consumed = 0;
+    }
+    for (;;) {
+        char *nl = r->len > scanned ?
+                   memchr(r->buf + scanned, '\n', r->len - scanned) : NULL;
+        if (nl) {
+            r->consumed = (size_t)(nl - r->buf) + 1;
+            return (ssize_t)r->consumed;
+        }
+        scanned = r->len;
+        if (r->len == r->cap) {
+            if (r->cap > (size_t)SSIZE_MAX / 2) {
+                errno = EMSGSIZE;
+                return -1;
+            }
+            size_t cap = r->cap ? r->cap * 2 : 4096;
+            char *buf = realloc(r->buf, cap);
+            if (!buf)
+                return -1;
+            r->buf = buf;
+            r->cap = cap;
+        }
+        ssize_t n = read(r->fd, r->buf + r->len, r->cap - r->len);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return -1;
+        if (!n) {
+            if (!r->len)
+                return 0;
+            errno = EPROTO;
+            return -1;
+        }
+        r->len += (size_t)n;
     }
 }
 
-/* Read exactly one newline-terminated protocol message */
-static void read_one_message(int fd, bool print)
+static bool frame_is(const struct line_reader *r, const char *s)
 {
-    char buf[4096];
-    ssize_t n;
+    return s && strlen(s) == r->consumed &&
+           !memcmp(r->buf, s, r->consumed);
+}
 
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        if (print)
-            fwrite(buf, 1, n, stdout);
+static bool frame_has_error(const struct line_reader *r)
+{
+    /* The daemon's error response is a top-level object with error first. */
+    size_t i = 0;
+    while (i < r->consumed && isspace((unsigned char)r->buf[i]))
+        i++;
+    if (i == r->consumed || r->buf[i++] != '{')
+        return false;
+    while (i < r->consumed && isspace((unsigned char)r->buf[i]))
+        i++;
+    return r->consumed - i >= 7 && !memcmp(r->buf + i, "\"error\"", 7);
+}
 
-        if (buf[n - 1] == '\n')
-            break;
+static bool print_frame(const struct line_reader *r)
+{
+    if (fwrite(r->buf, 1, r->consumed, stdout) != r->consumed ||
+        fflush(stdout) == EOF) {
+        perror("lnmgr: stdout");
+        return false;
+    }
+    return true;
+}
+
+static int read_frames(struct line_reader *r, bool print, bool stream)
+{
+    bool seen = false;
+    for (;;) {
+        ssize_t n = next_line(r);
+        if (n <= 0) {
+            if (!n && stream && seen)
+                return 0;
+            if (n < 0)
+                perror("lnmgr: response");
+            else
+                fprintf(stderr, "lnmgr: missing response\n");
+            return 1;
+        }
+        if (frame_has_error(r)) {
+            if (print)
+                (void)print_frame(r);
+            else {
+                fprintf(stderr, "lnmgr: ");
+                fwrite(r->buf, 1, (size_t)n, stderr);
+            }
+            return 1;
+        }
+        if (print && !print_frame(r))
+            return 1;
+        if (!stream)
+            return 0;
+        seen = true;
     }
 }
 
 /* Require a complete matching acknowledgement. EOF is never success. */
-static int read_result(int fd, const char *expected,
+static int read_result(struct line_reader *r, const char *expected,
                        const char *alternate, bool print)
 {
-    char buf[256];
-    size_t i = 0;
-    while (i + 1 < sizeof(buf)) {
-        ssize_t n = read(fd, buf + i, 1);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n <= 0)
-            break;
-        if (buf[i++] == '\n') {
-            buf[i] = '\0';
-            if (!strcmp(buf, expected) || (alternate && !strcmp(buf, alternate))) {
-                if (print)
-                    fputs(buf, stdout);
-                return 0;
-            }
-            fprintf(stderr, "lnmgr: %s", buf);
-            return 1;
-        }
+    ssize_t n = next_line(r);
+    if (n > 0) {
+        if (frame_is(r, expected) || frame_is(r, alternate))
+            return print && !print_frame(r) ? 1 : 0;
+        fprintf(stderr, "lnmgr: ");
+        fwrite(r->buf, 1, (size_t)n, stderr);
+    } else {
+        fprintf(stderr, "lnmgr: command ended without success\n");
     }
-
-    fprintf(stderr, "lnmgr: command ended without success\n");
     return 1;
 }
 
@@ -312,56 +385,35 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* -------- protocol handshake -------- */
+    struct line_reader lr = { .fd = fd };
+    int result = 1;
 
-    if (write(fd, "HELLO\n", 6) != 6) {
+    /* Handshake and command replies share the same stream reader. */
+    if (send_command(fd, "HELLO") < 0) {
         perror("lnmgr: write HELLO");
-        free(large_cmd);
-        close(fd);
-        return 1;
+        goto out;
     }
-
-    /* read HELLO reply */
-    read_one_message(fd, show_hello);
-
-    /* -------- send command -------- */
+    if (read_frames(&lr, show_hello, false))
+        goto out;
 
     const char *request = large_cmd ? large_cmd : cmd;
     if (!want_wait && !expected)
         fprintf(stderr, "sending command: %s\n", request);
-
-    int sent = send_command(fd, request);
-    free(large_cmd);
-    if (sent < 0) {
+    if (send_command(fd, request) < 0) {
         perror("lnmgr: send command");
-        close(fd);
-        return 1;
+        goto out;
     }
 
-    /* -------- response handling -------- */
+    if (want_wait || expected)
+        result = read_result(&lr, expected ? expected :
+                             "{ \"type\": \"wait\", \"result\": \"ok\" }\n",
+                             alternate, expected != NULL);
+    else
+        result = read_frames(&lr, true, want_watch);
 
-    if (want_wait || expected) {
-        int result = read_result(fd, expected ? expected :
-                                 "{ \"type\": \"wait\", \"result\": \"ok\" }\n",
-                                 alternate, expected != NULL);
-        close(fd);
-        return result;
-    }
-
-    if (want_watch) {
-        /*
-         * SUBSCRIBE semantics:
-         *  - initial snapshot
-         *  - then infinite event stream
-         *  - only exits on error / EOF
-         */
-        read_and_print_stream(fd);
-        close(fd);
-        return 0;
-    }
-
-    /* one-shot commands */
-    read_one_message(fd, true);
+out:
+    free(large_cmd);
+    free(lr.buf);
     close(fd);
-    return 0;
+    return result;
 }
