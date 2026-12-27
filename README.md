@@ -66,6 +66,7 @@ coexistence with other network managers.
 | --- | --- |
 | `lnmgr check FILE` | Validate a configuration offline, without kernel actions. |
 | `lnmgr status [NODE]` | Current observations and activation diagnostics. |
+| `lnmgr stats [NODE]` | On-demand 64-bit interface packet, byte, error and drop counters. |
 | `lnmgr watch [NODE]` | Initial snapshot followed by JSON events. |
 | `lnmgr wait NODE [CONDITION]` | Block until a level or change condition is satisfied. |
 | `lnmgr dump` | Inspect graph structure, action availability and master information. |
@@ -75,7 +76,7 @@ coexistence with other network managers.
 | `lnmgr delete NODE` | Remove a node from the graph only. |
 | `lnmgr signal NODE NAME true\|false\|unset` | Publish an external boolean observation. |
 
-The daemon normally runs as root; reading status, waiting and watching
+The daemon normally runs as root; reading status/statistics, waiting and watching
 do not require root. Mutating commands require the daemon's effective UID.
 See the [security model](docs/security.md) before deploying on a multi-user host.
 

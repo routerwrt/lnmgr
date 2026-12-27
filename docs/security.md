@@ -4,7 +4,7 @@ The daemon configures Linux networking directly and normally runs as root.
 Offline configuration checking needs no elevated privileges or daemon.
 
 The local UNIX stream socket is `/run/lnmgr.sock`. By default the daemon
-sets its mode to 0666. Read-only HELLO, STATUS, DUMP, SAVE, SUBSCRIBE and
+sets its mode to 0666. Read-only HELLO, STATUS, STATS, DUMP, SAVE, SUBSCRIBE and
 WAIT are therefore available to local users able to reach the socket.
 
 ADD, DELETE, REPLACE and SIGNAL additionally use Linux SO_PEERCRED:

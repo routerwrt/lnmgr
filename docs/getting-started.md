@@ -71,9 +71,13 @@ In terminal 2, inspect it:
 ./lnmgr status
 ./lnmgr wait lm-demo0 activated
 ./lnmgr status lm-demo0
+./lnmgr stats lm-demo0
 ./lnmgr save
 ./lnmgr watch lm-demo0
 ```
+
+STATS reads fresh interface counters only when requested. It is not a
+periodic monitoring loop, and does not change STATUS, WATCH or configuration.
 
 WATCH sends an initial snapshot, then changes as newline-delimited JSON.
 The daemon requires Linux epoll support (CONFIG_EPOLL=y). A slow WATCH

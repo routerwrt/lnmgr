@@ -60,6 +60,7 @@ SRC = \
     src/signal/signal_genl.c \
     src/signal/signal_ethtool.c \
     src/kernel/kernel_link.c \
+    src/kernel/kernel_stats.c \
     src/kernel/kernel_link_attrs.c \
     src/kernel/kernel_ethtool.c \
     src/kernel/kernel_address.c \
@@ -121,7 +122,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload build-test-basic-can
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload build-test-basic-can build-test-stats
 
 .PHONY: all clean test-protocol
 
@@ -296,3 +297,11 @@ test-basic-can: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-basic-can
 
 .PHONY: test-basic-can
+
+test-stats: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-stats tests/stats.c $^ \
+	    -Wl,--wrap=socket,--wrap=sendto,--wrap=recvmsg,--wrap=poll,--wrap=close
+	./build-test-stats
+	rm -f build-test-stats
+
+.PHONY: test-stats

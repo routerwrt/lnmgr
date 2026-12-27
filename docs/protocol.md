@@ -26,7 +26,7 @@ and SIGNAL additionally check Unix peer credentials (see section 15 and
 ## 2. Session model
 
 Requests are newline-terminated text commands; responses are newline-delimited
-JSON objects. There is no multiplexing. HELLO, STATUS and DUMP can be
+JSON objects. There is no multiplexing. HELLO, STATUS, STATS and DUMP can be
 followed by another request on the same connection. Read the complete
 response before sending the next command; close the connection when done.
 SAVE and graph/signal mutation commands end their request session.
@@ -46,7 +46,7 @@ HELLO
 Daemon:
 
 ```json
-{"type":"hello","version":1,"features":["status","dump","save","subscribe","subscribe-node","wait","add","delete","replace","signal"]}
+{"type":"hello","version":1,"features":["status","stats","dump","save","subscribe","subscribe-node","wait","add","delete","replace","signal"]}
 ```
 
 HELLO takes no argument and is optional at the wire level. The CLI
@@ -69,6 +69,7 @@ allows a response. The maximum runtime command length is 16384 bytes.
 | CLI | Wire request | Response |
 | --- | --- | --- |
 | status [node] | STATUS [node] | Current node status, or all-node status |
+| stats [node] | STATS [node] | Fresh 64-bit network interface counters |
 | dump | DUMP | Graph IDs, kinds, enabled/auto intent, requirements, action availability and master observation |
 | save | SAVE | Startup-compatible JSON intent |
 | watch [node] | SUBSCRIBE [node] | Initial snapshot, then events |
@@ -83,6 +84,29 @@ The CLI dump also prints the HELLO reply. DUMP is not a configuration
 export or full runtime status listing. Use SAVE to export intent. The
 CLI writes request diagnostics to stderr; JSON responses go to stdout
 except error diagnostics for mutation/wait commands.
+
+
+### Interface statistics
+
+`STATS` requests one RTM_GETLINK dump, filtered to graph nodes.
+`STATS wan` instead queries the named interface directly. For example:
+
+```json
+{"type":"stats","id":"wan","stats":{"rx_packets":1234,"tx_packets":567,"rx_bytes":987654,"tx_bytes":123456,"rx_errors":0,"tx_errors":0,"rx_dropped":0,"tx_dropped":0}}
+```
+
+The all-node form returns `{"type":"stats","nodes":[...]}` with each row
+containing its `id` and `stats` object (or null). An existing graph node
+without a kernel interface or IFLA_STATS64 data, including non-netdev
+nodes, has `stats: null`; an unknown graph ID returns an error.
+
+The eight counters are unsigned 64-bit values from IFLA_STATS64, with no
+32-bit fallback, rate calculation, wrap correction or reset detection.
+A snapshot is sampled on demand and is not included in STATUS, WATCH or
+SAVE, or retained in the daemon. A multi-interface dump is not an atomic
+sample across devices. The request uses a separate kernel socket with
+a one-second receive deadline; a failed, truncated or interrupted dump
+returns an error rather than publishing an incomplete snapshot.
 
 ---
 

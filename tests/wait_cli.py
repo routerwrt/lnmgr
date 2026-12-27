@@ -28,7 +28,7 @@ def test(args, command, reply, success, verb="wait"):
             out, err = proc.communicate(timeout=3)
             assert (proc.returncode == 0) == success, (out, err)
             assert out == (reply if success and verb != "wait" else b"")
-            if success and verb != "watch":
+            if success and verb not in ("watch", "stats"):
                 assert not err
 
 test(["wan"], b"WAIT wan up\n", OK, True)
@@ -149,3 +149,16 @@ frames("watch", b"SUBSCRIBE\n", [HELLO], [SNAPSHOT + EVENT],
 error = b'{ "error": "unknown node" }\n'
 frames("status", b"STATUS\n", [HELLO], [error], error, False)
 print("CLI stream framing: OK")
+
+STATS = b'{ "type": "stats", "nodes": [] }\n'
+frames("stats", b"STATS\n", [HELLO], [STATS[:10], STATS[10:]], STATS, True)
+frames("stats", b"STATS\n", [HELLO], [STATS[:-1]], b"", False)
+frames("stats", b"STATS\n", [HELLO], [error], error, False)
+# Exercise the selected-node CLI form using the same socketpair protocol.
+test(["wan"], b"STATS wan\n",
+     b'{ "type": "stats", "id": "wan", "stats": null }\n', True, "stats")
+for args in (["wan", "extra"], [""], ["a b"], ["a" * 64]):
+    proc = subprocess.run(["./build-test-wait-cli", "stats", *args],
+                          capture_output=True, timeout=3)
+    assert proc.returncode != 0 and b"usage:" in proc.stderr, proc.stderr
+print("stats CLI: OK")

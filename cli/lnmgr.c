@@ -224,6 +224,7 @@ static void usage(const char *argv0)
     fprintf(stderr,
         "usage:\n"
         "  %s status [node]\n"
+        "  %s stats [node]\n"
         "  %s dump\n"
         "  %s save\n"
         "  %s watch [node]\n"
@@ -233,7 +234,7 @@ static void usage(const char *argv0)
         "  %s replace '{JSON node}'\n"
         "  %s signal <node> <signal> <true|false|unset>\n"
         "  %s check <config.json>\n",
-        argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+        argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv)
@@ -267,6 +268,16 @@ int main(int argc, char **argv)
         } else if (argc == 3) {
             snprintf(cmd, sizeof(cmd), "STATUS %s", argv[2]);
         } else {
+            usage(argv[0]);
+            return 1;
+        }
+
+    } else if (!strcmp(argv[1], "stats")) {
+        if (argc == 2)
+            snprintf(cmd, sizeof(cmd), "STATS");
+        else if (argc == 3 && lnmgr_valid_name(argv[2]))
+            snprintf(cmd, sizeof(cmd), "STATS %s", argv[2]);
+        else {
             usage(argv[0]);
             return 1;
         }

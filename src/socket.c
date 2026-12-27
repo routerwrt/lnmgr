@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <limits.h>
+#include <inttypes.h>
 
 #include "socket.h"
 #include "config.h"
@@ -20,6 +21,7 @@
 #include "actions/actions.h"
 #include "graph.h"
 #include "kernel/kernel_address.h"
+#include "kernel/kernel_stats.h"
 #include "kernel/kernel_ethtool.h"
 #include "kernel/kernel_route.h"
 #include "features/features_bond.h"
@@ -1654,6 +1656,89 @@ static bool reply_status_all(int fd, struct graph *g)
     return write_all(fd, "] }\n", 4);
 }
 
+struct stats_row {
+    const struct node *node;
+    struct link_stats stats;
+    bool available;
+};
+
+struct stats_snapshot {
+    struct stats_row *rows;
+    size_t count;
+};
+
+static void collect_stats(const char *name, const struct link_stats *stats,
+                          void *arg)
+{
+    struct stats_snapshot *snapshot = arg;
+    for (size_t i = 0; i < snapshot->count; i++) {
+        struct stats_row *row = &snapshot->rows[i];
+        if (netdev_node(row->node) && !strcmp(row->node->id, name)) {
+            row->stats = *stats;
+            row->available = true;
+            return;
+        }
+    }
+}
+
+static bool emit_stats(int fd, const struct stats_row *row)
+{
+    if (!row->available)
+        return fd_printf_nb(fd, "\"id\": \"%s\", \"stats\": null", row->node->id);
+    const struct link_stats *s = &row->stats;
+    return fd_printf_nb(fd,
+        "\"id\": \"%s\", \"stats\": { "
+        "\"rx_packets\": %" PRIu64 ", \"tx_packets\": %" PRIu64 ", "
+        "\"rx_bytes\": %" PRIu64 ", \"tx_bytes\": %" PRIu64 ", "
+        "\"rx_errors\": %" PRIu64 ", \"tx_errors\": %" PRIu64 ", "
+        "\"rx_dropped\": %" PRIu64 ", \"tx_dropped\": %" PRIu64 " }",
+        row->node->id, s->rx_packets, s->tx_packets, s->rx_bytes, s->tx_bytes,
+        s->rx_errors, s->tx_errors, s->rx_dropped, s->tx_dropped);
+}
+
+static bool reply_stats(int fd, struct graph *g, const char *id)
+{
+    struct stats_snapshot snapshot = {0};
+    struct node *selected = id ? graph_find_node(g, id) : NULL;
+    if (id && !selected)
+        return fd_printf_nb(fd, "{ \"error\": \"unknown node\" }\n");
+    if (selected)
+        snapshot.count = 1;
+    else
+        for (struct node *n = g->nodes; n; n = n->next)
+            snapshot.count++;
+
+    if (snapshot.count) {
+        snapshot.rows = calloc(snapshot.count, sizeof(*snapshot.rows));
+        if (!snapshot.rows)
+            return fd_printf_nb(fd, "{ \"error\": \"out of memory\" }\n");
+    }
+    size_t i = 0;
+    for (struct node *n = selected ? selected : g->nodes;
+         n; n = selected ? NULL : n->next)
+        snapshot.rows[i++].node = n;
+
+    bool ok;
+    int ret = 0;
+    if (snapshot.count && (!selected || netdev_node(selected)))
+        ret = kernel_stats_snapshot(id, collect_stats, &snapshot);
+    if (ret) {
+        ok = fd_printf_nb(fd, "{ \"error\": \"statistics snapshot failed\" }\n");
+    } else if (selected) {
+        ok = fd_printf_nb(fd, "{ \"type\": \"stats\", ") &&
+             emit_stats(fd, snapshot.rows) && fd_printf_nb(fd, " }\n");
+    } else {
+        ok = fd_printf_nb(fd, "{ \"type\": \"stats\", \"nodes\": [");
+        for (i = 0; ok && i < snapshot.count; i++)
+            ok = fd_printf_nb(fd, "%s{ ", i ? "," : "") &&
+                 emit_stats(fd, &snapshot.rows[i]) &&
+                 fd_printf_nb(fd, " }");
+        ok = ok && fd_printf_nb(fd, "] }\n");
+    }
+    free(snapshot.rows);
+    return ok;
+}
+
 static bool reply_dump(int fd, struct graph *g)
 {
     if (!fd_printf_nb(fd, "{ \"type\": \"dump\", \"nodes\": ["))
@@ -1915,7 +2000,7 @@ static int handle_command(int fd, struct graph *g, char *line)
     if (strcmp(line, "HELLO") == 0) {
         if (!fd_printf_nb(fd,
             "{ \"type\": \"hello\", \"version\": 1, "
-            "\"features\": [\"status\",\"dump\",\"save\",\"subscribe\",\"subscribe-node\",\"wait\",\"add\",\"delete\",\"replace\",\"signal\"] }\n"))
+            "\"features\": [\"status\",\"stats\",\"dump\",\"save\",\"subscribe\",\"subscribe-node\",\"wait\",\"add\",\"delete\",\"replace\",\"signal\"] }\n"))
             return SOCKET_ERROR;
         return SOCKET_CONTINUE;
     }
@@ -1940,6 +2025,14 @@ static int handle_command(int fd, struct graph *g, char *line)
         return reply_status_all(fd, g) ? SOCKET_CONTINUE : SOCKET_ERROR;
     if (strncmp(line, "STATUS ", 7) == 0)
         return reply_status_one(fd, g, line + 7) ? SOCKET_CONTINUE : SOCKET_ERROR;
+    if (!strcmp(line, "STATS"))
+        return reply_stats(fd, g, NULL) ? SOCKET_CONTINUE : SOCKET_ERROR;
+    if (!strncmp(line, "STATS ", 6)) {
+        if (!lnmgr_valid_name(line + 6))
+            return fd_printf_nb(fd, "{ \"error\": \"invalid syntax\" }\n") ?
+                   SOCKET_CONTINUE : SOCKET_ERROR;
+        return reply_stats(fd, g, line + 6) ? SOCKET_CONTINUE : SOCKET_ERROR;
+    }
     if (strcmp(line, "DUMP") == 0)
         return reply_dump(fd, g) ? SOCKET_CONTINUE : SOCKET_ERROR;
     if (strcmp(line, "SAVE") == 0) {
