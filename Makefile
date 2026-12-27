@@ -57,6 +57,8 @@ SRC = \
     src/signal/signal_route.c \
     src/signal/signal_vrf.c \
     src/signal/signal_nl80211.c \
+    src/signal/signal_genl.c \
+    src/signal/signal_ethtool.c \
     src/kernel/kernel_link.c \
     src/kernel/kernel_link_attrs.c \
     src/kernel/kernel_ethtool.c \
@@ -148,7 +150,7 @@ test-basic-vlan: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 
 test-basic-wifi: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-wifi tests/basic_wifi.c $^ \
-	    -Wl,--wrap=socket,--wrap=bind,--wrap=setsockopt,--wrap=send,--wrap=recv,--wrap=close \
+	    -Wl,--wrap=socket,--wrap=bind,--wrap=setsockopt,--wrap=send,--wrap=recv,--wrap=recvfrom,--wrap=close \
 	    -Wl,--wrap=if_nametoindex,--wrap=if_indextoname,--wrap=kernel_link_exists \
 	    -Wl,--wrap=kernel_bridge_create,--wrap=kernel_bridge_add_port \
 	    -Wl,--wrap=kernel_link_set_updown,--wrap=kernel_bridge_vlan_add

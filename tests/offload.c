@@ -9,6 +9,8 @@
 #include <unistd.h>
 #include <linux/if.h>
 #include <linux/ethtool.h>
+#include <linux/ethtool_netlink.h>
+#include <linux/genetlink.h>
 #include <linux/sockios.h>
 
 #include "config.h"
@@ -16,6 +18,7 @@
 #include "kernel/kernel_ethtool.h"
 #include "kernel/kernel_address.h"
 #include "link_observation.h"
+#include "signal/signal_ethtool.h"
 
 #define COUNT 66
 #define BLOCKS ((COUNT + 31) / 32)
@@ -188,6 +191,85 @@ static void expect_saved(struct graph *g, const char *part)
     assert(fgets(buf, sizeof(buf), f) && strstr(buf, part));
     fclose(f);
 }
+static int feature_event(struct graph *g, uint32_t index, uint8_t cmd)
+{
+    struct {
+        struct nlmsghdr nh;
+        struct genlmsghdr genl;
+        struct nlattr header, dev;
+        uint32_t index;
+    } msg = {
+        .nh = { .nlmsg_len = sizeof(msg), .nlmsg_type = 42 },
+        .genl = { .cmd = cmd },
+        .header = { .nla_type = ETHTOOL_A_FEATURES_HEADER | NLA_F_NESTED,
+                    .nla_len = 2 * NLA_HDRLEN + sizeof(index) },
+        .dev = { .nla_type = ETHTOOL_A_HEADER_DEV_INDEX,
+                 .nla_len = NLA_HDRLEN + sizeof(index) },
+        .index = index,
+    };
+    return signal_ethtool_apply(g, &msg.nh, 42);
+}
+
+static void test_observation(void)
+{
+    reset();
+    struct graph *g = load(PREFIX "\"auto\":false,\"offload\":{\"gro\":false}}");
+    assert(g);
+    struct node *n = graph_find_node(g, "test0");
+    struct offload_attrs obs;
+    assert(!kernel_ethtool_get("test0", &obs));
+    assert(obs.fields == OFF_MASK && obs.enabled == (OFF_MASK & ~OFF_BIT(OFF_LRO)));
+    assert(reads == 1 && !writes && opens == closes);
+    missing_name = true;
+    assert(!kernel_ethtool_get("test0", &obs));
+    assert(!(obs.fields & OFF_BIT(OFF_GRO)));
+    missing_name = false;
+    fail_read = true;
+    assert(kernel_ethtool_get("test0", &obs) == -ENODEV);
+    assert(!obs.fields && !obs.enabled && !writes);
+    fail_read = false;
+
+    appear(g);
+    assert(n->offload_refresh_pending && signal_ethtool_refresh(g));
+    assert(n->offload_known == OFF_MASK && n->offload_enabled & OFF_BIT(OFF_GRO));
+    unsigned int previous = reads;
+    observe_link(g, "test0", 10, 0, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
+    assert(!n->offload_refresh_pending && !signal_ethtool_refresh(g) && reads == previous);
+    assert(!feature_event(g, 11, ETHTOOL_MSG_FEATURES_NTF));
+    assert(!feature_event(g, 10, ETHTOOL_MSG_LINKINFO_NTF));
+    assert(!signal_ethtool_refresh(g) && reads == previous);
+    actual[0].active &= ~bit(0);
+    assert(!feature_event(g, 10, ETHTOOL_MSG_FEATURES_NTF));
+    assert(!feature_event(g, 10, ETHTOOL_MSG_FEATURES_NTF));
+    assert(signal_ethtool_refresh(g) && reads == previous + 1);
+    assert(!(n->offload_enabled & OFF_BIT(OFF_GRO)));
+    previous = reads;
+    assert(!feature_event(g, 10, ETHTOOL_MSG_FEATURES_NTF));
+    assert(!signal_ethtool_refresh(g) && reads == previous + 1);
+    /* Unrelated changes do not revise the nine-group observation. */
+    actual[0].active &= ~bit(10);
+    assert(!feature_event(g, 10, ETHTOOL_MSG_FEATURES_NTF));
+    assert(!signal_ethtool_refresh(g));
+    signal_ethtool_resync(g);
+    fail_read = true;
+    assert(signal_ethtool_refresh(g) && !n->offload_known);
+    fail_read = false;
+    signal_ethtool_resync(g);
+    assert(signal_ethtool_refresh(g) && n->offload_known == OFF_MASK);
+    signal_netlink_invalidate(g);
+    observe_link(g, "test0", 10, 0, IFF_UP, AF_UNSPEC, RTM_NEWLINK);
+    assert(n->offload_refresh_pending);
+    signal_ethtool_refresh(g);
+    assert(observe_link(g, "test0", 10, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    assert(!n->offload_known && !n->offload_refresh_pending);
+    appear(g);
+    assert(signal_ethtool_refresh(g) && n->offload_known == OFF_MASK);
+    assert(signal_ethtool_clear(g) && !n->offload_known);
+    expect_saved(g, "\"offload\": { \"gro\": false }");
+    assert(!writes && !ups && opens == closes);
+    graph_destroy(g);
+}
+
 int main(void)
 {
     reset();
@@ -296,6 +378,7 @@ int main(void)
     assert(!load(PREFIX "\"offload\":{\"gso\":false,\"gso\":true}}"));
     assert(!load(PREFIX "\"offload\":{\"gros\":false}}"));
     assert(!load("{\"id\":\"svc\",\"type\":\"monitor\",\"offload\":{\"gro\":false}}"));
-    puts("ethtool offload intent and activation: OK");
+    test_observation();
+    puts("ethtool offload intent, activation and observation: OK");
     return 0;
 }

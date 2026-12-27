@@ -39,6 +39,8 @@ int __wrap_bind(int fd, const struct sockaddr *addr, socklen_t len);
 int __wrap_setsockopt(int fd, int level, int opt, const void *value, socklen_t len);
 ssize_t __wrap_send(int fd, const void *buf, size_t len, int flags);
 ssize_t __wrap_recv(int fd, void *buf, size_t len, int flags);
+ssize_t __wrap_recvfrom(int fd, void *buf, size_t len, int flags,
+                        struct sockaddr *addr, socklen_t *addrlen);
 int __wrap_close(int fd);
 unsigned int __wrap_if_nametoindex(const char *name);
 char *__wrap_if_indextoname(unsigned int index, char *name);
@@ -115,7 +117,7 @@ static void mode_reply(uint8_t cmd, uint32_t sequence, uint32_t mode,
 
 int __wrap_socket(int domain, int type, int protocol)
 {
-    assert(domain == AF_NETLINK && type == SOCK_RAW && protocol == NETLINK_GENERIC);
+    assert(domain == AF_NETLINK && type == (SOCK_RAW | SOCK_CLOEXEC) && protocol == NETLINK_GENERIC);
     return FD;
 }
 
@@ -128,7 +130,10 @@ int __wrap_bind(int fd, const struct sockaddr *addr, socklen_t len)
 
 int __wrap_setsockopt(int fd, int level, int opt, const void *value, socklen_t len)
 {
-    assert(fd == FD && level == SOL_NETLINK && opt == NETLINK_ADD_MEMBERSHIP);
+    assert(fd == FD);
+    if (level == SOL_SOCKET && opt == SO_RCVTIMEO)
+        return 0;
+    assert(level == SOL_NETLINK && opt == NETLINK_ADD_MEMBERSHIP);
     assert(len == sizeof(uint32_t) && *(const uint32_t *)value == GROUP);
     joined = true;
     return 0;
@@ -172,6 +177,16 @@ ssize_t __wrap_recv(int fd, void *buf, size_t len, int flags)
     memcpy(buf, reply.data, size);
     pending = 0;
     return size;
+}
+
+ssize_t __wrap_recvfrom(int fd, void *buf, size_t len, int flags,
+                        struct sockaddr *addr, socklen_t *addrlen)
+{
+    assert(*addrlen >= sizeof(struct sockaddr_nl));
+    struct sockaddr_nl sender = { .nl_family = AF_NETLINK };
+    memcpy(addr, &sender, sizeof(sender));
+    *addrlen = sizeof(sender);
+    return __wrap_recv(fd, buf, len, flags);
 }
 
 int __wrap_close(int fd)

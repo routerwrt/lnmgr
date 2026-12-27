@@ -57,6 +57,7 @@
 #include "socket.h"
 #include "signal/signal_netlink.h"
 #include "signal/signal_nl80211.h"
+#include "signal/signal_ethtool.h"
 
 #define LNMGR_SOCKET_PATH "/run/lnmgr.sock"
 
@@ -200,6 +201,7 @@ int main(int argc, char **argv)
     int ctl_fd  = socket_listen(LNMGR_SOCKET_PATH);
     int nl_fd   = signal_netlink_fd();
     int wifi_fd = signal_nl80211_fd();
+    int ethtool_fd = signal_ethtool_fd();
 
     if (ctl_fd < 0 || nl_fd < 0) {
         perror("initialization failed");
@@ -212,11 +214,13 @@ int main(int argc, char **argv)
         register_source(epfd, &sigpipe[0]) < 0 ||
         register_source(epfd, &nl_fd) < 0 ||
         (wifi_fd >= 0 && register_source(epfd, &wifi_fd) < 0) ||
+        (ethtool_fd >= 0 && register_source(epfd, &ethtool_fd) < 0) ||
         register_source(epfd, &ctl_fd) < 0) {
         perror("epoll initialization");
         socket_close(ctl_fd, LNMGR_SOCKET_PATH);
         signal_netlink_close();
         signal_nl80211_close();
+        signal_ethtool_close();
         graph_destroy(g);
         if (epfd >= 0)
             close(epfd);
@@ -236,6 +240,8 @@ int main(int argc, char **argv)
 
     if (config_valid)
         graph_evaluate(g);
+    if (ethtool_fd >= 0)
+        signal_ethtool_refresh(g);
     socket_notify_subscribers(g, /* admin_up = */ true);
 
     printf("lnmgrd: configuration loaded, running (Ctrl+C to exit)\n");
@@ -256,7 +262,7 @@ int main(int argc, char **argv)
         }
 
         uint32_t sig_events = 0, nl_events = 0, wifi_events = 0,
-                 ctl_events = 0;
+                 ctl_events = 0, ethtool_events = 0;
 
         /* Reap disconnected listeners first, while every returned pointer
          * is still valid. Notifications can free other listeners; accepting
@@ -271,6 +277,8 @@ int main(int argc, char **argv)
                 nl_events |= mask;
             else if (tag == &wifi_fd)
                 wifi_events |= mask;
+            else if (tag == &ethtool_fd)
+                ethtool_events |= mask;
             else if (tag == &ctl_fd)
                 ctl_events |= mask;
             else if (mask & (EPOLLERR | EPOLLHUP))
@@ -321,6 +329,23 @@ int main(int argc, char **argv)
             changed = true;
         }
 
+        /* ---------- ethtool feature notifications ---------- */
+        if (ethtool_fd >= 0) {
+            if (ethtool_events & EPOLLHUP) {
+                epoll_ctl(epfd, EPOLL_CTL_DEL, ethtool_fd, NULL);
+                signal_ethtool_close();
+                ethtool_fd = -1;
+                changed |= signal_ethtool_clear(g);
+            } else {
+                if (ethtool_events & EPOLLERR)
+                    signal_ethtool_resync(g);
+                if (ethtool_events & (EPOLLIN | EPOLLERR))
+                    signal_ethtool_handle(g);
+                if (ethtool_events || nl_activity || link_activity)
+                    changed |= signal_ethtool_refresh(g);
+            }
+        }
+
         /* Resolve kernel events before serving a new WAIT or STATUS. */
         if (changed || nl_activity) {
             if (config_valid)
@@ -351,6 +376,8 @@ int main(int argc, char **argv)
                 signal_netlink_sync(g);
                 if (wifi_fd >= 0)
                     signal_nl80211_sync(g);
+                if (ethtool_fd >= 0)
+                    signal_ethtool_refresh(g);
                 changed = true;
             } else if (r == SOCKET_MUTATE) {
                 changed = true;
@@ -381,6 +408,7 @@ int main(int argc, char **argv)
     close(epfd);
     signal_netlink_close();
     signal_nl80211_close();
+    signal_ethtool_close();
     graph_destroy(g);
 
     return exit_status;

@@ -733,7 +733,19 @@ operation offload_set. Kernel feature dependencies can change additional
 flags; there is no rollback or forced link cycle. Earlier activation
 actions may already have succeeded.
 
-No ethtool binary, new daemon socket or periodic task is required.
+No ethtool binary, additional process or periodic task is required.
+
+Actual offload state is independently observed for all monitored netdevs,
+including passive nodes. The same nine groups are reported by status/watch
+as effective booleans (a group is on if any member is active). Unknown
+groups are null; if no feature information is available the object is null.
+The initial snapshot, new device lifecycles and ethtool generic-netlink
+FEATURES_NTF notifications trigger a read-only ioctl snapshot. Duplicate
+notifications in one event batch coalesce, and unchanged observations
+do not produce events. No periodic polling or enforcement occurs.
+This observation requires the kernel ethtool netlink monitor family;
+when unavailable, configuration still works via ioctl and observation
+is null. SAVE retains only configured intent.
 As with other intent, auto:false never changes driver flags, and manual
 changes after activation are not reverted. SAVE contains only configured
 flags; runtime feature observation is separate.

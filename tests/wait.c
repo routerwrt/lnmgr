@@ -29,6 +29,7 @@
 #include <linux/if_tunnel.h>
 #include <linux/if_tun.h>
 #include "kernel/kernel_tuntap.h"
+#include "kernel/kernel_ethtool.h"
 #include <linux/ip6_tunnel.h>
 
 /* Deterministically exercise the kernel credential gate, even when the
@@ -1776,6 +1777,47 @@ static void test_ovpn_observation(void)
     puts("OVPN mode observation and watch: OK");
 }
 
+static void test_offload_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"id\":\"test0\",\"type\":\"ethernet\","
+        "\"enabled\":true,\"auto\":false,\"offload\":{\"gro\":false}}"));
+    struct node *n = graph_find_node(g, "test0");
+    int w = request(g, "SUBSCRIBE test0\n", SOCKET_KEEP);
+    expect_line_contains(w, "\"offload\": null");
+    assert(observe_link(g, "test0", 10, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                        AF_UNSPEC, RTM_NEWLINK));
+    assert(graph_observe_offload(n, OFF_MASK, OFF_MASK & ~OFF_BIT(OFF_LRO)));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    const char *all = "\"offload\": { \"gro\": true, \"gso\": true, \"tso\": true, "
+        "\"lro\": false, \"rx\": true, \"tx\": true, \"rxvlan\": true, \"txvlan\": true, \"sg\": true }";
+    expect_line_contains(w, all);
+    int fd = request(g, "STATUS test0\n", SOCKET_CLOSE);
+    expect_line_contains(fd, all);
+    close(fd);
+    fd = request(g, "STATUS\n", SOCKET_CLOSE);
+    expect_line_contains(fd, all);
+    close(fd);
+    assert(!graph_observe_offload(n, OFF_MASK, OFF_MASK & ~OFF_BIT(OFF_LRO)));
+    socket_notify_subscribers(g, true);
+    expect_pending(w);
+    assert(graph_observe_offload(n, OFF_BIT(OFF_GRO), 0));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"gro\": false, \"gso\": null");
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"offload\": { \"gro\": false }", "\"gso\"");
+    close(fd);
+    assert(observe_link(g, "test0", 10, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"offload\": null");
+    close(w);
+    reap_disconnected();
+    graph_destroy(g);
+}
+
 static void test_link_attribute_observation(void)
 {
     struct graph *g = graph_create();
@@ -3173,7 +3215,7 @@ int main(void)
     int up = request(g, "WAIT wan\n", SOCKET_KEEP);
     expect_pending(up);
     expect(request(g, "STATUS\n", SOCKET_CLOSE),
-           "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"waiting\", \"code\": \"signal\", \"present\": false, \"activated\": false, \"signals\": {\"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null, \"link\": null }] }\n");
+           "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"waiting\", \"code\": \"signal\", \"present\": false, \"activated\": false, \"signals\": {\"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null, \"link\": null, \"offload\": null }] }\n");
 
     wan->present = true;
     int present = request(g, "WAIT wan present\n", SOCKET_KEEP);
@@ -3232,11 +3274,11 @@ int main(void)
     expect_line_contains(watch, diagnostic);
     close(watch);
     snprintf(reply, sizeof(reply),
-             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null } }] }\n",
+             "{ \"type\": \"status\", \"nodes\": [{ \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null }, \"offload\": null }] }\n",
              diagnostic);
     expect(request(g, "STATUS\n", SOCKET_CLOSE), reply);
     snprintf(reply, sizeof(reply),
-             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null } }\n",
+             "{ \"type\": \"status\", \"id\": \"wan\", \"state\": \"failed\", \"code\": \"failed\", \"present\": true, \"activated\": true%s, \"signals\": {\"associated\": true, \"carrier\": true, \"admin_up\": true, \"ipv4\": false, \"ipv6\": false, \"default4\": null, \"default6\": null}, \"addresses\": [], \"routes\": null, \"link\": { \"mtu\": null, \"address\": null, \"alias\": null }, \"offload\": null }\n",
              diagnostic);
     expect(request(g, "STATUS wan\n", SOCKET_CLOSE), reply);
 
@@ -3315,6 +3357,7 @@ int main(void)
     test_wait_conditions();
     test_address_observation();
     test_link_attribute_observation();
+    test_offload_observation();
     test_bond_observation();
     test_macipvlan_observation();
     test_tunnel_observation();

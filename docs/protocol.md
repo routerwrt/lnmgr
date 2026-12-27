@@ -761,3 +761,14 @@ WATCH and WAIT. They affect graph readiness only for explicitly required
 custom signals. The CLI returns nonzero for errors, mismatched replies
 or EOF without a complete acknowledgement. SAVE retains configured
 signal requirements only, not published values.
+
+### Offload observation
+
+STATUS and SUBSCRIBE snapshots/events include an `offload` object for
+observed netdevs. Its nine keys use the ethtool -K names:
+`gro`, `gso`, `tso`, `lro`, `rx`, `tx`, `rxvlan`, `txvlan`, `sg`.
+Values are actual effective booleans, or null if a group is unknown.
+The whole object is null for absent devices or unavailable observation.
+A change to any effective group generates a WATCH event even when
+readiness is unchanged. No offload-specific WAIT conditions are added.
+SAVE exports only explicitly configured offload values.

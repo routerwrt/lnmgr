@@ -100,6 +100,8 @@ struct node {
     bool link_mtu_known, link_address_known, link_alias_known;
     struct bond_observation *bond_observed; /* allocated only for kernel bonds */
     bool bond_refresh_pending;
+    uint16_t offload_known, offload_enabled;
+    bool offload_refresh_pending;
     bool ovpn_mode_known;
     uint8_t ovpn_mode; /* actual kernel mode, not configured intent */
     struct macipvlan_observation *macipvlan_observed; /* allocated only for these kernel links */
@@ -196,6 +198,7 @@ bool graph_observe_link(struct node *n, unsigned int ifindex,
 /* Actual link attributes; never used as intent or activation conditions. */
 bool graph_observe_link_attrs(struct node *n, const struct link_attrs *attrs);
 bool graph_clear_link_attrs(struct node *n);
+bool graph_observe_offload(struct node *n, uint16_t known, uint16_t enabled);
 bool graph_observe_bond(struct node *n, const struct bond_observation *obs);
 bool graph_observe_tunnel(struct node *n, const struct tunnel_observation *obs);
 /* A negative mode clears the observation. */

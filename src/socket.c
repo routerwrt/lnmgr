@@ -18,6 +18,7 @@
 #include "actions/actions.h"
 #include "graph.h"
 #include "kernel/kernel_address.h"
+#include "kernel/kernel_ethtool.h"
 #include "kernel/kernel_route.h"
 #include "features/features_bond.h"
 #include "features/features_macipvlan.h"
@@ -928,6 +929,23 @@ static bool json_emit_tuntap(int fd, const struct node *n)
 #undef FLAG
 }
 
+static bool json_emit_offload(int fd, const struct node *n)
+{
+    if (!netdev_node(n))
+        return true;
+    if (!n->offload_known || !link_attrs_visible(n))
+        return fd_printf_nb(fd, ", \"offload\": null");
+    if (!fd_printf_nb(fd, ", \"offload\": { "))
+        return false;
+    for (unsigned int i = 0; i < OFF_COUNT; i++)
+        if (!fd_printf_nb(fd, "%s\"%s\": %s", i ? ", " : "",
+                          offload_names[i],
+                          tuntap_bool(n->offload_known & OFF_BIT(i),
+                                      n->offload_enabled & OFF_BIT(i))))
+            return false;
+    return fd_printf_nb(fd, " }");
+}
+
 static bool json_emit_ovpn(int fd, const struct node *n)
 {
     if (!n->ovpn_mode_known && n->kind != KIND_LINK_OVPN)
@@ -1177,7 +1195,7 @@ static bool json_emit_node_status(int fd, struct node *n,
            json_emit_bond(fd, n) && json_emit_macipvlan(fd, n) &&
            json_emit_vrf(fd, n) && json_emit_tunnel(fd, n) &&
            json_emit_overlay(fd, n) && json_emit_tuntap(fd, n) &&
-           json_emit_ovpn(fd, n);
+           json_emit_ovpn(fd, n) && json_emit_offload(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,

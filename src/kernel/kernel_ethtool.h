@@ -10,9 +10,10 @@ enum offload_field {
 #define OFF_MASK (OFF_BIT(OFF_COUNT) - 1u)
 
 struct offload_attrs {
-    uint16_t fields; /* explicitly configured groups */
+    uint16_t fields; /* configured or observed-known groups */
     uint16_t enabled;
 };
 
 extern const char *const offload_names[OFF_COUNT];
 int kernel_ethtool_set(const char *name, const struct offload_attrs *attrs);
+int kernel_ethtool_get(const char *name, struct offload_attrs *observed);

@@ -740,6 +740,17 @@ bool graph_observe_ovpn(struct node *n, int mode)
     return true;
 }
 
+bool graph_observe_offload(struct node *n, uint16_t known, uint16_t enabled)
+{
+    enabled &= known;
+    if (n->offload_known == known && n->offload_enabled == enabled)
+        return false;
+    n->offload_known = known;
+    n->offload_enabled = enabled;
+    n->link_attr_revision++;
+    return true;
+}
+
 bool graph_clear_link_attrs(struct node *n)
 {
     bool changed = n->link_mtu_known || n->link_address_known ||
@@ -752,6 +763,8 @@ bool graph_clear_link_attrs(struct node *n)
     if (changed)
         n->link_attr_revision++;
     n->bond_refresh_pending = false;
+    n->offload_refresh_pending = false;
+    changed |= graph_observe_offload(n, 0, 0);
     changed |= graph_observe_bond(n, NULL);
     changed |= graph_observe_macipvlan(n, NULL);
     changed |= graph_observe_tunnel(n, NULL);

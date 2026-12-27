@@ -59,13 +59,9 @@ static int ethtool_ioctl(int fd, struct ifreq *ifr, void *data)
     return ret < 0 ? -errno : ret;
 }
 
-int kernel_ethtool_set(const char *name, const struct offload_attrs *attrs)
+static int ethtool_features(const char *name, const struct offload_attrs *attrs,
+                            struct offload_attrs *observed)
 {
-    if (!attrs || (attrs->fields & ~OFF_MASK) ||
-        (attrs->enabled & ~attrs->fields))
-        return -EINVAL;
-    if (!attrs->fields)
-        return 0;
     if (!name || !*name || strlen(name) >= IFNAMSIZ)
         return -EINVAL;
 
@@ -103,8 +99,9 @@ int kernel_ethtool_set(const char *name, const struct offload_attrs *attrs)
     unsigned int blocks = (count + 31) / 32;
     names = calloc(1, sizeof(*names) + count * ETH_GSTRING_LEN);
     state = calloc(1, sizeof(*state) + blocks * sizeof(state->features[0]));
-    req = calloc(1, sizeof(*req) + blocks * sizeof(req->features[0]));
-    if (!names || !state || !req) {
+    if (attrs)
+        req = calloc(1, sizeof(*req) + blocks * sizeof(req->features[0]));
+    if (!names || !state || (attrs && !req)) {
         ret = -ENOMEM;
         goto out;
     }
@@ -121,6 +118,17 @@ int kernel_ethtool_set(const char *name, const struct offload_attrs *attrs)
         goto out;
     if (names->len != count || state->size != blocks) {
         ret = -EPROTO;
+        goto out;
+    }
+
+    if (observed) {
+        for (unsigned int i = 0; i < count; i++) {
+            unsigned int group = field_for_name(names->data + i * ETH_GSTRING_LEN);
+            observed->fields |= group;
+            if (state->features[i / 32].active & (UINT32_C(1) << (i % 32)))
+                observed->enabled |= group;
+        }
+        ret = 0;
         goto out;
     }
 
@@ -184,4 +192,21 @@ out:
     free(names);
     close(fd);
     return ret;
+}
+
+
+int kernel_ethtool_set(const char *name, const struct offload_attrs *attrs)
+{
+    if (!attrs || (attrs->fields & ~OFF_MASK) ||
+        (attrs->enabled & ~attrs->fields))
+        return -EINVAL;
+    return attrs->fields ? ethtool_features(name, attrs, NULL) : 0;
+}
+
+int kernel_ethtool_get(const char *name, struct offload_attrs *observed)
+{
+    if (!observed)
+        return -EINVAL;
+    *observed = (struct offload_attrs){0};
+    return ethtool_features(name, NULL, observed);
 }
