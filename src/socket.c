@@ -24,6 +24,7 @@
 #include "kernel/kernel_address.h"
 #include "kernel/kernel_stats.h"
 #include "kernel/kernel_ethtool.h"
+#include "kernel/kernel_bridge.h"
 #include "kernel/kernel_route.h"
 #include "features/features_bond.h"
 #include "features/features_batadv.h"
@@ -35,6 +36,7 @@
 #include "kernel/kernel_virtual.h"
 #include <linux/if_tun.h>
 #include <linux/if_link.h>
+#include <linux/if_bridge.h>
 #include <linux/ip6_tunnel.h>
 #include "signal/signal_address.h"
 #include "signal/signal_netlink.h"
@@ -750,6 +752,93 @@ static bool json_emit_link_attrs(int fd, const struct node *n)
         return false;
     }
     return write_all(fd, " }", 2);
+}
+
+/* Keep the public timer unit consistent with intent, including
+ * fractional seconds from external changes. */
+static bool json_emit_bridge_timer(int fd, uint32_t ticks, long hz)
+{
+    if (hz <= 0)
+        return fd_printf_nb(fd, "null");
+    uint32_t whole = ticks / (unsigned long)hz;
+    uint32_t rem = ticks % (unsigned long)hz;
+    if (!rem)
+        return fd_printf_nb(fd, "%u", whole);
+    unsigned fraction = (uint64_t)rem * 1000000000u / (unsigned long)hz;
+    char digits[10];
+    snprintf(digits, sizeof(digits), "%09u", fraction);
+    size_t len = strlen(digits);
+    while (len > 1 && digits[len - 1] == '0')
+        digits[--len] = 0;
+    return fd_printf_nb(fd, "%u.%s", whole, digits);
+}
+
+static bool json_emit_bridge(int fd, const struct node *n)
+{
+    const struct bridge_observation *o = n->bridge_observed;
+    bool bridge = n->kind == KIND_L2_BRIDGE;
+    bool port = n->topo.master && n->topo.master->kind == KIND_L2_BRIDGE;
+    if (!o && !bridge && !port)
+        return true;
+    if (o && link_attrs_visible(n)) {
+        bool is_port = o->kind == BR_PARAMS_PORT;
+        const char *name = is_port ? "bridge-port" : "bridge";
+        if (!fd_printf_nb(fd, ", \"%s\": { ", name))
+            return false;
+        if (is_port) {
+            static const char *const states[] = {
+                [BR_STATE_DISABLED] = "disabled",
+                [BR_STATE_LISTENING] = "listening",
+                [BR_STATE_LEARNING] = "learning",
+                [BR_STATE_FORWARDING] = "forwarding",
+                [BR_STATE_BLOCKING] = "blocking",
+            };
+            if (!fd_printf_nb(fd, "\"state\": "))
+                return false;
+            if (!o->state_known) {
+                if (!fd_printf_nb(fd, "null"))
+                    return false;
+            } else if (o->state < sizeof(states) / sizeof(states[0]) &&
+                       states[o->state]) {
+                if (!json_emit_string_nb(fd, states[o->state]))
+                    return false;
+            } else if (!fd_printf_nb(fd, "%u", (unsigned)o->state)) {
+                return false;
+            }
+        } else if (!fd_printf_nb(fd, "\"vlan_filtering\": %s",
+                     !o->vlan_filtering_known ? "null" :
+                     o->vlan_filtering ? "true" : "false")) {
+            return false;
+        }
+        unsigned count = is_port ? BR_PARAM_PORT_COUNT : BR_PARAM_BR_COUNT;
+        long hz = is_port ? 0 : sysconf(_SC_CLK_TCK);
+        for (unsigned i = 0; i < count; i++) {
+            const struct bridge_param_spec *s = &bridge_param_specs[o->kind][i];
+            uint32_t v = o->params.value[i];
+            if (!fd_printf_nb(fd, ", \"%s\": ", s->name))
+                return false;
+            if (!(o->params.mask & (1u << i))) {
+                if (!fd_printf_nb(fd, "null"))
+                    return false;
+            } else if (s->type == BR_PARAM_BOOL8) {
+                if (!fd_printf_nb(fd, "%s", v ? "true" : "false"))
+                    return false;
+            } else if (s->type == BR_PARAM_SECONDS) {
+                if (!json_emit_bridge_timer(fd, v, hz))
+                    return false;
+            } else if (!fd_printf_nb(fd, "%u", v)) {
+                /* stp_state is the actual kernel mode (0/1/2), not
+                 * the boolean accepted for configuration. */
+                return false;
+            }
+        }
+        if (!write_all(fd, " }", 2))
+            return false;
+        bridge &= is_port;
+        port &= !is_port;
+    }
+    return (!bridge || fd_printf_nb(fd, ", \"bridge\": null")) &&
+           (!port || fd_printf_nb(fd, ", \"bridge-port\": null"));
 }
 
 static bool json_emit_bond(int fd, const struct node *n)
@@ -1539,7 +1628,7 @@ static bool json_emit_node_status(int fd, struct node *n,
     return json_emit_action_error(fd, n) && json_emit_master(fd, n) &&
            json_emit_signals_nb(fd, n) && json_emit_addresses(fd, n) &&
            json_emit_routes(fd, n) && json_emit_link_attrs(fd, n) &&
-           json_emit_bond(fd, n) && json_emit_macipvlan(fd, n) &&
+           json_emit_bridge(fd, n) && json_emit_bond(fd, n) && json_emit_macipvlan(fd, n) &&
            json_emit_vrf(fd, n) && json_emit_tunnel(fd, n) &&
            json_emit_overlay(fd, n) && json_emit_tuntap(fd, n) &&
            json_emit_ovpn(fd, n) && json_emit_offload(fd, n) &&

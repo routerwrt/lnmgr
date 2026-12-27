@@ -430,3 +430,96 @@ int kernel_bridge_params_set(const char *dev, enum bridge_param_kind kind,
         end_nest(&req.nh, info);
     return kernel_rtnl_ack(&req.nh);
 }
+
+/* Both full LINKINFO data and AF_BRIDGE PROTINFO use the same port
+ * attributes. Decode exact widths, with no intent defaults or limits. */
+int kernel_bridge_parse_data(const struct rtattr *data,
+                             struct bridge_observation *obs)
+{
+    int len = RTA_PAYLOAD(data);
+    unsigned count = obs->kind == BR_PARAMS_PORT ?
+                     BR_PARAM_PORT_COUNT : BR_PARAM_BR_COUNT;
+    for (struct rtattr *a = RTA_DATA(data); RTA_OK(a, len);
+         a = RTA_NEXT(a, len)) {
+        unsigned type = a->rta_type & NLA_TYPE_MASK;
+        if ((obs->kind == BR_PARAMS_PORT && type == IFLA_BRPORT_STATE) ||
+            (obs->kind == BR_PARAMS_BRIDGE && type == IFLA_BR_VLAN_FILTERING)) {
+            uint8_t v;
+            if (RTA_PAYLOAD(a) != sizeof(v))
+                return -EINVAL;
+            memcpy(&v, RTA_DATA(a), sizeof(v));
+            if (obs->kind == BR_PARAMS_PORT) {
+                obs->state_known = true;
+                obs->state = v;
+            } else {
+                obs->vlan_filtering_known = true;
+                obs->vlan_filtering = !!v;
+            }
+            continue;
+        }
+        for (unsigned i = 0; i < count; i++) {
+            const struct bridge_param_spec *s = &bridge_param_specs[obs->kind][i];
+            if (type != s->attr)
+                continue;
+            uint32_t v;
+            if (s->type == BR_PARAM_BOOL8) {
+                uint8_t x;
+                if (RTA_PAYLOAD(a) != sizeof(x))
+                    return -EINVAL;
+                memcpy(&x, RTA_DATA(a), sizeof(x));
+                v = !!x;
+            } else if (s->type == BR_PARAM_U16) {
+                uint16_t x;
+                if (RTA_PAYLOAD(a) != sizeof(x))
+                    return -EINVAL;
+                memcpy(&x, RTA_DATA(a), sizeof(x));
+                v = x;
+            } else {
+                if (RTA_PAYLOAD(a) != sizeof(v))
+                    return -EINVAL;
+                memcpy(&v, RTA_DATA(a), sizeof(v));
+            }
+            obs->params.value[i] = v;
+            obs->params.mask |= 1u << i;
+            break;
+        }
+    }
+    return len ? -EINVAL : 0;
+}
+
+int kernel_bridge_parse_linkinfo(const struct rtattr *info,
+                                 struct bridge_observation *obs)
+{
+    const struct rtattr *data = NULL, *slave_data = NULL;
+    bool bridge = false, port = false;
+    int len = RTA_PAYLOAD(info);
+    for (struct rtattr *a = RTA_DATA(info); RTA_OK(a, len);
+         a = RTA_NEXT(a, len)) {
+        switch (a->rta_type & NLA_TYPE_MASK) {
+        case IFLA_INFO_KIND:
+        case IFLA_INFO_SLAVE_KIND: {
+            bool match = RTA_PAYLOAD(a) == sizeof("bridge") &&
+                         !memcmp(RTA_DATA(a), "bridge", sizeof("bridge"));
+            if ((a->rta_type & NLA_TYPE_MASK) == IFLA_INFO_KIND)
+                bridge = match;
+            else
+                port = match;
+            break;
+        }
+        case IFLA_INFO_DATA:
+            data = a;
+            break;
+        case IFLA_INFO_SLAVE_DATA:
+            slave_data = a;
+            break;
+        }
+    }
+    if (len)
+        return -EINVAL;
+    if (!bridge && !port)
+        return 0;
+    obs->valid = true;
+    obs->kind = bridge ? BR_PARAMS_BRIDGE : BR_PARAMS_PORT;
+    data = bridge ? data : slave_data;
+    return data ? kernel_bridge_parse_data(data, obs) : 0;
+}

@@ -22,6 +22,7 @@
 #include "kernel/kernel_batadv.h"
 #include "kernel/kernel_vrf.h"
 #include "kernel/kernel_bond.h"
+#include "kernel/kernel_bridge.h"
 #include "kernel/kernel_macipvlan.h"
 #include "kernel/kernel_tunnel.h"
 #include "kernel/kernel_tuntap.h"
@@ -372,16 +373,68 @@ static bool apply_link_state(struct graph *g,
     return changed;
 }
 
-/* Protocol-only IPv6 notifications must not trigger Wi-Fi refreshes. */
+/* Protocol-only IPv6 and bridge notifications are not device activity. */
 static bool device_link_activity(const struct nlmsghdr *nh)
 {
     if (nh->nlmsg_type != RTM_NEWLINK && nh->nlmsg_type != RTM_DELLINK)
         return false;
     return nh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifinfomsg)) &&
-           ((const struct ifinfomsg *)NLMSG_DATA(nh))->ifi_family != AF_INET6;
+           ((const struct ifinfomsg *)NLMSG_DATA(nh))->ifi_family == AF_UNSPEC;
 }
 
-/* AF_BRIDGE VLAN notifications are not complete link observations. */
+/* STP transitions are AF_BRIDGE NEWLINK with nested PROTINFO. These
+ * are partial port updates, not link lifecycle or VLAN observations. */
+static bool apply_bridge_ifinfo(struct graph *g, const struct nlmsghdr *nh)
+{
+    if (nh->nlmsg_type != RTM_NEWLINK)
+        return false;
+    const struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    uint32_t master = 0;
+    const char *name = NULL;
+    const struct rtattr *data = NULL;
+    int len = IFLA_PAYLOAD(nh);
+    for (struct rtattr *a = IFLA_RTA(ifi); RTA_OK(a, len);
+         a = RTA_NEXT(a, len)) {
+        switch (a->rta_type & NLA_TYPE_MASK) {
+        case IFLA_MASTER:
+            if (RTA_PAYLOAD(a) != sizeof(master))
+                return false;
+            memcpy(&master, RTA_DATA(a), sizeof(master));
+            break;
+        case IFLA_IFNAME:
+            if (!RTA_PAYLOAD(a) || !memchr(RTA_DATA(a), 0, RTA_PAYLOAD(a)))
+                return false;
+            name = RTA_DATA(a);
+            break;
+        case IFLA_PROTINFO:
+            /* Older kernels use nla_nest_start_noflag(). A legacy
+             * one-byte PROTINFO is not a nested attribute stream. */
+            if (RTA_PAYLOAD(a) >= sizeof(struct rtattr))
+                data = a;
+            break;
+        }
+    }
+    if (len || !master || !data)
+        return false;
+    for (struct node *n = g->nodes; n; n = n->next) {
+        if (!n->link_known || !n->kernel_present ||
+            n->kernel_ifindex != (unsigned int)ifi->ifi_index ||
+            n->kernel_master_ifindex != master || (name && strcmp(name, n->id)))
+            continue;
+        struct bridge_observation obs = { .valid = true, .kind = BR_PARAMS_PORT };
+        if (n->bridge_observed) {
+            if (n->bridge_observed->kind != BR_PARAMS_PORT)
+                return false;
+            obs = *n->bridge_observed;
+        }
+        if (kernel_bridge_parse_data(data, &obs) ||
+            (!obs.params.mask && !obs.state_known))
+            return false;
+        return graph_observe_bridge(n, &obs);
+    }
+    return false;
+}
+
 bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
 {
     if (nh->nlmsg_type == RTM_NEWADDR || nh->nlmsg_type == RTM_DELADDR)
@@ -398,6 +451,8 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
         return false;
     if (ifi->ifi_family == AF_INET6)
         return apply_ipv6_ifinfo(g, nh);
+    if (ifi->ifi_family == AF_BRIDGE)
+        return apply_bridge_ifinfo(g, nh);
     if (ifi->ifi_family != AF_UNSPEC)
         return false;
 
@@ -410,6 +465,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     int ra_flags = -1;
     struct link_attrs attrs = {0};
     struct bond_observation bond = {0};
+    struct bridge_observation bridge = {0};
     struct macipvlan_observation macipvlan = {0};
     struct tunnel_observation tunnel = {0};
     struct overlay_observation overlay = {0};
@@ -448,6 +504,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
             batadv = kernel_batadv_linkinfo(rta);
             if (nh->nlmsg_type == RTM_NEWLINK &&
                 (kernel_bond_parse_linkinfo(rta, &bond) ||
+                 kernel_bridge_parse_linkinfo(rta, &bridge) ||
                  kernel_macipvlan_parse_linkinfo(rta, &macipvlan) ||
                  kernel_tunnel_parse_linkinfo(rta, &tunnel) ||
                  kernel_overlay_parse_linkinfo(rta, &overlay) ||
@@ -517,6 +574,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
                                 ovpn_mode, &can, &vrf);
     struct node *n = graph_find_node(g, ifname);
     if (n) {
+        changed |= graph_observe_bridge(n, &bridge);
         if (n->batadv_mesh_hint != batadv) {
             n->batadv_mesh_hint = batadv;
             n->link_attr_revision++;
@@ -728,6 +786,7 @@ void signal_netlink_invalidate(struct graph *g)
     signal_vrf_invalidate(g);
     for (struct node *n = g->nodes; n; n = n->next) {
         n->link_known = n->address_known = false;
+        graph_observe_bridge(n, NULL);
         observe_ra(n, -1);
         n->link_epoch++;
         n->address_epoch++;

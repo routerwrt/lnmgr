@@ -156,8 +156,14 @@ and UP (including Wi-Fi ports, whose administrative state stays external).
 Only selected fields are sent; explicit false/zero is distinct from omission.
 Kernel/driver errors surface as `bridge_set` or `bridge_port_set` and
 stop that activation attempt. Kernel STP controls actual forwarding state;
-lnmgr does not implement STP or manage FDB/MDB entries. No runtime
-reconciliation, polling or new observation is added. SAVE retains intent.
+lnmgr does not implement STP or manage FDB/MDB entries.
+STATUS/WATCH decode actual bridge and bridge-port parameters from the
+existing RTNL link snapshots (including actual slave kind). AF_BRIDGE
+NEWLINK PROTINFO updates merge port attributes, including STP port state,
+without touching general link state. VLAN-only and AF_BRIDGE DELLINK
+notifications do not imply device removal. The link revision changes
+only when observed values change; no bridge-specific requests or polling
+are needed. SAVE retains intent.
 
 ## Action errors
 

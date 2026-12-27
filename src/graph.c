@@ -29,6 +29,7 @@
 #include "features/features_tuntap.h"
 #include "features/features_vpn.h"
 #include "features/features_bridge.h"
+#include "kernel/kernel_bridge.h"
 #include "features/features_bridge_port.h"
 #include "features/features_address.h"
 #include "features/features_link_attrs.h"
@@ -579,7 +580,36 @@ bool graph_observe_link_attrs(struct node *n, const struct link_attrs *attrs)
 }
 
 /* Runtime-only; share the existing link revision with WATCH. Compare
- * actual fields, not structure padding. NULL denotes unknown/not a bond. */
+ * actual fields, not structure padding. NULL denotes unknown/not a bridge or port. */
+bool graph_observe_bridge(struct node *n, const struct bridge_observation *obs)
+{
+    struct bridge_observation *old = n->bridge_observed;
+    if (!obs || !obs->valid) {
+        if (!old)
+            return false;
+        free(old);
+        n->bridge_observed = NULL;
+    } else {
+        if (old && old->kind == obs->kind &&
+            old->params.mask == obs->params.mask &&
+            !memcmp(old->params.value, obs->params.value, sizeof(old->params.value)) &&
+            old->vlan_filtering_known == obs->vlan_filtering_known &&
+            old->vlan_filtering == obs->vlan_filtering &&
+            old->state_known == obs->state_known && old->state == obs->state)
+            return false;
+        if (!old) {
+            old = malloc(sizeof(*old));
+            if (!old)
+                return false;
+            n->bridge_observed = old;
+        }
+        *old = *obs;
+    }
+    n->link_attr_revision++;
+    return true;
+}
+
+/* Runtime-only bond observation. NULL denotes unknown/not a bond. */
 bool graph_observe_bond(struct node *n, const struct bond_observation *obs)
 {
     struct bond_observation *old = n->bond_observed;
@@ -863,6 +893,7 @@ bool graph_clear_link_attrs(struct node *n)
         changed |= graph_observe_ethtool_params(n, i, NULL);
     changed |= graph_observe_offload(n, 0, 0);
     changed |= graph_observe_bond(n, NULL);
+    changed |= graph_observe_bridge(n, NULL);
     changed |= graph_observe_macipvlan(n, NULL);
     changed |= graph_observe_tunnel(n, NULL);
     changed |= graph_observe_overlay(n, NULL);

@@ -247,6 +247,20 @@ SAVE contains configured values, never hardware or kernel readbacks.
 See [bridge_params.json](../examples/bridge_params.json) for all settings
 on test-only virtual links. STP may delay actual forwarding after link-up.
 
+STATUS and WATCH expose the actual attributes in `bridge` and
+`bridge-port` objects, including on passively monitored interfaces.
+They report all the above attributes, plus `bridge.vlan_filtering`
+and `bridge-port.state` (disabled, listening, learning, forwarding
+or blocking; unknown future states are numeric). The nested port state
+is the kernel STP state, not the top-level lnmgr readiness state.
+Observed `bridge.stp_state` is the kernel's numeric mode (0 disabled,
+1 kernel STP, 2 userspace STP), whereas intent accepts a boolean.
+Observed timers are seconds, including fractional seconds when needed.
+Missing fields are null; when the expected kind or membership is absent
+or unknown the corresponding observation object is null. Observed
+membership uses the existing `master_ifindex` and `master_matches`.
+VLAN membership lists remain intent-only. No additional polling is used.
+
 ## Passive monitoring and runtime changes
 
 To monitor a PPP interface that may appear later:

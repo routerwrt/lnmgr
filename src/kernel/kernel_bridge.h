@@ -22,6 +22,21 @@ struct bridge_param_spec {
     uint32_t max;
 };
 extern const struct bridge_param_spec bridge_param_specs[2][BR_PARAM_PORT_COUNT];
+/* Actual RTNL state, separate from configured intent. Timers are raw
+ * clock ticks until serialized; missing fields are explicitly unknown. */
+struct bridge_observation {
+    struct bridge_params params;
+    enum bridge_param_kind kind;
+    bool valid;
+    bool vlan_filtering_known, vlan_filtering;
+    bool state_known;
+    uint8_t state;
+};
+struct rtattr;
+int kernel_bridge_parse_data(const struct rtattr *data,
+                             struct bridge_observation *obs);
+int kernel_bridge_parse_linkinfo(const struct rtattr *info,
+                                 struct bridge_observation *obs);
 int kernel_bridge_params_set(const char *dev, enum bridge_param_kind kind,
                              const struct bridge_params *params);
 int kernel_bridge_create_pvid(const char *br, bool vlan_filtering,

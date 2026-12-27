@@ -61,6 +61,7 @@ struct observed_address;
 struct observed_route;
 struct observed_vrf;
 struct bond_observation;
+struct bridge_observation;
 struct macipvlan_observation;
 struct tunnel_observation;
 struct overlay_observation;
@@ -109,6 +110,7 @@ struct node {
     uint8_t link_address[LINK_ADDRESS_SIZE];
     bool link_mtu_known, link_address_known, link_alias_known;
     struct bond_observation *bond_observed; /* allocated only for kernel bonds */
+    struct bridge_observation *bridge_observed;
     bool bond_refresh_pending;
     struct batadv_observation *batadv_observed;
     bool batadv_mesh_hint, batadv_refresh_pending;
@@ -217,6 +219,7 @@ bool graph_clear_link_attrs(struct node *n);
 bool graph_observe_ethtool_params(struct node *n, enum ethtool_param_kind kind,
                                   const struct ethtool_param_observation *obs);
 bool graph_observe_offload(struct node *n, uint16_t known, uint16_t enabled);
+bool graph_observe_bridge(struct node *n, const struct bridge_observation *obs);
 bool graph_observe_bond(struct node *n, const struct bond_observation *obs);
 bool graph_observe_tunnel(struct node *n, const struct tunnel_observation *obs);
 /* A negative mode clears the observation. */
