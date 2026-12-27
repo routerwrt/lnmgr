@@ -794,9 +794,31 @@ None of the three support Ethernet MAC intent, IP addresses/routes,
 VLAN parents, master membership or Ethernet offload configuration.
 With auto:false, no creation or configuration occurs.
 
-SAVE retains CAN configuration and virtual peer intent only. Existing
-generic link observation applies to all three; CAN-specific runtime
-state, errors and flags are not yet observed. See
+SAVE retains CAN configuration and virtual peer intent only. See
 examples/basic_can.json; lmcan0 is an intentionally absent physical
 controller on a typical VM. Actual physical CAN testing needs a
 compatible controller, not a VCAN substitute.
+
+STATUS and WATCH report a runtime `can` object decoded from existing
+RTNL link dumps and notifications, including on generic netdev nodes.
+For physical CAN it contains actual controller state (ERROR-ACTIVE,
+ERROR-WARNING, ERROR-PASSIVE, BUS-OFF, STOPPED or SLEEPING), nominal and
+data bitrates/sample points, restart-ms, termination and all nine
+effective controller flags, using the same names as configuration.
+The controller's TX/RX error counters are reported as
+`"berr-counter":{"tx":...,"rx":...}`; cumulative controller statistics
+are in `stats` (re-started, bus-errors, arbit-lost, error-warn,
+error-pass, bus-off), using the iproute2 text labels. Missing attributes
+are null, not inferred zero/false. A reported data timing describes
+the last kernel snapshot, not proof that FD is enabled.
+
+VCAN and VXCAN report only the actual kind in the CAN object, without
+invented hardware state or counters; MTU and readiness remain in the
+generic link/signals fields. A missing CAN device or invalid observation
+epoch shows can:null on configured CAN nodes. As with other link
+observations, unchanged snapshots do not emit events; removal clears
+the observation. No new sockets, queries or timers are used. Drivers
+need not send RTNL updates for every error-counter or controller-state
+change; these fields are last observed values, not live samples on
+STATUS. CAN state is independent of graph readiness and never causes
+reconfiguration. SAVE remains configured intent.

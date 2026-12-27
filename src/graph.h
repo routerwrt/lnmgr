@@ -63,6 +63,7 @@ struct macipvlan_observation;
 struct tunnel_observation;
 struct overlay_observation;
 struct tuntap_observation;
+struct can_observation;
 
 /*
  * Dependency edge
@@ -108,6 +109,7 @@ struct node {
     struct tunnel_observation *tunnel_observed; /* allocated only for kernel tunnels */
     struct overlay_observation *overlay_observed; /* allocated only for UDP overlays */
     struct tuntap_observation *tuntap_observed; /* allocated only for kernel tun/tap */
+    struct can_observation *can_observed; /* allocated only for kernel CAN links */
     char *link_alias; /* NULL for known-empty or unknown; allocate only nonempty */
     struct observed_address *observed_addresses;
     uint32_t ipv4_revision, ipv6_revision; /* address-set changes only */
@@ -202,6 +204,7 @@ bool graph_observe_offload(struct node *n, uint16_t known, uint16_t enabled);
 bool graph_observe_bond(struct node *n, const struct bond_observation *obs);
 bool graph_observe_tunnel(struct node *n, const struct tunnel_observation *obs);
 /* A negative mode clears the observation. */
+bool graph_observe_can(struct node *n, const struct can_observation *obs);
 bool graph_observe_ovpn(struct node *n, int mode);
 bool graph_observe_tuntap(struct node *n, const struct tuntap_observation *obs);
 bool graph_observe_overlay(struct node *n, const struct overlay_observation *obs);

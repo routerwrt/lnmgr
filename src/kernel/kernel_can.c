@@ -7,8 +7,7 @@
 #include "kernel/kernel_link.h"
 #include "kernel/kernel_virtual.h"
 
-/* Read the current controller settings once, purely for idempotent
- * activation. No observation cache or polling is introduced here. */
+/* Shared decoder for activation and passive RTNL observation. */
 static bool read_value(const struct rtattr *a, void *out, size_t size)
 {
     if (RTA_PAYLOAD(a) != size)
@@ -17,39 +16,46 @@ static bool read_value(const struct rtattr *a, void *out, size_t size)
     return true;
 }
 
-static int read_can(const struct nlmsghdr *nh, struct can_attrs *obs)
+int kernel_can_parse_linkinfo(const struct rtattr *info, struct can_observation *obs)
 {
-    const struct ifinfomsg *ifi = NLMSG_DATA(nh);
-    const struct rtattr *data = NULL;
-    bool can = false;
-    int len = IFLA_PAYLOAD(nh);
-    for (const struct rtattr *a = IFLA_RTA(ifi); RTA_OK(a, len);
-         a = RTA_NEXT(a, len)) {
-        if ((a->rta_type & NLA_TYPE_MASK) != IFLA_LINKINFO)
-            continue;
-        int left = RTA_PAYLOAD(a);
-        for (const struct rtattr *i = RTA_DATA(a); RTA_OK(i, left);
-             i = RTA_NEXT(i, left)) {
-            switch (i->rta_type & NLA_TYPE_MASK) {
-            case IFLA_INFO_KIND:
-                can = RTA_PAYLOAD(i) == sizeof("can") &&
-                      !memcmp(RTA_DATA(i), "can", sizeof("can"));
-                break;
-            case IFLA_INFO_DATA:
-                data = i;
-                break;
-            }
+    const struct rtattr *data = NULL, *stats = NULL;
+    int len = RTA_PAYLOAD(info);
+    for (const struct rtattr *i = RTA_DATA(info); RTA_OK(i, len);
+         i = RTA_NEXT(i, len)) {
+        switch (i->rta_type & NLA_TYPE_MASK) {
+        case IFLA_INFO_KIND:
+            if (RTA_PAYLOAD(i) == sizeof("can") &&
+                !memcmp(RTA_DATA(i), "can", sizeof("can")))
+                obs->kind = CAN_LINK_PHYSICAL;
+            else if (RTA_PAYLOAD(i) == sizeof("vcan") &&
+                     !memcmp(RTA_DATA(i), "vcan", sizeof("vcan")))
+                obs->kind = CAN_LINK_VCAN;
+            else if (RTA_PAYLOAD(i) == sizeof("vxcan") &&
+                     !memcmp(RTA_DATA(i), "vxcan", sizeof("vxcan")))
+                obs->kind = CAN_LINK_VXCAN;
+            break;
+        case IFLA_INFO_DATA:
+            data = i;
+            break;
+        case IFLA_INFO_XSTATS:
+            stats = i;
+            break;
         }
-        if (left)
-            return -EPROTO;
     }
     if (len)
         return -EPROTO;
-    if (!can)
-        return -EINVAL;
+    /* Virtual CAN has no hardware controller or controller counters. */
+    if (obs->kind != CAN_LINK_PHYSICAL)
+        return 0;
+    if (stats) {
+        if (!read_value(stats, &obs->stats, sizeof(obs->stats)))
+            return -EPROTO;
+        obs->stats_known = true;
+    }
     if (!data)
         return 0;
 
+    struct can_attrs *aobs = &obs->attrs;
     len = RTA_PAYLOAD(data);
     for (const struct rtattr *a = RTA_DATA(data); RTA_OK(a, len);
          a = RTA_NEXT(a, len)) {
@@ -61,9 +67,9 @@ static int read_can(const struct nlmsghdr *nh, struct can_attrs *obs)
                 return -EPROTO;
             unsigned int k = (a->rta_type & NLA_TYPE_MASK) == IFLA_CAN_BITTIMING ?
                              CF_BITRATE : CF_DBITRATE;
-            obs->values[k] = bt.bitrate;
-            obs->values[k + 1] = bt.sample_point;
-            obs->fields |= CAN_FIELD(k) | CAN_FIELD(k + 1);
+            aobs->values[k] = bt.bitrate;
+            aobs->values[k + 1] = bt.sample_point;
+            aobs->fields |= CAN_FIELD(k) | CAN_FIELD(k + 1);
             break;
         }
         case IFLA_CAN_CTRLMODE: {
@@ -71,26 +77,62 @@ static int read_can(const struct nlmsghdr *nh, struct can_attrs *obs)
             if (!read_value(a, &cm, sizeof(cm)))
                 return -EPROTO;
             /* GETLINK reports flags, not the SET mask. */
-            obs->mask = UINT32_MAX;
-            obs->flags = cm.flags;
+            aobs->mask = CAN_CTRLMODE_LOOPBACK | CAN_CTRLMODE_LISTENONLY |
+                CAN_CTRLMODE_3_SAMPLES | CAN_CTRLMODE_ONE_SHOT |
+                CAN_CTRLMODE_BERR_REPORTING | CAN_CTRLMODE_FD |
+                CAN_CTRLMODE_FD_NON_ISO | CAN_CTRLMODE_PRESUME_ACK |
+                CAN_CTRLMODE_CC_LEN8_DLC;
+            aobs->flags = cm.flags & aobs->mask;
             break;
         }
-        case IFLA_CAN_RESTART_MS:
-            if (!read_value(a, &obs->values[CF_RESTART_MS], sizeof(uint32_t)))
+        case IFLA_CAN_STATE:
+            if (!read_value(a, &obs->state, sizeof(obs->state)))
                 return -EPROTO;
-            obs->fields |= CAN_FIELD(CF_RESTART_MS);
+            obs->state_known = true;
+            break;
+        case IFLA_CAN_BERR_COUNTER:
+            if (!read_value(a, &obs->berr, sizeof(obs->berr)))
+                return -EPROTO;
+            obs->berr_known = true;
+            break;
+        case IFLA_CAN_RESTART_MS:
+            if (!read_value(a, &aobs->values[CF_RESTART_MS], sizeof(uint32_t)))
+                return -EPROTO;
+            aobs->fields |= CAN_FIELD(CF_RESTART_MS);
             break;
         case IFLA_CAN_TERMINATION: {
             uint16_t term;
             if (!read_value(a, &term, sizeof(term)))
                 return -EPROTO;
-            obs->values[CF_TERMINATION] = term;
-            obs->fields |= CAN_FIELD(CF_TERMINATION);
+            aobs->values[CF_TERMINATION] = term;
+            aobs->fields |= CAN_FIELD(CF_TERMINATION);
             break;
         }
         }
     }
     return len ? -EPROTO : 0;
+}
+
+/* Reuse the same decoder for the existing one-shot activation read. */
+static int read_can(const struct nlmsghdr *nh, struct can_attrs *attrs)
+{
+    const struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    int len = IFLA_PAYLOAD(nh);
+    struct can_observation obs = {0};
+    for (const struct rtattr *a = IFLA_RTA(ifi); RTA_OK(a, len);
+         a = RTA_NEXT(a, len)) {
+        if ((a->rta_type & NLA_TYPE_MASK) == IFLA_LINKINFO) {
+            int ret = kernel_can_parse_linkinfo(a, &obs);
+            if (ret)
+                return ret;
+        }
+    }
+    if (len)
+        return -EPROTO;
+    if (obs.kind != CAN_LINK_PHYSICAL)
+        return -EINVAL;
+    *attrs = obs.attrs;
+    return 0;
 }
 
 static struct rtattr *put(struct nlmsghdr *nh, uint16_t type,

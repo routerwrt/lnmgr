@@ -25,6 +25,7 @@
 #include "features/features_tunnel.h"
 #include "features/features_overlay.h"
 #include "kernel/kernel_tuntap.h"
+#include "features/features_can.h"
 #include "kernel/kernel_virtual.h"
 #include <linux/if_tun.h>
 #include <linux/if_link.h>
@@ -929,6 +930,78 @@ static bool json_emit_tuntap(int fd, const struct node *n)
 #undef FLAG
 }
 
+static bool json_emit_can(int fd, const struct node *n)
+{
+    const struct can_observation *o = n->can_observed;
+    if (!o && !feature_can_kind(n->kind))
+        return true;
+    if (!o || !link_attrs_visible(n))
+        return fd_printf_nb(fd, ", \"can\": null");
+    const char *kind = o->kind == CAN_LINK_PHYSICAL ? "can" :
+                       o->kind == CAN_LINK_VCAN ? "vcan" : "vxcan";
+    if (o->kind != CAN_LINK_PHYSICAL)
+        return fd_printf_nb(fd, ", \"can\": { \"kind\": \"%s\" }", kind);
+
+    /* A CAN object has bounded fields; emit it in one write rather
+     * than consuming a socket buffer per individual flag/counter. */
+    char json[768];
+    size_t used = 0;
+#define APPEND(...) do { \
+    int count = snprintf(json + used, sizeof(json) - used, __VA_ARGS__); \
+    if (count < 0 || (size_t)count >= sizeof(json) - used) return false; \
+    used += (size_t)count; \
+} while (0)
+    APPEND(", \"can\": { \"kind\": \"%s\"", kind);
+    static const char *const states[] = {
+        [CAN_STATE_ERROR_ACTIVE] = "ERROR-ACTIVE",
+        [CAN_STATE_ERROR_WARNING] = "ERROR-WARNING",
+        [CAN_STATE_ERROR_PASSIVE] = "ERROR-PASSIVE",
+        [CAN_STATE_BUS_OFF] = "BUS-OFF",
+        [CAN_STATE_STOPPED] = "STOPPED",
+        [CAN_STATE_SLEEPING] = "SLEEPING",
+    };
+    if (o->state_known && o->state < ARRAY_SIZE(states) && states[o->state])
+        APPEND(", \"state\": \"%s\"", states[o->state]);
+    else
+        APPEND(", \"state\": null");
+
+    const struct can_attrs *a = &o->attrs;
+    for (unsigned int k = 0; k < CF_COUNT; k++) {
+        uint32_t v = a->values[k];
+        APPEND(", \"%s\": ", can_field_names[k]);
+        if (!(a->fields & CAN_FIELD(k)) ||
+            ((k == CF_BITRATE || k == CF_DBITRATE) && (!v || v == UINT32_MAX)))
+            APPEND("null");
+        else if (k == CF_SAMPLE_POINT || k == CF_DSAMPLE_POINT)
+            APPEND("%u.%03u", v / 1000, v % 1000);
+        else
+            APPEND("%u", v);
+    }
+    for (unsigned int k = 0; k < CAN_MODE_COUNT; k++) {
+        uint32_t bit = can_modes[k].bit;
+        APPEND(", \"%s\": %s", can_modes[k].name,
+               tuntap_bool(a->mask & bit, a->flags & bit));
+    }
+    if (o->berr_known)
+        APPEND(", \"berr-counter\": { \"tx\": %u, \"rx\": %u }",
+               (unsigned)o->berr.txerr, (unsigned)o->berr.rxerr);
+    else
+        APPEND(", \"berr-counter\": null");
+
+    if (o->stats_known) {
+        const struct can_device_stats *st = &o->stats;
+        APPEND(", \"stats\": { \"re-started\": %u, \"bus-errors\": %u, "
+               "\"arbit-lost\": %u, \"error-warn\": %u, \"error-pass\": %u, "
+               "\"bus-off\": %u }", st->restarts, st->bus_error,
+               st->arbitration_lost, st->error_warning,
+               st->error_passive, st->bus_off);
+    } else
+        APPEND(", \"stats\": null");
+    APPEND(" }");
+#undef APPEND
+    return write_all(fd, json, used);
+}
+
 static bool json_emit_offload(int fd, const struct node *n)
 {
     if (!netdev_node(n))
@@ -1195,7 +1268,7 @@ static bool json_emit_node_status(int fd, struct node *n,
            json_emit_bond(fd, n) && json_emit_macipvlan(fd, n) &&
            json_emit_vrf(fd, n) && json_emit_tunnel(fd, n) &&
            json_emit_overlay(fd, n) && json_emit_tuntap(fd, n) &&
-           json_emit_ovpn(fd, n) && json_emit_offload(fd, n);
+           json_emit_ovpn(fd, n) && json_emit_offload(fd, n) && json_emit_can(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,

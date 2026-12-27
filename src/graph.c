@@ -731,6 +731,38 @@ bool graph_observe_tuntap(struct node *n, const struct tuntap_observation *obs)
     return true;
 }
 
+bool graph_observe_can(struct node *n, const struct can_observation *obs)
+{
+    struct can_observation *old = n->can_observed;
+    if (!obs || !obs->kind) {
+        if (!old)
+            return false;
+        free(old);
+        n->can_observed = NULL;
+    } else {
+        const struct can_attrs *a = &obs->attrs;
+        if (old && old->kind == obs->kind &&
+            old->attrs.fields == a->fields && old->attrs.mask == a->mask &&
+            old->attrs.flags == a->flags &&
+            !memcmp(old->attrs.values, a->values, sizeof(a->values)) &&
+            old->state_known == obs->state_known && old->state == obs->state &&
+            old->berr_known == obs->berr_known &&
+            old->berr.txerr == obs->berr.txerr && old->berr.rxerr == obs->berr.rxerr &&
+            old->stats_known == obs->stats_known &&
+            !memcmp(&old->stats, &obs->stats, sizeof(obs->stats)))
+            return false;
+        if (!old) {
+            old = malloc(sizeof(*old));
+            if (!old)
+                return false;
+            n->can_observed = old;
+        }
+        *old = *obs;
+    }
+    n->link_attr_revision++;
+    return true;
+}
+
 bool graph_observe_ovpn(struct node *n, int mode)
 {
     bool known = mode >= 0;
@@ -773,6 +805,7 @@ bool graph_clear_link_attrs(struct node *n)
     changed |= graph_observe_overlay(n, NULL);
     changed |= graph_observe_tuntap(n, NULL);
     changed |= graph_observe_ovpn(n, -1);
+    changed |= graph_observe_can(n, NULL);
     return changed;
 }
 

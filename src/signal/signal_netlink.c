@@ -23,6 +23,7 @@
 #include "kernel/kernel_macipvlan.h"
 #include "kernel/kernel_tunnel.h"
 #include "kernel/kernel_tuntap.h"
+#include "kernel/kernel_can.h"
 #include "kernel/kernel_virtual.h"
 
 /* private netlink socket */
@@ -228,6 +229,7 @@ static bool apply_link_state(struct graph *g,
                              const struct overlay_observation *overlay,
                              const struct tuntap_observation *tuntap,
                              int ovpn_mode,
+                             const struct can_observation *can,
                              const struct vrf_link_info *vrf)
 {
     bool changed = false;
@@ -277,6 +279,7 @@ static bool apply_link_state(struct graph *g,
     changed |= graph_observe_overlay(n, overlay);
     changed |= graph_observe_tuntap(n, tuntap);
     changed |= graph_observe_ovpn(n, ovpn_mode);
+    changed |= graph_observe_can(n, can);
 
     /* ---- signals ---- */
     changed |= graph_set_signal(g, ifname, "carrier",
@@ -322,6 +325,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     struct overlay_observation overlay = {0};
     struct tuntap_observation tuntap = {0};
     int ovpn_mode = -1;
+    struct can_observation can = {0};
     struct vrf_link_info vrf = {0};
     int attrlen = IFLA_PAYLOAD(nh);
     for (struct rtattr *rta = IFLA_RTA(ifi); RTA_OK(rta, attrlen);
@@ -351,7 +355,8 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
                  kernel_tunnel_parse_linkinfo(rta, &tunnel) ||
                  kernel_overlay_parse_linkinfo(rta, &overlay) ||
                  kernel_tuntap_parse_linkinfo(rta, &tuntap) ||
-                 kernel_ovpn_parse_linkinfo(rta, &ovpn_mode)))
+                 kernel_ovpn_parse_linkinfo(rta, &ovpn_mode) ||
+                 kernel_can_parse_linkinfo(rta, &can)))
                 return false;
             if (nh->nlmsg_type == RTM_NEWLINK &&
                 kernel_vrf_parse_linkinfo(rta, &vrf)) {
@@ -400,7 +405,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     changed |= apply_link_state(g, ifname, ifi->ifi_flags,
                                 (unsigned int)ifi->ifi_index, master,
                                 &attrs, &bond, &macipvlan, &tunnel, &overlay, &tuntap,
-                                ovpn_mode, &vrf);
+                                ovpn_mode, &can, &vrf);
     changed |= observe_ipvlan_siblings(g, (unsigned int)ifi->ifi_index, &macipvlan);
     return changed;
 }

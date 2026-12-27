@@ -10,15 +10,12 @@
 #include "features/features_link_attrs.h"
 #include "kernel/kernel_virtual.h"
 
-static const char *const fields[CF_COUNT] = {
+const char *const can_field_names[CF_COUNT] = {
     [CF_BITRATE] = "bitrate", [CF_SAMPLE_POINT] = "sample-point",
     [CF_DBITRATE] = "dbitrate", [CF_DSAMPLE_POINT] = "dsample-point",
     [CF_RESTART_MS] = "restart-ms", [CF_TERMINATION] = "termination",
 };
-static const struct {
-    const char *name;
-    uint32_t bit;
-} modes[] = {
+const struct can_mode_desc can_modes[CAN_MODE_COUNT] = {
     {"loopback", CAN_CTRLMODE_LOOPBACK},
     {"listen-only", CAN_CTRLMODE_LISTENONLY},
     {"triple-sampling", CAN_CTRLMODE_3_SAMPLES},
@@ -72,7 +69,7 @@ static int can_parse(const char *js, const jsmntok_t *toks,
         i = tok_skip(toks, i);
         unsigned int k;
         for (k = 0; k < CF_COUNT; k++)
-            if (!jsoneq(js, key, fields[k]))
+            if (!jsoneq(js, key, can_field_names[k]))
                 break;
         if (k < CF_COUNT) {
             uint32_t *v = &a->values[k];
@@ -86,16 +83,16 @@ static int can_parse(const char *js, const jsmntok_t *toks,
                 goto invalid;
             a->fields |= CAN_FIELD(k);
         } else {
-            for (k = 0; k < ARRAY_SIZE(modes); k++)
-                if (!jsoneq(js, key, modes[k].name))
+            for (k = 0; k < CAN_MODE_COUNT; k++)
+                if (!jsoneq(js, key, can_modes[k].name))
                     break;
             int b;
-            if (k == ARRAY_SIZE(modes) || (a->mask & modes[k].bit) ||
+            if (k == CAN_MODE_COUNT || (a->mask & can_modes[k].bit) ||
                 tok_bool(js, val, &b))
                 goto invalid;
-            a->mask |= modes[k].bit;
+            a->mask |= can_modes[k].bit;
             if (b)
-                a->flags |= modes[k].bit;
+                a->flags |= can_modes[k].bit;
         }
     }
 
@@ -159,18 +156,18 @@ void feature_can_save(struct node *n, int fd)
     for (unsigned int k = 0; k < CF_COUNT; k++) {
         if (!(a->fields & CAN_FIELD(k)))
             continue;
-        dprintf(fd, "%s \"%s\": ", first ? "" : ",", fields[k]);
+        dprintf(fd, "%s \"%s\": ", first ? "" : ",", can_field_names[k]);
         first = false;
         if (k == CF_SAMPLE_POINT || k == CF_DSAMPLE_POINT)
             dprintf(fd, "0.%03u", a->values[k]);
         else
             dprintf(fd, "%u", a->values[k]);
     }
-    for (unsigned int k = 0; k < ARRAY_SIZE(modes); k++) {
-        if (!(a->mask & modes[k].bit))
+    for (unsigned int k = 0; k < CAN_MODE_COUNT; k++) {
+        if (!(a->mask & can_modes[k].bit))
             continue;
-        dprintf(fd, "%s \"%s\": %s", first ? "" : ",", modes[k].name,
-                a->flags & modes[k].bit ? "true" : "false");
+        dprintf(fd, "%s \"%s\": %s", first ? "" : ",", can_modes[k].name,
+                a->flags & can_modes[k].bit ? "true" : "false");
         first = false;
     }
     dprintf(fd, " }");

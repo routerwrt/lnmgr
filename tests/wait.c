@@ -29,6 +29,7 @@
 #include <linux/if_tunnel.h>
 #include <linux/if_tun.h>
 #include "kernel/kernel_tuntap.h"
+#include "kernel/kernel_can.h"
 #include "kernel/kernel_ethtool.h"
 #include <linux/ip6_tunnel.h>
 
@@ -1777,6 +1778,194 @@ static void test_ovpn_observation(void)
     puts("OVPN mode observation and watch: OK");
 }
 
+/* Build genuine nested RTNL link info, including XSTATS before KIND. */
+static bool observe_can(struct graph *g, const char *name, uint32_t index,
+                        const char *kind, const struct can_observation *o,
+                        bool malformed)
+{
+    union { struct nlmsghdr nh; char buf[512]; } msg = {0};
+    struct nlmsghdr *nh = &msg.nh;
+    nh->nlmsg_type = RTM_NEWLINK;
+    nh->nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+    struct ifinfomsg *ifi = NLMSG_DATA(nh);
+    ifi->ifi_index = index;
+    ifi->ifi_flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
+    bond_test_attr(nh, IFLA_IFNAME, name, strlen(name) + 1);
+    struct rtattr *info = bond_test_attr(nh, IFLA_LINKINFO | NLA_F_NESTED, NULL, 0);
+    if (o) {
+        const struct can_attrs *a = &o->attrs;
+        struct rtattr *data = bond_test_attr(nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
+        if (a->fields & CAN_FIELD(CF_BITRATE)) {
+            struct can_bittiming bt = { .bitrate = a->values[CF_BITRATE],
+                .sample_point = a->values[CF_SAMPLE_POINT] };
+            bond_test_attr(nh, IFLA_CAN_BITTIMING, &bt, sizeof(bt));
+        }
+        if (a->fields & CAN_FIELD(CF_DBITRATE)) {
+            struct can_bittiming bt = { .bitrate = a->values[CF_DBITRATE],
+                .sample_point = a->values[CF_DSAMPLE_POINT] };
+            bond_test_attr(nh, IFLA_CAN_DATA_BITTIMING, &bt, sizeof(bt));
+        }
+        if (a->mask) {
+            /* The kernel's GETLINK mask is zero, unlike SETLINK. */
+            struct can_ctrlmode cm = { .flags = a->flags };
+            bond_test_attr(nh, IFLA_CAN_CTRLMODE, &cm, sizeof(cm));
+        }
+        if (a->fields & CAN_FIELD(CF_RESTART_MS))
+            bond_test_attr(nh, IFLA_CAN_RESTART_MS, &a->values[CF_RESTART_MS], sizeof(uint32_t));
+        if (a->fields & CAN_FIELD(CF_TERMINATION)) {
+            uint16_t term = a->values[CF_TERMINATION];
+            bond_test_attr(nh, IFLA_CAN_TERMINATION, &term, sizeof(term));
+        }
+        if (o->state_known)
+            bond_test_attr(nh, IFLA_CAN_STATE, &o->state, sizeof(o->state));
+        if (o->berr_known)
+            bond_test_attr(nh, IFLA_CAN_BERR_COUNTER, &o->berr,
+                           malformed ? 1 : sizeof(o->berr));
+        /* Ignore unknown future attributes. */
+        bond_test_attr(nh, 123, NULL, 0);
+        bond_test_end(nh, data);
+        if (o->stats_known)
+            bond_test_attr(nh, IFLA_INFO_XSTATS, &o->stats, sizeof(o->stats));
+    }
+    bond_test_attr(nh, IFLA_INFO_KIND, kind, strlen(kind) + 1);
+    bond_test_end(nh, info);
+    assert(nh->nlmsg_len <= sizeof(msg));
+    return signal_netlink_apply(g, nh);
+}
+
+static void test_can_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"id\":\"can0\",\"type\":\"can\",\"enabled\":true,"
+           "\"auto\":false,\"can\":{\"bitrate\":250000,\"loopback\":false}}"));
+    assert(!config_add_node_json(g, "{\"id\":\"vc0\",\"type\":\"vcan\",\"enabled\":true,\"auto\":false}"));
+    assert(!config_add_node_json(g, "{\"id\":\"vx0\",\"type\":\"vxcan\",\"enabled\":true,"
+           "\"auto\":false,\"peer\":\"vx1\"}"));
+    assert(!config_add_node_json(g, "{\"id\":\"gen0\",\"type\":\"netdev\",\"enabled\":true,\"auto\":false}"));
+    struct node *n = graph_find_node(g, "can0");
+    n->actions = &count_ops;
+    action_calls = 0;
+    int w = request(g, "SUBSCRIBE can0\n", SOCKET_KEEP);
+    expect_line_contains(w, "\"can\": null");
+
+    struct can_observation o = {
+        .attrs = { .fields = (1u << CF_COUNT) - 1, .mask = UINT32_MAX,
+            .values = { 500000, 875, 2000000, 800, 100, 120 },
+            .flags = CAN_CTRLMODE_LOOPBACK | CAN_CTRLMODE_LISTENONLY |
+                CAN_CTRLMODE_3_SAMPLES | CAN_CTRLMODE_ONE_SHOT |
+                CAN_CTRLMODE_BERR_REPORTING | CAN_CTRLMODE_FD |
+                CAN_CTRLMODE_FD_NON_ISO | CAN_CTRLMODE_PRESUME_ACK |
+                CAN_CTRLMODE_CC_LEN8_DLC },
+        .state = CAN_STATE_ERROR_ACTIVE, .state_known = true,
+        .berr_known = true, .stats_known = true,
+        .berr = { .txerr = 0, .rxerr = 1 },
+        .stats = { .bus_error = 123, .arbitration_lost = 4,
+                   .error_warning = 5, .error_passive = 6, .bus_off = 7, .restarts = 8 },
+    };
+    assert(observe_can(g, "can0", 40, "can", &o, false));
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"can\": { \"kind\": \"can\", \"state\": \"ERROR-ACTIVE\", "
+        "\"bitrate\": 500000, \"sample-point\": 0.875, \"dbitrate\": 2000000, "
+        "\"dsample-point\": 0.800, \"restart-ms\": 100, \"termination\": 120, "
+        "\"loopback\": true, \"listen-only\": true, \"triple-sampling\": true, "
+        "\"one-shot\": true, \"berr-reporting\": true, \"fd\": true, "
+        "\"fd-non-iso\": true, \"presume-ack\": true, \"cc-len8-dlc\": true, "
+        "\"berr-counter\": { \"tx\": 0, \"rx\": 1 }, \"stats\": { \"re-started\": 8, "
+        "\"bus-errors\": 123, \"arbit-lost\": 4, \"error-warn\": 5, \"error-pass\": 6, \"bus-off\": 7 } }");
+    int fd = request(g, "STATUS can0\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"state\": \"ERROR-ACTIVE\"");
+    close(fd);
+    assert(n->can_observed && !n->activated);
+
+    assert(!observe_can(g, "can0", 40, "can", &o, false));
+    o.attrs.flags |= CAN_CTRLMODE_TDC_AUTO;
+    assert(!observe_can(g, "can0", 40, "can", &o, false));
+    o.berr.rxerr = 100;
+    assert(!observe_can(g, "can0", 40, "can", &o, true));
+    socket_notify_subscribers(g, true);
+    expect_pending(w);
+    assert(n->can_observed->berr.rxerr == 1);
+
+    /* Counter-only changes and state-only changes generate events. */
+    assert(observe_can(g, "can0", 40, "can", &o, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"berr-counter\": { \"tx\": 0, \"rx\": 100 }");
+    o.stats.bus_error++;
+    assert(observe_can(g, "can0", 40, "can", &o, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"bus-errors\": 124");
+    static const char *const states[] = {
+        "\"state\": \"ERROR-WARNING\"", "\"state\": \"ERROR-PASSIVE\"",
+        "\"state\": \"BUS-OFF\"", "\"state\": \"STOPPED\"", "\"state\": \"SLEEPING\""
+    };
+    for (unsigned int k = 0; k < ARRAY_SIZE(states); k++) {
+        o.state = CAN_STATE_ERROR_WARNING + k;
+        assert(observe_can(g, "can0", 40, "can", &o, false));
+        socket_notify_subscribers(g, true);
+        expect_line_contains(w, states[k]);
+    }
+    o.attrs.flags = 0;
+    assert(observe_can(g, "can0", 40, "can", &o, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"loopback\": false, \"listen-only\": false, \"triple-sampling\": false, "
+        "\"one-shot\": false, \"berr-reporting\": false, \"fd\": false, "
+        "\"fd-non-iso\": false, \"presume-ack\": false, \"cc-len8-dlc\": false");
+    fd = request(g, "SAVE\n", SOCKET_MUTATE);
+    expect_line_filtered(fd, "\"can\": { \"bitrate\": 250000, \"loopback\": false }", "\"berr-counter\"");
+    close(fd);
+
+    /* Missing attributes are unknown, not zero/false. Virtual links
+     * only have a kind; their MTU lives in the generic link object. */
+    assert(observe_can(g, "can0", 40, "can", NULL, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"can\": { \"kind\": \"can\", \"state\": null, "
+        "\"bitrate\": null, \"sample-point\": null, \"dbitrate\": null, "
+        "\"dsample-point\": null, \"restart-ms\": null, \"termination\": null, "
+        "\"loopback\": null, \"listen-only\": null, \"triple-sampling\": null, "
+        "\"one-shot\": null, \"berr-reporting\": null, \"fd\": null, "
+        "\"fd-non-iso\": null, \"presume-ack\": null, \"cc-len8-dlc\": null, "
+        "\"berr-counter\": null, \"stats\": null }");
+    assert(observe_can(g, "vc0", 41, "vcan", NULL, false));
+    assert(observe_can(g, "vx0", 42, "vxcan", NULL, false));
+    assert(observe_can(g, "gen0", 43, "can", &o, false));
+    fd = request(g, "STATUS vc0\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"can\": { \"kind\": \"vcan\" }");
+    close(fd);
+    fd = request(g, "STATUS vx0\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"can\": { \"kind\": \"vxcan\" }");
+    close(fd);
+    fd = request(g, "STATUS gen0\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"can\": { \"kind\": \"can\", \"state\": \"SLEEPING\"");
+    close(fd);
+
+    assert(observe_can(g, "can0", 40, "can", &o, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"state\": \"SLEEPING\"");
+    signal_netlink_invalidate(g);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"can\": null");
+    assert(observe_can(g, "can0", 40, "can", &o, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"state\": \"SLEEPING\"");
+    assert(observe_link(g, "can0", 40, 0, 0, AF_UNSPEC, RTM_DELLINK));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"can\": null");
+    assert(!n->can_observed);
+    assert(observe_can(g, "can0", 50, "can", &o, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"state\": \"SLEEPING\"");
+    assert(observe_can(g, "can0", 51, "dummy", NULL, false));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(w, "\"can\": null");
+    assert(!n->can_observed && !action_calls);
+    close(w);
+    reap_disconnected();
+    graph_destroy(g);
+    puts("CAN controller and virtual CAN observation and watch: OK");
+}
+
 static void test_offload_observation(void)
 {
     struct graph *g = graph_create();
@@ -3366,6 +3555,7 @@ int main(void)
     test_ipsec_observation();
     test_tuntap_observation();
     test_ovpn_observation();
+    test_can_observation();
     test_route_observation();
     test_vrf_observation();
     test_external_netdevs();
