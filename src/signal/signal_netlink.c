@@ -19,6 +19,7 @@
 #include "signal_address.h"
 #include "signal_route.h"
 #include "signal_vrf.h"
+#include "kernel/kernel_batadv.h"
 #include "kernel/kernel_vrf.h"
 #include "kernel/kernel_bond.h"
 #include "kernel/kernel_macipvlan.h"
@@ -403,6 +404,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
     uint32_t lower = 0;
     bool remote_lower = false;
     bool wireless = false;
+    bool batadv = false;
     int ra_flags = -1;
     struct link_attrs attrs = {0};
     struct bond_observation bond = {0};
@@ -441,6 +443,7 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
             wireless = true;
             break;
         case IFLA_LINKINFO:
+            batadv = kernel_batadv_linkinfo(rta);
             if (nh->nlmsg_type == RTM_NEWLINK &&
                 (kernel_bond_parse_linkinfo(rta, &bond) ||
                  kernel_macipvlan_parse_linkinfo(rta, &macipvlan) ||
@@ -483,6 +486,11 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
                           old && old->kernel_ifindex == (unsigned int)ifi->ifi_index ?
                           old->kernel_master_ifindex : 0);
     }
+    /* Refresh hardif observations when their actual master changes or
+     * emits a link event (even for an untracked mesh). */
+    for (struct node *port = g->nodes; port; port = port->next)
+        if (port->kernel_master_ifindex == (unsigned int)ifi->ifi_index)
+            port->batadv_refresh_pending = true;
     if (nh->nlmsg_type == RTM_DELLINK) {
         bool changed = signal_vrf_apply(g, (unsigned int)ifi->ifi_index, NULL);
         struct node *n = graph_find_node(g, ifname);
@@ -506,6 +514,14 @@ bool signal_netlink_apply(struct graph *g, const struct nlmsghdr *nh)
                                 &attrs, &bond, &macipvlan, &tunnel, &overlay, &tuntap,
                                 ovpn_mode, &can, &vrf);
     struct node *n = graph_find_node(g, ifname);
+    if (n) {
+        if (n->batadv_mesh_hint != batadv) {
+            n->batadv_mesh_hint = batadv;
+            n->link_attr_revision++;
+            changed = true;
+        }
+        n->batadv_refresh_pending = batadv || master || n->batadv_observed;
+    }
     if (ra_flags >= 0 || (nh->nlmsg_flags & NLM_F_MULTI))
         changed |= observe_ra(n, ra_flags);
     changed |= observe_ipvlan_siblings(g, (unsigned int)ifi->ifi_index, &macipvlan);

@@ -29,6 +29,9 @@ static const struct {
     [BAT_THROUGHPUT_OVERRIDE] = { "throughput_override", false },
 };
 
+const char *batadv_option_name(unsigned i) { return options[i].name; }
+bool batadv_option_boolean(unsigned i) { return options[i].boolean; }
+
 static int parse_value(const char *js, const jsmntok_t *t, unsigned opt,
                        uint32_t *value)
 {

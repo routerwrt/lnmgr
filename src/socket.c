@@ -26,6 +26,7 @@
 #include "kernel/kernel_ethtool.h"
 #include "kernel/kernel_route.h"
 #include "features/features_bond.h"
+#include "features/features_batadv.h"
 #include "features/features_macipvlan.h"
 #include "features/features_tunnel.h"
 #include "features/features_overlay.h"
@@ -1192,6 +1193,45 @@ static bool json_emit_offload(int fd, const struct node *n)
     return fd_printf_nb(fd, " }");
 }
 
+static bool json_emit_batadv(int fd, const struct node *n)
+{
+    const struct batadv_observation *o = n->batadv_observed;
+    bool hard = o ? o->hard_ifindex != 0 :
+                n->topo.master && n->topo.master->kind == KIND_L2_BATADV;
+    if (!o && !hard && !n->batadv_mesh_hint && n->kind != KIND_L2_BATADV)
+        return true;
+    if (!fd_printf_nb(fd, ", \"%s\": ", hard ? "batadv-hardif" : "batadv"))
+        return false;
+    if (!o || !link_attrs_visible(n))
+        return write_all(fd, "null", 4);
+    if (!write_all(fd, "{ ", 2))
+        return false;
+    if (hard && !fd_printf_nb(fd, "\"mesh_ifindex\": %u, \"active\": %s, ",
+                              o->mesh_ifindex, o->active ? "true" : "false"))
+        return false;
+    unsigned first = hard ? BAT_HARD_HOP_PENALTY : 0;
+    unsigned end = hard ? BAT_OPTION_COUNT : BAT_HARD_HOP_PENALTY;
+    for (unsigned i = first; i < end; i++) {
+        if (!fd_printf_nb(fd, "%s\"%s\": ", i == first ? "" : ", ",
+                          batadv_option_name(i)))
+            return false;
+        uint32_t v = o->attrs.value[i];
+        if (!(o->attrs.mask & (1u << i))) {
+            if (!write_all(fd, "null", 4))
+                return false;
+        } else if (i == BAT_ROUTING_ALGO) {
+            if (!fd_printf_nb(fd, "\"%s\"", batadv_algo_name(v)))
+                return false;
+        } else if (batadv_option_boolean(i)) {
+            if (!fd_printf_nb(fd, "%s", v ? "true" : "false"))
+                return false;
+        } else if (!fd_printf_nb(fd, "%" PRIu64,
+                                 (uint64_t)v * (i == BAT_THROUGHPUT_OVERRIDE ? 100 : 1)))
+            return false;
+    }
+    return write_all(fd, " }", 2);
+}
+
 static bool json_emit_ovpn(int fd, const struct node *n)
 {
     if (!n->ovpn_mode_known && n->kind != KIND_LINK_OVPN)
@@ -1456,7 +1496,8 @@ static bool json_emit_node_status(int fd, struct node *n,
            json_emit_bond(fd, n) && json_emit_macipvlan(fd, n) &&
            json_emit_vrf(fd, n) && json_emit_tunnel(fd, n) &&
            json_emit_overlay(fd, n) && json_emit_tuntap(fd, n) &&
-           json_emit_ovpn(fd, n) && json_emit_offload(fd, n) && json_emit_can(fd, n);
+           json_emit_ovpn(fd, n) && json_emit_offload(fd, n) && json_emit_can(fd, n) &&
+           json_emit_batadv(fd, n);
 }
 
 static bool socket_send_event(int fd, struct node *n,

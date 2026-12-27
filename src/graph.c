@@ -791,6 +791,32 @@ bool graph_observe_offload(struct node *n, uint16_t known, uint16_t enabled)
     return true;
 }
 
+bool graph_observe_batadv(struct node *n, const struct batadv_observation *obs)
+{
+    struct batadv_observation *old = n->batadv_observed;
+    if (!obs) {
+        if (!old)
+            return false;
+        free(old);
+        n->batadv_observed = NULL;
+    } else {
+        if (old && old->mesh_ifindex == obs->mesh_ifindex &&
+            old->hard_ifindex == obs->hard_ifindex && old->active == obs->active &&
+            old->attrs.mask == obs->attrs.mask &&
+            !memcmp(old->attrs.value, obs->attrs.value, sizeof(obs->attrs.value)))
+            return false;
+        if (!old) {
+            old = malloc(sizeof(*old));
+            if (!old)
+                return false;
+            n->batadv_observed = old;
+        }
+        *old = *obs;
+    }
+    n->link_attr_revision++;
+    return true;
+}
+
 bool graph_clear_link_attrs(struct node *n)
 {
     bool changed = n->link_mtu_known || n->link_address_known ||
@@ -803,6 +829,8 @@ bool graph_clear_link_attrs(struct node *n)
     if (changed)
         n->link_attr_revision++;
     n->bond_refresh_pending = false;
+    n->batadv_refresh_pending = n->batadv_mesh_hint = false;
+    changed |= graph_observe_batadv(n, NULL);
     n->offload_refresh_pending = false;
     changed |= graph_observe_offload(n, 0, 0);
     changed |= graph_observe_bond(n, NULL);

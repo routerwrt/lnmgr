@@ -255,5 +255,13 @@ Existing foreign masters are not detached. Configuration does not require
 batctl or sysfs writes. Wireless mesh creation, channel selection and security
 remain external (for example, iw/hostapd/wpa_supplicant). Mesh routing,
 forwarding and neighbour discovery remain in the kernel.
-`SAVE` returns configured intent; BATMAN-adv-specific live observation is
-not included in this initial implementation.
+`STATUS` and `WATCH` report observed `batadv` mesh attributes and
+`batadv-hardif` settings, actual `mesh_ifindex`, and the driver's
+`active` flag. Missing optional attributes are null (for example,
+BATMAN_V-specific attributes on a BATMAN_IV-only kernel). A missing or
+unreadable mesh/hardif observation is null on configured nodes.
+Snapshots are refreshed at discovery, on relevant RTNL link changes,
+and on BATMAN-adv configuration multicast notifications. There is no
+periodic polling. Internal activity transitions without a kernel
+notification may therefore remain stale until the next relevant event.
+`SAVE` returns configured intent only.

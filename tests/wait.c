@@ -15,6 +15,7 @@
 #include <limits.h>
 
 #include "graph.h"
+#include "kernel/kernel_batadv.h"
 #include "config.h"
 #include "link_observation.h"
 #include "socket.h"
@@ -3879,6 +3880,66 @@ static void test_sta_signals(void)
     puts("STA status/watch/wait and intent: OK");
 }
 
+static void test_batadv_observation(void)
+{
+    struct graph *g = graph_create();
+    assert(g);
+    struct node *m = graph_add_node(g, "mesh", KIND_L2_BATADV);
+    struct node *h = graph_add_node(g, "hard", KIND_LINK_ETHERNET);
+    assert(m && h);
+    m->link_known = h->link_known = true;
+    m->kernel_present = h->kernel_present = true;
+    m->kernel_ifindex = 7;
+    h->kernel_ifindex = 8;
+    h->kernel_master_ifindex = 7;
+    h->topo.master = m;
+    int watch = request(g, "SUBSCRIBE hard\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"batadv-hardif\": null");
+    int mw = request(g, "SUBSCRIBE mesh\n", SOCKET_KEEP);
+    expect_line_contains(mw, "\"batadv\": null");
+    struct batadv_observation mo = {
+        .mesh_ifindex = 7,
+        .attrs = { .mask = (1u << BAT_HARD_HOP_PENALTY) - 1,
+                   .value = { [BAT_ROUTING_ALGO] = 1, [BAT_ORIG_INTERVAL] = 1200,
+                              [BAT_HOP_PENALTY] = 25, [BAT_AGGREGATION] = 1,
+                              [BAT_FRAGMENTATION] = 1, [BAT_BLA] = 1,
+                              [BAT_DAT] = 1, [BAT_MULTICAST_FANOUT] = 16 } },
+    };
+    assert(graph_observe_batadv(m, &mo));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(mw, "\"batadv\": { \"routing_algo\": \"BATMAN_V\", \"orig_interval\": 1200, \"hop_penalty\": 25, \"aggregation\": true, \"fragmentation\": true, \"bonding\": false, \"bridge_loop_avoidance\": true, \"distributed_arp_table\": true, \"multicast_forceflood\": false, \"multicast_fanout\": 16, \"ap_isolation\": false }");
+    expect_pending(watch);
+    close(mw);
+    struct batadv_observation o = {
+        .mesh_ifindex = 7, .hard_ifindex = 8, .active = true,
+        .attrs = { .mask = (7u << BAT_HARD_HOP_PENALTY),
+                   .value = { [BAT_HARD_HOP_PENALTY] = 35,
+                              [BAT_ELP_INTERVAL] = 600,
+                              [BAT_THROUGHPUT_OVERRIDE] = 1000 } },
+    };
+    assert(graph_observe_batadv(h, &o));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"batadv-hardif\": { \"mesh_ifindex\": 7, \"active\": true, \"hop_penalty\": 35, \"elp_interval\": 600, \"throughput_override\": 100000 }");
+    assert(!graph_observe_batadv(h, &o));
+    socket_notify_subscribers(g, true);
+    expect_pending(watch);
+    o.active = false;
+    o.attrs.mask = 1u << BAT_HARD_HOP_PENALTY;
+    assert(graph_observe_batadv(h, &o));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"active\": false, \"hop_penalty\": 35, \"elp_interval\": null, \"throughput_override\": null");
+    int fd = request(g, "STATUS hard\n", SOCKET_CLOSE);
+    expect_line_contains(fd, "\"active\": false");
+    close(fd);
+    assert(graph_observe_batadv(h, NULL));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"batadv-hardif\": null");
+    close(watch);
+    graph_destroy(g);
+    reap_disconnected();
+    puts("BATMAN-adv observation and watch: OK");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -4039,6 +4100,7 @@ int main(void)
     test_ipv6_ra_observation();
     test_link_attribute_observation();
     test_offload_observation();
+    test_batadv_observation();
     test_bond_observation();
     test_macipvlan_observation();
     test_tunnel_observation();

@@ -199,6 +199,101 @@ fail:
     return ret;
 }
 
+bool kernel_batadv_linkinfo(const struct rtattr *info)
+{
+    int len = RTA_PAYLOAD(info);
+    for (struct rtattr *a = RTA_DATA(info); RTA_OK(a, len); a = RTA_NEXT(a, len))
+        if ((a->rta_type & NLA_TYPE_MASK) == IFLA_INFO_KIND)
+            return RTA_PAYLOAD(a) == sizeof("batadv") &&
+                   !memcmp(RTA_DATA(a), "batadv", sizeof("batadv"));
+    return false;
+}
+
+bool kernel_batadv_is_mesh(uint32_t index)
+{
+    union genl_reply reply;
+    if (kernel_rtnl_getlink(index, reply.buf, sizeof(reply.buf)))
+        return false;
+    struct ifinfomsg *ifi = NLMSG_DATA(&reply.nh);
+    int len = IFLA_PAYLOAD(&reply.nh);
+    for (struct rtattr *a = IFLA_RTA(ifi); RTA_OK(a, len); a = RTA_NEXT(a, len))
+        if ((a->rta_type & NLA_TYPE_MASK) == IFLA_LINKINFO)
+            return kernel_batadv_linkinfo(a);
+    return false;
+}
+
+/* Complete GET, independent of configured intent. Missing optional attributes
+ * are unknown, except ACTIVE, whose presence is the kernel's boolean flag. */
+int kernel_batadv_get(uint32_t mesh, uint32_t hard,
+                      struct batadv_observation *obs)
+{
+    struct bat_socket s;
+    int ret = open_bat(&s);
+    if (ret)
+        return ret;
+    struct genl_request req;
+    union genl_reply reply;
+    init_request(&req, s.family, hard ? BATADV_CMD_GET_HARDIF : BATADV_CMD_GET_MESH, false);
+    put_attr(&req.nh, BATADV_ATTR_MESH_IFINDEX, &mesh, sizeof(mesh));
+    if (hard)
+        put_attr(&req.nh, BATADV_ATTR_HARD_IFINDEX, &hard, sizeof(hard));
+    ret = exchange(s.fd, &req, &reply, &s.seq);
+    close(s.fd);
+    if (ret)
+        return ret;
+    struct batadv_observation result = {0};
+    uint32_t index;
+    if (!read_value(&reply, BATADV_ATTR_MESH_IFINDEX, &index, sizeof(index)) ||
+        index != mesh ||
+        (hard && (!read_value(&reply, BATADV_ATTR_HARD_IFINDEX, &index, sizeof(index)) ||
+                  index != hard)))
+        return -EPROTO;
+    result.mesh_ifindex = mesh;
+    result.hard_ifindex = hard;
+    if (hard) {
+        struct nlattr *a = reply_attr(&reply, BATADV_ATTR_ACTIVE);
+        if (a && a->nla_len != NLA_HDRLEN)
+            return -EPROTO;
+        result.active = a != NULL;
+    }
+    int len = reply.nh.nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN);
+    for (struct nlattr *a = (void *)(reply.buf + NLMSG_LENGTH(GENL_HDRLEN));
+         nla_ok(a, len); a = nla_next(a, &len)) {}
+    if (len)
+        return -EPROTO;
+    for (unsigned i = hard ? BAT_HARD_HOP_PENALTY : 0;
+         i < (hard ? BAT_OPTION_COUNT : BAT_HARD_HOP_PENALTY); i++) {
+        struct nlattr *a = reply_attr(&reply, options[i].type);
+        if (!a)
+            continue;
+        uint32_t value = 0;
+        if (i == BAT_ROUTING_ALGO) {
+            unsigned j;
+            for (j = 0; j < 2; j++) {
+                const char *name = batadv_algo_name(j);
+                if (a->nla_len == NLA_HDRLEN + strlen(name) + 1 &&
+                    !memcmp((char *)a + NLA_HDRLEN, name, strlen(name) + 1))
+                    break;
+            }
+            if (j == 2)
+                continue;
+            value = j;
+        } else if (options[i].u32) {
+            if (!nla_read(a, &value, sizeof(value)))
+                return -EPROTO;
+        } else {
+            uint8_t v;
+            if (!nla_read(a, &v, sizeof(v)))
+                return -EPROTO;
+            value = v;
+        }
+        result.attrs.mask |= 1u << i;
+        result.attrs.value[i] = value;
+    }
+    *obs = result;
+    return 0;
+}
+
 /* Return only explicitly requested mismatches, never modify defaults. */
 static int get_attrs(struct bat_socket *s, uint32_t mesh, uint32_t hard,
                      const struct batadv_attrs *attrs, uint32_t *diff,

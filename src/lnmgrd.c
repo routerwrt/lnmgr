@@ -59,6 +59,7 @@
 #include "signal/signal_netlink.h"
 #include "signal/signal_nl80211.h"
 #include "signal/signal_ethtool.h"
+#include "signal/signal_batadv.h"
 
 #define LNMGR_SOCKET_PATH "/run/lnmgr.sock"
 
@@ -144,6 +145,18 @@ static int register_source(int epfd, int *fd)
     return epoll_ctl(epfd, EPOLL_CTL_ADD, *fd, &event);
 }
 
+static bool batadv_update(int epfd, int *fd, struct graph *g)
+{
+    if (*fd < 0) {
+        *fd = signal_batadv_fd(g);
+        if (*fd >= 0 && register_source(epfd, fd) < 0) {
+            signal_batadv_close();
+            *fd = -1;
+        }
+    }
+    return signal_batadv_refresh(g);
+}
+
 int main(int argc, char **argv)
 {
     bool check = argc == 3 && !strcmp(argv[1], "--check");
@@ -203,6 +216,7 @@ int main(int argc, char **argv)
     int nl_fd   = signal_netlink_fd();
     int wifi_fd = signal_nl80211_fd();
     int ethtool_fd = signal_ethtool_fd();
+    int batadv_fd = -1;
 
     if (ctl_fd < 0 || nl_fd < 0) {
         perror("initialization failed");
@@ -243,6 +257,7 @@ int main(int argc, char **argv)
         graph_evaluate(g);
     if (ethtool_fd >= 0)
         signal_ethtool_refresh(g);
+    batadv_update(epfd, &batadv_fd, g);
     socket_notify_subscribers(g, /* admin_up = */ true);
 
     printf("lnmgrd: configuration loaded, running (Ctrl+C to exit)\n");
@@ -264,7 +279,7 @@ int main(int argc, char **argv)
         }
 
         uint32_t sig_events = 0, nl_events = 0, wifi_events = 0,
-                 ctl_events = 0, ethtool_events = 0;
+                 ctl_events = 0, ethtool_events = 0, batadv_events = 0;
 
         struct epoll_event pending[32];
         int pending_count = 0;
@@ -284,6 +299,8 @@ int main(int argc, char **argv)
                 wifi_events |= mask;
             else if (tag == &ethtool_fd)
                 ethtool_events |= mask;
+            else if (tag == &batadv_fd)
+                batadv_events |= mask;
             else if (tag == &ctl_fd)
                 ctl_events |= mask;
             else if (socket_is_pending(tag))
@@ -353,6 +370,23 @@ int main(int argc, char **argv)
             }
         }
 
+        /* Optional BATMAN-adv configuration multicast + RTNL refreshes.
+         * Subscribe lazily after a mesh appears, without any timer. */
+        if (batadv_fd >= 0 && (batadv_events & EPOLLHUP)) {
+            epoll_ctl(epfd, EPOLL_CTL_DEL, batadv_fd, NULL);
+            signal_batadv_close();
+            batadv_fd = -1;
+            signal_batadv_resync(g);
+        }
+        if (batadv_fd >= 0) {
+            if (batadv_events & EPOLLERR)
+                signal_batadv_resync(g);
+            if (batadv_events & (EPOLLIN | EPOLLERR))
+                signal_batadv_handle(g);
+        }
+        if (batadv_events || link_activity || nl_activity)
+            changed |= batadv_update(epfd, &batadv_fd, g);
+
         /* Resolve kernel events before serving a new WAIT or STATUS. */
         if (changed || nl_activity) {
             if (config_valid)
@@ -372,6 +406,7 @@ int main(int argc, char **argv)
                     signal_nl80211_sync(g);
                 if (ethtool_fd >= 0)
                     signal_ethtool_refresh(g);
+                batadv_update(epfd, &batadv_fd, g);
                 changed = true;
             } else if (r == SOCKET_MUTATE) {
                 changed = true;
@@ -413,6 +448,7 @@ int main(int argc, char **argv)
     signal_netlink_close();
     signal_nl80211_close();
     signal_ethtool_close();
+    signal_batadv_close();
     graph_destroy(g);
 
     return exit_status;

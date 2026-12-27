@@ -60,6 +60,7 @@ SRC = \
     src/signal/signal_nl80211.c \
     src/signal/signal_genl.c \
     src/signal/signal_ethtool.c \
+    src/signal/signal_batadv.c \
     src/kernel/kernel_link.c \
     src/kernel/kernel_stats.c \
     src/kernel/kernel_link_attrs.c \

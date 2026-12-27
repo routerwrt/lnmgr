@@ -17,12 +17,15 @@
 #include "features/features_batadv.h"
 #include "kernel/kernel_link.h"
 #include "signal/signal_genl.h"
+#include "signal/signal_batadv.h"
+#include "link_observation.h"
 
 #define FAMILY 42
 static bool exists;
 static unsigned algorithm, creates, sets, attaches, ups;
 static uint32_t master;
-static bool omit_fanout, ignore_set;
+static bool omit_fanout, ignore_set, active, omit_v, wrong_index;
+static unsigned gets;
 static uint32_t values[BATADV_ATTR_MAX + 1], hard_values[BATADV_ATTR_MAX + 1];
 static union { struct nlmsghdr nh; char buf[8192]; } reply;
 static const unsigned mesh_types[] = {
@@ -210,17 +213,21 @@ ssize_t __wrap_send(int fd, const void *data, size_t len, int flags)
         return len;
     }
     assert(!(nh->nlmsg_flags & NLM_F_ACK));
+    gets++;
     put(&reply.nh, BATADV_ATTR_MESH_IFINDEX, &mesh, sizeof(mesh));
     if (hard) {
-        uint32_t index = 8;
+        uint32_t index = wrong_index ? 99 : 8;
         put(&reply.nh, BATADV_ATTR_HARD_IFINDEX, &index, sizeof(index));
+        if (active)
+            put(&reply.nh, BATADV_ATTR_ACTIVE, "", 0);
     } else {
         const char *algo = batadv_algo_name(algorithm);
         put(&reply.nh, BATADV_ATTR_ALGO_NAME, algo, strlen(algo) + 1);
     }
     for (unsigned i = 0; i < count; i++) {
         unsigned type = types[i];
-        if (omit_fanout && type == BATADV_ATTR_MULTICAST_FANOUT)
+        if ((omit_fanout && type == BATADV_ATTR_MULTICAST_FANOUT) ||
+            (omit_v && hard && type != BATADV_ATTR_HOP_PENALTY))
             continue;
         if (u32(type))
             put(&reply.nh, type, &v[type], sizeof(v[type]));
@@ -351,7 +358,86 @@ int main(void)
     assert(hard_values[BATADV_ATTR_HOP_PENALTY] == 45);
     graph_evaluate(g);
     assert(ups == 2);
+    /* Complete query, optional feature omission, actual membership and
+     * ACTIVE flag; repeated notifications coalesce into one read. */
+    m->link_known = h->link_known = true;
+    m->kernel_present = h->kernel_present = true;
+    m->kernel_ifindex = 7;
+    union { struct nlmsghdr nh; char buf[128]; } link = {0};
+    link.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+    link.nh.nlmsg_type = RTM_NEWLINK;
+    ((struct ifinfomsg *)NLMSG_DATA(&link.nh))->ifi_index = 7;
+    put(&link.nh, IFLA_IFNAME, "mesh", sizeof("mesh"));
+    uint32_t off = link.nh.nlmsg_len;
+    put(&link.nh, IFLA_LINKINFO, "", 0);
+    put(&link.nh, IFLA_INFO_KIND, "batadv", sizeof("batadv"));
+    ((struct nlattr *)(link.buf + off))->nla_len = link.nh.nlmsg_len - off;
+    signal_netlink_apply(g, &link.nh);
+    assert(m->batadv_mesh_hint && m->batadv_refresh_pending);
+    h->kernel_ifindex = 8;
+    h->kernel_master_ifindex = 7;
+    active = true;
+    signal_batadv_resync(g);
+    before = gets;
+    assert(signal_batadv_refresh(g) && gets == before + 2);
+    assert(m->batadv_observed && m->batadv_observed->attrs.mask ==
+           (1u << BAT_HARD_HOP_PENALTY) - 1);
+    assert(h->batadv_observed && h->batadv_observed->active &&
+           h->batadv_observed->mesh_ifindex == 7 &&
+           h->batadv_observed->hard_ifindex == 8 &&
+           h->batadv_observed->attrs.mask == (7u << BAT_HARD_HOP_PENALTY));
+    assert(!signal_batadv_refresh(g) && gets == before + 2);
+
+    union { struct nlmsghdr nh; char buf[128]; } ntf = {0};
+    ntf.nh.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN);
+    ntf.nh.nlmsg_type = FAMILY;
+    ((struct genlmsghdr *)NLMSG_DATA(&ntf.nh))->cmd = BATADV_CMD_SET_HARDIF;
+    uint32_t mesh = 7, hard = 8;
+    put(&ntf.nh, BATADV_ATTR_MESH_IFINDEX, &mesh, sizeof(mesh));
+    put(&ntf.nh, BATADV_ATTR_HARD_IFINDEX, &hard, sizeof(hard));
+    active = false;
+    omit_v = true;
+    hard_values[BATADV_ATTR_HOP_PENALTY] = 50;
+    assert(!signal_batadv_apply(g, &ntf.nh, FAMILY));
+    assert(!signal_batadv_apply(g, &ntf.nh, FAMILY));
+    before = gets;
+    assert(signal_batadv_refresh(g) && gets == before + 1);
+    assert(!h->batadv_observed->active &&
+           h->batadv_observed->attrs.mask == (1u << BAT_HARD_HOP_PENALTY) &&
+           h->batadv_observed->attrs.value[BAT_HARD_HOP_PENALTY] == 50);
+    assert(!signal_batadv_apply(g, &ntf.nh, FAMILY));
+    assert(!signal_batadv_refresh(g));
+    wrong_index = true;
+    assert(!signal_batadv_apply(g, &ntf.nh, FAMILY));
+    assert(signal_batadv_refresh(g) && !h->batadv_observed);
+    wrong_index = false;
+    signal_batadv_resync(g);
+    assert(signal_batadv_refresh(g));
+    /* SAVE remains configuration, even with live divergent observations. */
+    char obs_path[] = "/tmp/lnmgr-batadv-observed-XXXXXX";
+    fd = mkstemp(obs_path);
+    assert(fd >= 0 && !graph_save_json(g, fd));
+    close(fd);
+    saved = load(obs_path);
+    unlink(obs_path);
+    assert(saved);
+    const struct feat_batadv *saved_hard = (const struct feat_batadv *)
+        node_feature_find(graph_find_node(saved, "hard"), FEAT_BATADV_HARDIF);
+    assert(saved_hard && saved_hard->attrs.value[BAT_HARD_HOP_PENALTY] == 45);
+    assert(!graph_find_node(saved, "hard")->batadv_observed);
+    graph_destroy(saved);
+    /* Mesh notifications refresh the mesh and its hard interfaces. */
+    ((struct genlmsghdr *)NLMSG_DATA(&ntf.nh))->cmd = BATADV_CMD_SET_MESH;
+    values[BATADV_ATTR_ORIG_INTERVAL] = 1234;
+    assert(!signal_batadv_apply(g, &ntf.nh, FAMILY));
+    assert(signal_batadv_refresh(g));
+    assert(m->batadv_observed->attrs.value[BAT_ORIG_INTERVAL] == 1234);
+
+    assert(observe_link(g, "hard", 8, 0, 0, AF_UNSPEC, RTM_NEWLINK));
+    assert(!h->kernel_master_ifindex && h->batadv_refresh_pending);
+    before = gets;
+    assert(signal_batadv_refresh(g) && !h->batadv_observed && gets == before);
     graph_destroy(g);
-    puts("basic BATMAN-adv: OK");
+    puts("basic BATMAN-adv and observation: OK");
     return 0;
 }
