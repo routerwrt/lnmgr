@@ -68,7 +68,7 @@ coexistence with other network managers.
 | `lnmgr status [NODE]` | Current observations and activation diagnostics. |
 | `lnmgr stats [NODE]` | On-demand 64-bit interface packet, byte, error and drop counters. |
 | `lnmgr watch [NODE]` | Initial snapshot followed by JSON events. |
-| `lnmgr wait NODE [CONDITION]` | Block until a level or change condition is satisfied. |
+| `lnmgr wait NODE [CONDITION] [--timeout SECONDS]` | Wait for a level or change condition; optional deadline (exit 124). |
 | `lnmgr dump` | Inspect graph structure, action availability and master information. |
 | `lnmgr save` | Export current configuration intent to stdout. |
 | `lnmgr add 'JSON'` | Add one new node. |

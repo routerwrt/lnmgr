@@ -5,7 +5,7 @@ import subprocess
 
 OK = b'{ "type": "wait", "result": "ok" }\n'
 
-def test(args, command, reply, success, verb="wait"):
+def test(args, command, reply, success, verb="wait", exit_code=None):
     server, client = socket.socketpair()
     with server, client:
         env = dict(os.environ, LNMGR_TEST_FD=str(client.fileno()))
@@ -26,9 +26,9 @@ def test(args, command, reply, success, verb="wait"):
                     server.sendall(reply[10:])
             server.close()
             out, err = proc.communicate(timeout=3)
-            assert (proc.returncode == 0) == success, (out, err)
+            assert proc.returncode == (exit_code if exit_code is not None else (0 if success else 1)), (out, err)
             assert out == (reply if success and verb != "wait" else b"")
-            if success and verb not in ("watch", "stats"):
+            if success:
                 assert not err
 
 test(["wan"], b"WAIT wan up\n", OK, True)
@@ -162,3 +162,29 @@ for args in (["wan", "extra"], [""], ["a b"], ["a" * 64]):
                           capture_output=True, timeout=3)
     assert proc.returncode != 0 and b"usage:" in proc.stderr, proc.stderr
 print("stats CLI: OK")
+
+
+TIMEOUT = b'{ "type": "wait", "result": "timeout" }\n'
+test(["wan", "up", "--timeout", "5"], b"WAIT wan up --timeout 5\n",
+     TIMEOUT, False, exit_code=124)
+test(["wan", "--timeout", "0"], b"WAIT wan up --timeout 0\n",
+     OK, True)
+test(["wan", "ipv4_changed", "--timeout", "4294967295"],
+     b"WAIT wan ipv4_changed --timeout 4294967295\n", OK, True)
+test(["wan", "--timeout", "0002"], b"WAIT wan up --timeout 2\n",
+     TIMEOUT, False, exit_code=124)
+test(["wan", "--timeout", "5"], b"WAIT wan up --timeout 5\n",
+     b'{ "error": "unknown node" }\n', False)
+test(["wan", "--timeout", "5"], b"WAIT wan up --timeout 5\n",
+     TIMEOUT[:-1], False)
+test(["wan", "--timeout", "5"], b"WAIT wan up --timeout 5\n", b"", False)
+test(["wan"], b"WAIT wan up\n", TIMEOUT, False)
+for args in (["wan", "--timeout"], ["wan", "--timeout", ""],
+             ["wan", "--timeout", "-1"], ["wan", "--timeout", "+1"],
+             ["wan", "--timeout", "1.5"], ["wan", "--timeout", "4294967296"],
+             ["wan", "up", "--timeout", "1", "extra"],
+             ["wan", "up", "--timeout", "1", "--timeout", "2"]):
+    proc = subprocess.run(["./build-test-wait-cli", "wait", *args],
+                          capture_output=True, timeout=3)
+    assert proc.returncode == 1 and b"usage:" in proc.stderr, proc.stderr
+print("wait timeout CLI: OK")

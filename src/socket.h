@@ -39,6 +39,7 @@ int socket_handle_client(int fd, struct graph *g);
 void socket_client_open(int fd);
 bool socket_is_pending(const void *ptr);
 int socket_client_event(void *ptr, struct graph *g, uint32_t events);
+/* Expire due clients/waiters and return the nearest deadline for epoll. */
 int socket_client_timeout(void);
 
 /* cleanup */

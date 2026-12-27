@@ -93,6 +93,7 @@ struct wait_sample {
 struct waiter {
     struct listener listener;
     struct wait_sample baseline;
+    int64_t deadline;   /* zero = indefinite */
     char args[];        /* node followed by condition, both NUL-terminated */
 };
 
@@ -222,19 +223,30 @@ void socket_listener_reap(void *ptr)
     listener_count--;
 }
 
-static const char wait_ok[] = "{ \"type\": \"wait\", \"result\": \"ok\" }\n";
+static int64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
+        return -1;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static bool wait_reply_frame(int fd, const char *reply)
+{
+    size_t len = strlen(reply);
+    return send(fd, reply, len, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)len;
+}
 
 static bool wait_reply(int fd, const char *error)
 {
     char buf[128];
-    const char *reply = wait_ok;
+    const char *reply = LNMGR_WAIT_OK;
     if (error) {
         snprintf(buf, sizeof(buf), "{ \"error\": \"%s\" }\n", error);
         reply = buf;
     }
 
-    size_t len = strlen(reply);
-    return send(fd, reply, len, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)len;
+    return wait_reply_frame(fd, reply);
 }
 
 static bool netdev_node(const struct node *n)
@@ -378,11 +390,27 @@ static int wait_condition(struct graph *g, const char *id,
     return now.known && (invert ? !now.value : !!now.value);
 }
 
+/* Safe only when no outstanding epoll event refers to this waiter. */
+static bool expire_waiter(struct waiter *w, int64_t now)
+{
+    if (!w->deadline || (now >= 0 && now < w->deadline))
+        return false;
+    if (now < 0)
+        wait_reply(w->listener.fd, "clock unavailable");
+    else
+        wait_reply_frame(w->listener.fd, LNMGR_WAIT_TIMEOUT);
+    socket_listener_reap(&w->listener);
+    return true;
+}
+
 static void notify_waiters(struct graph *g)
 {
+    int64_t now = waiters ? monotonic_ms() : 0;
     for (struct listener *l = waiters, *next; l; l = next) {
         next = l->next;
         struct waiter *w = (struct waiter *)l;
+        if (expire_waiter(w, now))
+            continue;
         const char *error = NULL;
         const char *condition = w->args + strlen(w->args) + 1;
         if (wait_condition(g, w->args, condition, &w->baseline, &error)) {
@@ -397,10 +425,24 @@ static int handle_wait_cmd(int fd, struct graph *g, char *args)
     char *saveptr;
     const char *id = strtok_r(args, " \t", &saveptr);
     const char *condition = strtok_r(NULL, " \t", &saveptr);
-
-    if (!id || strtok_r(NULL, " \t", &saveptr)) {
-        wait_reply(fd, "invalid syntax");
-        return SOCKET_CLOSE;
+    uint32_t seconds = 0;
+    bool timed = false;
+    const char *option = NULL;
+    if (condition && !strcmp(condition, "--timeout")) {
+        option = condition;
+        condition = NULL;
+    } else if (condition) {
+        option = strtok_r(NULL, " \t", &saveptr);
+    }
+    if (!id)
+        goto invalid;
+    if (option) {
+        const char *value = strtok_r(NULL, " \t", &saveptr);
+        if (strcmp(option, "--timeout") || !value ||
+            !lnmgr_wait_seconds(value, &seconds) ||
+            strtok_r(NULL, " \t", &saveptr))
+            goto invalid;
+        timed = true;
     }
     if (!condition)
         condition = "up";
@@ -411,6 +453,21 @@ static int handle_wait_cmd(int fd, struct graph *g, char *args)
     if (result) {
         wait_reply(fd, error);
         return SOCKET_CLOSE;
+    }
+
+    if (timed && !seconds) {
+        wait_reply_frame(fd, LNMGR_WAIT_TIMEOUT);
+        return SOCKET_CLOSE;
+    }
+
+    int64_t deadline = 0;
+    if (timed) {
+        int64_t now = monotonic_ms();
+        if (now < 0) {
+            wait_reply(fd, "clock unavailable");
+            return SOCKET_CLOSE;
+        }
+        deadline = now + (int64_t)seconds * 1000;
     }
 
     if (listener_count >= listener_limit) {
@@ -427,6 +484,7 @@ static int handle_wait_cmd(int fd, struct graph *g, char *args)
     }
 
     w->baseline = baseline;
+    w->deadline = deadline;
     memcpy(w->args, id, id_len);
     memcpy(w->args + id_len, condition, condition_len);
     if (listener_add(&w->listener, &waiters, fd, false) < 0) {
@@ -435,6 +493,10 @@ static int handle_wait_cmd(int fd, struct graph *g, char *args)
         return SOCKET_CLOSE;
     }
     return SOCKET_KEEP;
+
+invalid:
+    wait_reply(fd, "invalid syntax");
+    return SOCKET_CLOSE;
 }
 
 static bool queue_output(struct pending_client *c, const char *buf, size_t len)
@@ -2000,7 +2062,7 @@ static int handle_command(int fd, struct graph *g, char *line)
     if (strcmp(line, "HELLO") == 0) {
         if (!fd_printf_nb(fd,
             "{ \"type\": \"hello\", \"version\": 1, "
-            "\"features\": [\"status\",\"stats\",\"dump\",\"save\",\"subscribe\",\"subscribe-node\",\"wait\",\"add\",\"delete\",\"replace\",\"signal\"] }\n"))
+            "\"features\": [\"status\",\"stats\",\"dump\",\"save\",\"subscribe\",\"subscribe-node\",\"wait\",\"wait-timeout\",\"add\",\"delete\",\"replace\",\"signal\"] }\n"))
             return SOCKET_ERROR;
         return SOCKET_CONTINUE;
     }
@@ -2044,14 +2106,6 @@ static int handle_command(int fd, struct graph *g, char *line)
            SOCKET_CONTINUE : SOCKET_ERROR;
 }
 
-static int64_t monotonic_ms(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
-        return -1;
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 /* Called before epoll_wait, when no batch holds pointers to clients. */
 int socket_client_timeout(void)
 {
@@ -2067,6 +2121,18 @@ int socket_client_timeout(void)
         }
         if (timeout < 0 || left < timeout)
             timeout = (int)left;
+    }
+    for (struct listener *l = waiters, *next; l; l = next) {
+        next = l->next;
+        struct waiter *w = (struct waiter *)l;
+        if (!w->deadline || expire_waiter(w, now))
+            continue;
+        int64_t left = w->deadline - now;
+        /* epoll_wait takes int milliseconds; represent longer deadlines
+         * without overflow and recompute after each wakeup. */
+        int ms = left > INT_MAX ? INT_MAX : (int)left;
+        if (timeout < 0 || ms < timeout)
+            timeout = ms;
     }
     return timeout;
 }

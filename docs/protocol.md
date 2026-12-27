@@ -46,7 +46,7 @@ HELLO
 Daemon:
 
 ```json
-{"type":"hello","version":1,"features":["status","stats","dump","save","subscribe","subscribe-node","wait","add","delete","replace","signal"]}
+{"type":"hello","version":1,"features":["status","stats","dump","save","subscribe","subscribe-node","wait","wait-timeout","add","delete","replace","signal"]}
 ```
 
 HELLO takes no argument and is optional at the wire level. The CLI
@@ -73,7 +73,7 @@ allows a response. The maximum runtime command length is 16384 bytes.
 | dump | DUMP | Graph IDs, kinds, enabled/auto intent, requirements, action availability and master observation |
 | save | SAVE | Startup-compatible JSON intent |
 | watch [node] | SUBSCRIBE [node] | Initial snapshot, then events |
-| wait node [condition] | WAIT node [condition] | One success or error |
+| wait node [condition] [--timeout seconds] | WAIT node [condition] [--timeout seconds] | One success, timeout or error |
 | add JSON | ADD JSON | Accepted intent or error |
 | replace JSON | REPLACE JSON | Accepted intent or error |
 | delete node | DELETE node | Graph removal or error |
@@ -143,7 +143,7 @@ is implied by a new observation.
 
 ## 9. Blocking readiness checks
 
-`WAIT <node> [condition]` is a one-shot, read-only command. The default
+`WAIT <node> [condition] [--timeout seconds]` is a one-shot, read-only command. The default
 condition is `up`. It checks the current state and, if necessary, retains
 the connection until a later graph/signal update satisfies the condition.
 It does not activate or alter the node.
@@ -218,13 +218,37 @@ The daemon closes the connection after the single response. Pending WAIT
 and SUBSCRIBE (WATCH) connections share a default limit of 32. The daemon
 allocates their state only on demand and removes disconnected listeners
 using level-triggered epoll. A write-half-closed client remains valid.
-There is no timeout or periodic polling. The CLI exits zero only after receiving
-a complete success response; a daemon error, connection failure or EOF
-without success returns nonzero.
+By default a WAIT has no deadline. The optional `--timeout SECONDS`
+takes decimal whole seconds (0 through 4294967295). It may follow the
+node directly when the condition is omitted. A zero timeout checks the
+condition once, returning immediate success, a terminal error, or
+timeout without retaining a listener.
+
+A positive timeout is an independent absolute monotonic deadline set
+when the daemon registers the waiter. The existing epoll loop wakes at
+the earliest pending command or timed WAIT deadline; indefinite WAIT
+and WATCH connections do not introduce a deadline. An expired waiter
+is closed and its listener slot released. A condition evaluated at or
+after its deadline cannot win over expiration. Kernel/graph processing
+and scheduling can delay delivery; this is not a hard real-time limit.
+No periodic polling is performed.
+
+The timeout reply is exactly:
+
+```json
+{ "type": "wait", "result": "timeout" }
+```
+
+The CLI exits 0 on a complete success reply, 124 on a complete timeout
+reply for a timed WAIT, or 1 on other errors including EOF or an
+incomplete response. Both successful and timed-out waits leave stdout
+empty; timeout diagnostics go to stderr.
 
 Examples: `lnmgr wait wan`, `lnmgr wait wan no_carrier`,
 `lnmgr wait br-lan activated`, `lnmgr wait wan ipv4_changed`,
-`lnmgr wait usb-eth present_changed`.
+`lnmgr wait usb-eth present_changed`,
+`lnmgr wait wan ipv4 --timeout 30`,
+`lnmgr wait wan --timeout 0`.
 
 ---
 
@@ -305,7 +329,8 @@ clients. Incomplete requests and stalled replies expire after five seconds
 (from acceptance or the last completed command). Partial input does not
 extend the deadline. The daemon uses nonblocking socket I/O and waits for
 read/write readiness in epoll; no periodic timer is needed when idle.
-Registered WAIT/WATCH listeners are not subject to this deadline.
+Registered WAIT/WATCH listeners are not subject to this five-second
+command deadline. Timed WAIT listeners use their own optional deadlines.
 
 When a one-shot reply cannot be sent immediately, the unsent suffix is
 queued on demand (up to 256 KiB per client, 1 MiB of allocated reply

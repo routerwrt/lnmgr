@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <ctype.h>
 #include <limits.h>
+#include <inttypes.h>
 
 #include "protocol.h"
 
@@ -169,12 +170,16 @@ static int read_frames(struct line_reader *r, bool print, bool stream)
 
 /* Require a complete matching acknowledgement. EOF is never success. */
 static int read_result(struct line_reader *r, const char *expected,
-                       const char *alternate, bool print)
+                       const char *alternate, bool print, bool timed_wait)
 {
     ssize_t n = next_line(r);
     if (n > 0) {
         if (frame_is(r, expected) || frame_is(r, alternate))
             return print && !print_frame(r) ? 1 : 0;
+        if (timed_wait && frame_is(r, LNMGR_WAIT_TIMEOUT)) {
+            fprintf(stderr, "lnmgr: wait timed out\n");
+            return LNMGR_WAIT_TIMEOUT_EXIT;
+        }
         fprintf(stderr, "lnmgr: ");
         fwrite(r->buf, 1, (size_t)n, stderr);
     } else {
@@ -228,7 +233,7 @@ static void usage(const char *argv0)
         "  %s dump\n"
         "  %s save\n"
         "  %s watch [node]\n"
-        "  %s wait <node> [condition]\n"
+        "  %s wait <node> [condition] [--timeout SECONDS]\n"
         "  %s add '{JSON node}'\n"
         "  %s delete <node>\n"
         "  %s replace '{JSON node}'\n"
@@ -241,6 +246,7 @@ int main(int argc, char **argv)
 {
     bool want_watch = false;
     bool want_wait = false;
+    bool timed_wait = false;
     bool show_hello = false;
     char cmd[256];
     char *large_cmd = NULL;
@@ -309,13 +315,32 @@ int main(int argc, char **argv)
         want_watch = true;
 
     } else if (strcmp(argv[1], "wait") == 0) {
-        if ((argc != 3 && argc != 4) || !valid_arg(argv[2]) ||
-            (argc == 4 && !valid_arg(argv[3]))) {
+        if (argc < 3 || !valid_arg(argv[2])) {
             usage(argv[0]);
             return 1;
         }
-        int len = snprintf(cmd, sizeof(cmd), "WAIT %s %s", argv[2],
-                           argc == 4 ? argv[3] : "up");
+        const char *condition = "up";
+        uint32_t seconds = 0;
+        int arg = 3;
+        if (arg < argc && strcmp(argv[arg], "--timeout")) {
+            if (!valid_arg(argv[arg])) {
+                usage(argv[0]);
+                return 1;
+            }
+            condition = argv[arg++];
+        }
+        if (arg < argc) {
+            if (argc - arg != 2 || strcmp(argv[arg], "--timeout") ||
+                !lnmgr_wait_seconds(argv[arg + 1], &seconds)) {
+                usage(argv[0]);
+                return 1;
+            }
+            timed_wait = true;
+        }
+        int len = timed_wait ?
+            snprintf(cmd, sizeof(cmd), "WAIT %s %s --timeout %" PRIu32,
+                     argv[2], condition, seconds) :
+            snprintf(cmd, sizeof(cmd), "WAIT %s %s", argv[2], condition);
         if (len < 0 || len >= (int)sizeof(cmd)) {
             fprintf(stderr, "lnmgr: wait arguments too long\n");
             return 1;
@@ -415,8 +440,8 @@ int main(int argc, char **argv)
 
     if (want_wait || expected)
         result = read_result(&lr, expected ? expected :
-                             "{ \"type\": \"wait\", \"result\": \"ok\" }\n",
-                             alternate, expected != NULL);
+                             LNMGR_WAIT_OK,
+                             alternate, expected != NULL, timed_wait);
     else
         result = read_frames(&lr, true, want_watch);
 

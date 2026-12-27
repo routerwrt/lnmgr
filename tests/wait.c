@@ -11,6 +11,8 @@
 #include <sys/epoll.h>
 #include <poll.h>
 #include <unistd.h>
+#include <time.h>
+#include <limits.h>
 
 #include "graph.h"
 #include "config.h"
@@ -51,6 +53,21 @@ int __wrap_getsockopt(int fd, int level, int option, void *value, socklen_t *len
         ((struct ucred *)value)->uid = geteuid() == 0 ? 1 : 0;
     }
     return ret;
+}
+
+/* Advance independent deadlines deterministically without making the
+ * regression test sleep for large timeout values. */
+static int64_t fake_ms = -1;
+int __real_clock_gettime(clockid_t clock, struct timespec *ts);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *ts);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *ts)
+{
+    if (clock == CLOCK_MONOTONIC && fake_ms >= 0) {
+        ts->tv_sec = (time_t)(fake_ms / 1000);
+        ts->tv_nsec = (long)(fake_ms % 1000) * 1000000L;
+        return 0;
+    }
+    return __real_clock_gettime(clock, ts);
 }
 
 static int epfd;
@@ -3407,6 +3424,120 @@ static void dispatch_client(struct graph *g)
     socket_client_event(event.data.ptr, g, event.events);
 }
 
+static void test_wait_timeouts(void)
+{
+    struct graph *g = graph_create();
+    assert(g);
+    struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
+    assert(wan);
+    wan->enabled = true;
+
+    /* Unknown observations cannot satisfy a zero-timeout check. */
+    expect(request(g, "WAIT wan ready --timeout 0\n", SOCKET_CLOSE),
+           LNMGR_WAIT_TIMEOUT);
+    expect(request(g, "WAIT wan --timeout 0\n", SOCKET_CLOSE),
+           LNMGR_WAIT_TIMEOUT);
+    expect(request(g, "WAIT absent up --timeout 0\n", SOCKET_CLOSE),
+           "{ \"error\": \"unknown node\" }\n");
+    assert(graph_set_signal(g, "wan", "ready", true));
+    expect(request(g, "WAIT wan ready --timeout 0\n", SOCKET_CLOSE), ok);
+
+    const char *invalid[] = {
+        "WAIT wan --timeout\n", "WAIT wan up --timeout\n",
+        "WAIT wan up --timeout -1\n", "WAIT wan up --timeout +1\n",
+        "WAIT wan up --timeout 1.5\n", "WAIT wan up --timeout 4294967296\n",
+        "WAIT wan up --timeout 1 --timeout 2\n",
+        "WAIT wan up timeout 1\n", "WAIT wan up --timeout 1 extra\n",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+        expect(request(g, invalid[i], SOCKET_CLOSE),
+               "{ \"error\": \"invalid syntax\" }\n");
+
+    fake_ms = 10000;
+    int indefinite = request(g, "WAIT wan never\n", SOCKET_KEEP);
+    assert(socket_client_timeout() == -1);
+    /* Use the real production pending-client -> waiter transition. */
+    int first = pending_pair(0);
+    const char *cmd = "WAIT wan never --timeout 2\n";
+    assert(write(first, cmd, strlen(cmd)) == (ssize_t)strlen(cmd));
+    assert(shutdown(first, SHUT_WR) == 0);
+    dispatch_client(g);
+
+    int long_wait = request(g, "WAIT wan never --timeout 4294967295\n",
+                            SOCKET_KEEP);
+    int later = request(g, "WAIT wan never --timeout 8\n", SOCKET_KEEP);
+    int early = request(g, "WAIT wan early --timeout 4\n", SOCKET_KEEP);
+    int control = pending_pair(0);
+    assert(socket_client_timeout() == 2000);
+
+    fake_ms = 11000;
+    int equal = request(g, "WAIT wan never --timeout 1\n", SOCKET_KEEP);
+    assert(socket_client_timeout() == 1000);
+    expect_pending(first);
+    expect_pending(equal);
+
+    fake_ms = 12000;
+    /* Both expire together; the next deadline is early (14s). */
+    assert(socket_client_timeout() == 2000);
+    expect(first, LNMGR_WAIT_TIMEOUT);
+    expect(equal, LNMGR_WAIT_TIMEOUT);
+    expect_pending(indefinite);
+    expect_pending(later);
+
+    fake_ms = 13000;
+    assert(graph_set_signal(g, "wan", "early", true));
+    socket_notify_subscribers(g, true);
+    expect(early, ok);
+    assert(socket_client_timeout() == 2000); /* incomplete control at 15s */
+
+    fake_ms = 15000;
+    assert(socket_client_timeout() == 3000); /* later at 18s */
+    expect(control, "");
+
+    fake_ms = 18000;
+    /* A signal first evaluated at/after the deadline must not win. */
+    assert(graph_set_signal(g, "wan", "never", true));
+    socket_notify_subscribers(g, true);
+    expect(later, LNMGR_WAIT_TIMEOUT);
+    expect(indefinite, ok);
+    expect(long_wait, ok);
+    assert(socket_client_timeout() == -1);
+
+    /* A long timeout must clamp, not wrap into an infinite epoll wait. */
+    int clamped = request(g, "WAIT wan future --timeout 4294967295\n",
+                          SOCKET_KEEP);
+    assert(socket_client_timeout() == INT_MAX);
+    close(clamped);
+    assert(reap_disconnected() == 1);
+    assert(socket_client_timeout() == -1);
+
+    /* Expiration releases the listener allocation. */
+    socket_listener_init(epfd, 1);
+    int limited = request(g, "WAIT wan future --timeout 1\n", SOCKET_KEEP);
+    expect(request(g, "WAIT wan future --timeout 2\n", SOCKET_CLOSE),
+           "{ \"error\": \"too many waiters\" }\n");
+    fake_ms += 1000;
+    assert(socket_client_timeout() == -1);
+    expect(limited, LNMGR_WAIT_TIMEOUT);
+    int reused = request(g, "WAIT wan future\n", SOCKET_KEEP);
+    close(reused);
+    assert(reap_disconnected() == 1);
+    socket_listener_init(epfd, SOCKET_DEFAULT_MAX_LISTENERS);
+
+    /* A genuine epoll timeout, without any graph event or test-clock aid. */
+    fake_ms = -1;
+    int real = request(g, "WAIT wan future --timeout 1\n", SOCKET_KEEP);
+    int timeout = socket_client_timeout();
+    assert(timeout > 0 && timeout <= 1000);
+    struct epoll_event event;
+    assert(epoll_wait(epfd, &event, 1, timeout) == 0);
+    assert(socket_client_timeout() == -1);
+    expect(real, LNMGR_WAIT_TIMEOUT);
+
+    graph_destroy(g);
+    puts("wait deadlines and epoll: OK");
+}
+
 static void test_control_stream(void)
 {
     struct graph *g = graph_create();
@@ -3736,6 +3867,7 @@ int main(void)
     test_replace_topology();
     test_selective_watch();
     test_control_stream();
+    test_wait_timeouts();
     close(epfd);
     return 0;
 }

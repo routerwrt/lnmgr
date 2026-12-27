@@ -228,5 +228,20 @@ Review the file and install it as the startup configuration when satisfied.
 Keep a backup. Never redirect directly over the only working configuration:
 a connection failure or incomplete response could destroy it.
 
+An optional WAIT deadline is useful for scripts that must not block
+forever, without requiring an external timeout utility:
+
+```sh
+lnmgr wait wan ipv4 --timeout 30
+case $? in
+    0)   echo "WAN ready" ;;
+    124) echo "WAN timed out" ;;
+    *)   echo "Link Manager error" ;;
+esac
+```
+
+Without `--timeout`, WAIT remains indefinite. With zero seconds it checks
+once. Other subscribers and waiters remain independent.
+
 For all wait conditions, listener limits, JSON protocol and mutation
 semantics see [the protocol reference](protocol.md).
