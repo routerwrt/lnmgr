@@ -9,6 +9,7 @@
 #include "actions/actions_bridge_port.h"
 #include "actions/actions_bond.h"
 #include "actions/actions_vrf.h"
+#include "actions/actions_virtual.h"
 #include "features/features_vrf.h"
 #include "features/features_tunnel.h"
 #include "features/features_overlay.h"
@@ -28,6 +29,7 @@
 #include "features/features_address.h"
 #include "features/features_link_attrs.h"
 #include "features/features_offload.h"
+#include "features/features_can.h"
 #include "features/features_route.h"
 #include "signal/signal_address.h"
 #include "signal/signal_route.h"
@@ -821,7 +823,7 @@ static bool activation_ready(struct node *n)
         const struct feat_routes *r =
             (const struct feat_routes *)node_feature_find(n, FEAT_ROUTES);
         if ((f && f->count) || (r && r->count) || feature_link_attrs_present(n) ||
-            node_feature_find(n, FEAT_OFFLOAD))
+            node_feature_find(n, FEAT_OFFLOAD) || n->kind == KIND_LINK_CAN)
             return false;
     }
 
@@ -860,6 +862,7 @@ static bool prepare_link(struct node *n)
     clear_action_error(n);
     const struct action_ops *ops = materialize_ops(n);
     if ((ops && ops->materialize && ops->materialize(n) != ACTION_OK) ||
+        action_can_prepare(n) != ACTION_OK ||
         action_link_attrs_activate(n) != ACTION_OK) {
         n->state = NODE_FAILED;
         n->fail_reason = FAIL_ACTION;
@@ -1152,6 +1155,7 @@ int graph_save_json(struct graph *g, int fd)
         feature_macipvlan_save(n, fd);
         feature_link_attrs_save(n, fd);
         feature_offload_save(n, fd);
+        feature_can_save(n, fd);
 
         const struct feat_addresses *addresses =
             (const struct feat_addresses *)node_feature_find(n, FEAT_ADDRESSES);
@@ -1283,7 +1287,7 @@ static int graph_validate_node_topology(struct graph *g, struct node *n)
     /* ---------- basic topology sanity ---------- */
     if (feature_peer_validate_node(g, n)) {
         n->fail_reason = FAIL_TOPOLOGY;
-        graph_error(g, n, "invalid virtual link name or veth peer");
+        graph_error(g, n, "invalid virtual link name or pair peer");
         return -EINVAL;
     }
 
@@ -1315,6 +1319,12 @@ static int graph_validate_node_topology(struct graph *g, struct node *n)
     if (feature_vpn_validate_node(n)) {
         n->fail_reason = FAIL_TOPOLOGY;
         graph_error(g, n, "invalid WireGuard or OVPN configuration");
+        return -EINVAL;
+    }
+
+    if (feature_can_validate_node(n)) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        graph_error(g, n, "invalid CAN/VCAN/VXCAN configuration");
         return -EINVAL;
     }
 

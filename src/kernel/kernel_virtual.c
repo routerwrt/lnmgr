@@ -7,6 +7,7 @@
 #include <linux/rtnetlink.h>
 
 #include <linux/veth.h>
+#include <linux/can/vxcan.h>
 
 #include "kernel_link.h"
 
@@ -185,9 +186,10 @@ static int virtual_create(const char *name, const char *kind, const char *peer, 
         struct ifinfomsg peer_ifm = {0};
         struct rtattr *data =
             put_attr(&req.nh, IFLA_INFO_DATA | NLA_F_NESTED, NULL, 0);
-        /* VETH_INFO_PEER begins with an ifinfomsg, then link attributes. */
+        /* Both peer attributes begin with ifinfomsg, then link attributes. */
+        uint16_t peer_type = !strcmp(kind, "vxcan") ? VXCAN_INFO_PEER : VETH_INFO_PEER;
         struct rtattr *p =
-            put_attr(&req.nh, VETH_INFO_PEER | NLA_F_NESTED,
+            put_attr(&req.nh, peer_type | NLA_F_NESTED,
                      &peer_ifm, sizeof(peer_ifm));
         put_attr(&req.nh, IFLA_IFNAME, peer, strlen(peer) + 1);
         end_nest(&req.nh, p);
@@ -230,4 +232,16 @@ int kernel_ovpn_create(const char *name, enum lnmgr_ovpn_mode mode)
     if (mode != LNMGR_OVPN_P2P && mode != LNMGR_OVPN_MP)
         return -EINVAL;
     return virtual_create(name, "ovpn", NULL, mode);
+}
+
+int kernel_vcan_create(const char *name)
+{
+    return virtual_create(name, "vcan", NULL, -1);
+}
+
+int kernel_vxcan_create(const char *name, const char *peer)
+{
+    if (!peer)
+        return -EINVAL;
+    return virtual_create(name, "vxcan", peer, -1);
 }

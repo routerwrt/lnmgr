@@ -23,6 +23,7 @@
 #include "features/features_address.h"
 #include "features/features_link_attrs.h"
 #include "features/features_offload.h"
+#include "features/features_can.h"
 #include "features/features_route.h"
 
 
@@ -47,6 +48,7 @@ static const struct node_feature_ops *all_features[] = {
     &feature_link_address_ops,
     &feature_alias_ops,
     &feature_offload_ops,
+    &feature_can_ops,
     &feature_address_ops,
     &feature_route_ops,
 };

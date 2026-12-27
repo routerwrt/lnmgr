@@ -47,6 +47,9 @@ typedef enum {
     KIND_LINK_OVPN,
     KIND_LINK_DUMMY,
     KIND_LINK_VETH,
+    KIND_LINK_CAN,
+    KIND_LINK_VCAN,
+    KIND_LINK_VXCAN,
     KIND_LINK_MACVLAN,
     KIND_LINK_IPVLAN,
 
@@ -108,7 +111,7 @@ typedef enum {
 
     /* Topology intent */
     FEAT_MASTER,         /* “this node is enslaved to <master>” */
-    FEAT_PEER,           /* veth peer name (not a dependency) */
+    FEAT_PEER,           /* veth/vxcan peer name (not a dependency) */
     FEAT_PARENT,         /* lower link of a virtual interface */
 
     /* L2 */
@@ -137,6 +140,7 @@ typedef enum {
     FEAT_TUNTAP,
     FEAT_OVPN,
     FEAT_OFFLOAD,
+    FEAT_CAN,
     FEAT_MAX
 } node_feature_type_t;
 

@@ -9,6 +9,7 @@
 #include <linux/if.h>
 #include <linux/rtnetlink.h>
 #include <linux/veth.h>
+#include <linux/can/vxcan.h>
 
 #include "config.h"
 #include "graph.h"
@@ -24,6 +25,9 @@ static struct link links[] = {
     { .name = "dummy0", .kind = "dummy" },
     { .name = "veth0", .kind = "veth" },
     { .name = "veth1", .kind = "veth" },
+    { .name = "vcan0", .kind = "vcan" },
+    { .name = "vxcan0", .kind = "vxcan" },
+    { .name = "vxcan1", .kind = "vxcan" },
 };
 static unsigned int creates, ups, gets, attaches;
 static int ack_error, create_error;
@@ -108,10 +112,11 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t len, int flags,
             assert(!strcmp(kind, l->kind));
             creates++;
             ack_error = create_error;
-            if (!strcmp(kind, "veth")) {
+            if (!strcmp(kind, "veth") || !strcmp(kind, "vxcan")) {
                 struct rtattr *d = attr(RTA_DATA(info), RTA_PAYLOAD(info),
                                         IFLA_INFO_DATA);
-                struct rtattr *p = attr(RTA_DATA(d), RTA_PAYLOAD(d), VETH_INFO_PEER);
+                struct rtattr *p = attr(RTA_DATA(d), RTA_PAYLOAD(d),
+                    !strcmp(kind, "vxcan") ? VXCAN_INFO_PEER : VETH_INFO_PEER);
                 assert(RTA_PAYLOAD(p) >= sizeof(struct ifinfomsg));
                 struct ifinfomsg *pifi = RTA_DATA(p);
                 assert(!pifi->ifi_index && !pifi->ifi_flags);
@@ -125,7 +130,7 @@ ssize_t __wrap_sendto(int fd, const void *buf, size_t len, int flags,
                     other->peer = l->index;
                 }
             } else if (!ack_error) {
-                l->index = 2;
+                l->index = 2 + (unsigned int)(l - links);
             }
         } else {
             assert((ifi->ifi_change & IFF_UP) && (ifi->ifi_flags & IFF_UP));
@@ -320,5 +325,50 @@ int main(void)
     assert(!load_config(VETH0 ",{\"id\":\"veth1\",\"type\":\"veth\",\"peer\":\"other\"}"));
     assert(!load_config(VETH0 ",{\"id\":\"other\",\"type\":\"veth\",\"peer\":\"veth1\"}"));
     puts("basic dummy/veth: OK");
+
+    /* Same virtual pair machinery, separate kernel kind and peer UAPI. */
+#define VCAN "{\"id\":\"vcan0\",\"type\":\"vcan\",\"enabled\":true,\"auto\":true}"
+#define VX0 "{\"id\":\"vxcan0\",\"type\":\"vxcan\",\"peer\":\"vxcan1\",\"enabled\":true,\"auto\":true}"
+#define VX1 "{\"id\":\"vxcan1\",\"type\":\"vxcan\",\"peer\":\"vxcan0\",\"enabled\":true,\"auto\":true}"
+    unsigned int previous = creates;
+    g = load_config(VCAN "," VX0 "," VX1);
+    assert(g);
+    graph_evaluate(g);
+    assert(creates == previous + 2 && links[3].up && links[4].up && links[5].up);
+    assert(links[4].peer == links[5].index && links[5].peer == links[4].index);
+    graph_destroy(g);
+    g = load_config(VCAN "," VX0 "," VX1);
+    assert(g);
+    graph_evaluate(g);
+    assert(creates == previous + 2);
+    assert(graph_find_node(g, "vxcan0")->activated && graph_find_node(g, "vxcan1")->activated);
+    assert(!graph_del_node(g, "vxcan0") && links[4].index && links[5].index);
+    graph_destroy(g);
+    assert(kernel_vcan_create("vxcan0") == -EINVAL);
+    assert(kernel_vxcan_create("vxcan0", "veth0") == -EINVAL);
+    links[5].remote = true;
+    assert(kernel_vxcan_create("vxcan0", "vxcan1") == -EINVAL);
+    links[5].remote = false;
+    links[5].peer = 99;
+    assert(kernel_vxcan_create("vxcan0", "vxcan1") == -EINVAL);
+    links[4].index = links[5].index = 0;
+    links[4].up = links[5].up = false;
+    g = load_config(VX0 ",{\"id\":\"vxcan1\",\"type\":\"vxcan\",\"peer\":\"vxcan0\",\"auto\":false,\"enabled\":true}");
+    assert(g);
+    graph_evaluate(g);
+    assert(creates == previous + 3 && links[4].up && !links[5].up);
+    assert(!graph_find_node(g, "vxcan1")->activated);
+    node_on_absent(graph_find_node(g, "vxcan0"));
+    node_on_absent(graph_find_node(g, "vxcan1"));
+    links[4].index = links[5].index = 0;
+    graph_evaluate(g);
+    assert(creates == previous + 3);
+    graph_destroy(g);
+    assert(!load_config("{\"id\":\"vxcan0\",\"type\":\"vxcan\"}"));
+    assert(!load_config("{\"id\":\"vxcan0\",\"type\":\"vxcan\",\"peer\":\"vxcan0\"}"));
+    assert(!load_config(VX0 ",{\"id\":\"vxcan1\",\"type\":\"veth\",\"peer\":\"vxcan0\"}"));
+    assert(!load_config(VX0 ",{\"id\":\"vxcan1\",\"type\":\"ethernet\"}"));
+    assert(!load_config(VX0 ",{\"id\":\"other\",\"type\":\"vxcan\",\"peer\":\"vxcan1\"}"));
+    puts("basic VCAN/VXCAN: OK");
     return 0;
 }

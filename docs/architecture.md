@@ -749,3 +749,54 @@ is null. SAVE retains only configured intent.
 As with other intent, auto:false never changes driver flags, and manual
 changes after activation are not reverted. SAVE contains only configured
 flags; runtime feature observation is separate.
+
+### CAN, VCAN and VXCAN
+
+Physical SocketCAN controllers (`type: can`) are supplied by the kernel
+driver; lnmgr does not create them. Optional `can` attributes use the
+ip link CAN naming:
+
+    "can": {
+      "bitrate": 500000, "sample-point": 0.875,
+      "dbitrate": 2000000, "dsample-point": 0.800,
+      "restart-ms": 100, "termination": 120,
+      "loopback": false, "listen-only": false,
+      "triple-sampling": false, "one-shot": false,
+      "berr-reporting": true, "fd": true, "fd-non-iso": false,
+      "presume-ack": false, "cc-len8-dlc": false
+    }
+
+Only explicitly configured attributes are requested. Sample points
+are decimal fractions with up to three fractional digits (zero means
+automatic); each requires its corresponding bitrate. To enable FD,
+specify both nominal and data bitrates and fd:true. Data timing and
+fd-non-iso:true require explicit fd:true. Termination is in ohms,
+restart-ms in milliseconds (zero disables automatic bus-off restart).
+Driver capabilities and timing feasibility are checked by the kernel.
+
+Controller configuration precedes administrative UP. A read-only
+RTNL GETLINK during activation verifies the kind and avoids rewriting
+already satisfied attributes. No forced down/up cycle is performed:
+a configuration change requiring a down interface may fail if the
+controller is already up. Actual timing may be rounded by the driver;
+a requested sample point or bitrate differing from the effective
+value may therefore require a down interface even on restart.
+FD timing and mode are requested in one RTNL transaction. Unspecified
+control-mode bits are not requested, but kernel dependencies can
+affect effective settings. No userspace CAN protocol, timer or
+automatic bus-off recovery is implemented.
+
+VCAN is a simple virtual link. VXCAN uses reciprocal peer creation
+and adoption like VETH, with a distinct native kernel kind and
+same-namespace peer validation. Both support CAN MTU 16 or CAN FD
+MTU 72, and alias; a physical controller's MTU follows its CAN mode.
+None of the three support Ethernet MAC intent, IP addresses/routes,
+VLAN parents, master membership or Ethernet offload configuration.
+With auto:false, no creation or configuration occurs.
+
+SAVE retains CAN configuration and virtual peer intent only. Existing
+generic link observation applies to all three; CAN-specific runtime
+state, errors and flags are not yet observed. See
+examples/basic_can.json; lmcan0 is an intentionally absent physical
+controller on a typical VM. Actual physical CAN testing needs a
+compatible controller, not a VCAN substitute.

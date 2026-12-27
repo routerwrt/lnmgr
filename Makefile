@@ -67,6 +67,7 @@ SRC = \
     src/kernel/kernel_vlan.c \
     src/kernel/kernel_macipvlan.c \
     src/kernel/kernel_virtual.c \
+    src/kernel/kernel_can.c \
     src/kernel/kernel_tuntap.c \
     src/kernel/kernel_bond.c \
     src/kernel/kernel_vrf.c \
@@ -81,6 +82,7 @@ SRC = \
     src/features/features_vlan.c \
     src/features/features_macipvlan.c \
     src/features/features_peer.c \
+    src/features/features_can.c \
     src/features/features_tuntap.c \
     src/features/features_vpn.c \
     src/features/features_bond.c \
@@ -119,7 +121,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload build-test-basic-can
 
 .PHONY: all clean test-protocol
 
@@ -285,3 +287,12 @@ test-offload: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-offload
 
 .PHONY: test-offload
+
+test-basic-can: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-can tests/basic_can.c $^ \
+	    -Wl,--wrap=if_nametoindex,--wrap=kernel_rtnl_getlink,--wrap=kernel_rtnl_ack \
+	    -Wl,--wrap=kernel_link_set_updown
+	./build-test-basic-can
+	rm -f build-test-basic-can
+
+.PHONY: test-basic-can

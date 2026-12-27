@@ -16,3 +16,5 @@ int kernel_ovpn_create(const char *name, enum lnmgr_ovpn_mode mode);
 int kernel_ifb_create(const char *name);
 int kernel_dummy_create(const char *name);
 int kernel_veth_create(const char *name, const char *peer);
+int kernel_vcan_create(const char *name);
+int kernel_vxcan_create(const char *name, const char *peer);

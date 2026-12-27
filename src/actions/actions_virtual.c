@@ -5,6 +5,7 @@
 #include "features/features_peer.h"
 #include "features/features_tuntap.h"
 #include "features/features_vpn.h"
+#include "features/features_can.h"
 #include "kernel/kernel_link.h"
 #include "kernel/kernel_virtual.h"
 
@@ -83,4 +84,32 @@ const struct action_ops action_wireguard_ops = {
 const struct action_ops action_ovpn_ops = {
     .kind = KIND_LINK_OVPN, .materialize = ovpn_materialize,
     .activate = virtual_activate,
+};
+
+action_result_t action_can_prepare(struct node *n)
+{
+    if (n->kind != KIND_LINK_CAN)
+        return ACTION_OK;
+    const struct feat_can *f = (const struct feat_can *)node_feature_find(n, FEAT_CAN);
+    return action_result(n, kernel_can_configure(n->id, f ? &f->attrs : NULL),
+                         "can_configure", 0);
+}
+static action_result_t vcan_materialize(struct node *n)
+{
+    return action_result(n, kernel_vcan_create(n->id), "vcan_create", 0);
+}
+static action_result_t vxcan_materialize(struct node *n)
+{
+    const struct feat_peer *f = (const struct feat_peer *)node_feature_find(n, FEAT_PEER);
+    return action_result(n, f ? kernel_vxcan_create(n->id, f->name) : -EINVAL,
+                         "vxcan_create", 0);
+}
+const struct action_ops action_can_ops = {
+    .kind = KIND_LINK_CAN, .activate = virtual_activate,
+};
+const struct action_ops action_vcan_ops = {
+    .kind = KIND_LINK_VCAN, .materialize = vcan_materialize, .activate = virtual_activate,
+};
+const struct action_ops action_vxcan_ops = {
+    .kind = KIND_LINK_VXCAN, .materialize = vxcan_materialize, .activate = virtual_activate,
 };

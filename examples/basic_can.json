@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "lmcan0",
+      "type": "can",
+      "enabled": true,
+      "auto": true,
+      "can": {
+        "bitrate": 500000,
+        "sample-point": 0.875,
+        "dbitrate": 2000000,
+        "dsample-point": 0.800,
+        "restart-ms": 100,
+        "fd": true,
+        "berr-reporting": true
+      }
+    },
+    {
+      "id": "lmvcan0",
+      "type": "vcan",
+      "enabled": true,
+      "auto": true,
+      "mtu": 16
+    },
+    {
+      "id": "lmvcan1",
+      "type": "vcan",
+      "enabled": true,
+      "auto": true,
+      "mtu": 72
+    },
+    {
+      "id": "lmvxcan0",
+      "type": "vxcan",
+      "enabled": true,
+      "auto": true,
+      "peer": "lmvxcan1",
+      "mtu": 72
+    },
+    {
+      "id": "lmvxcan1",
+      "type": "vxcan",
+      "enabled": true,
+      "auto": true,
+      "peer": "lmvxcan0",
+      "mtu": 72
+    }
+  ]
+}
