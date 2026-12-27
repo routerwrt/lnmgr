@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "lmaddbr.100",
+      "type": "vlan",
+      "parent": "lmaddbr",
+      "vid": 100,
+      "enabled": true,
+      "auto": true,
+      "addresses": ["192.0.2.100/24"]
+    },
+    {
+      "id": "lmaddp0",
+      "type": "veth",
+      "peer": "lmaddx0",
+      "master": "lmaddbr",
+      "enabled": true,
+      "auto": true,
+      "bridge-port": {
+        "vlans": [{"vid": 100, "pvid": true, "untagged": true}]
+      }
+    },
+    {
+      "id": "lmaddx0",
+      "type": "veth",
+      "peer": "lmaddp0",
+      "enabled": true,
+      "auto": true
+    },
+    {
+      "id": "lmaddbr",
+      "type": "bridge",
+      "enabled": true,
+      "auto": true,
+      "bridge": {
+        "vlan_filtering": true,
+        "vlans": [{"vid": 100}]
+      }
+    }
+  ]
+}

@@ -2,6 +2,8 @@
 import os
 import socket
 import subprocess
+import tempfile
+from pathlib import Path
 
 OK = b'{ "type": "wait", "result": "ok" }\n'
 
@@ -53,6 +55,52 @@ test(["wan"], b"DELETE wan\n", b'{ "error": "node is referenced" }\n',
 test(["wan"], b"DELETE wan\n", b"", False, "delete")
 test(["wan"], b"DELETE wan\n", DELETE_OK[:-1], False, "delete")
 print("runtime node CLI: OK")
+
+# File input uses exactly the same ADD wire request and acknowledgement.
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "node with spaces.json"
+    content = b' {\r\n "id": "wan.35", "type": "vlan", "parent": "wan", "vid": 35,\n "alias": "test VLAN"\n }\n'
+    path.write_bytes(content)
+    command = b"ADD " + content.replace(b"\r", b" ").replace(b"\n", b" ") + b"\n"
+    test(["-f", str(path)], command, ADD_OK, True, "add")
+    test(["-f", str(path)], command, b'{ "error": "node exists" }\n', False, "add")
+
+    escaped = b'{"id":"a","alias":"a \\"quoted\\" name\\n","type":"dummy"}\n'
+    path.write_bytes(escaped)
+    test(["-f", str(path)], b"ADD " + escaped.replace(b"\n", b" ") + b"\n",
+         b'{ "error": "invalid node or configuration" }\n', False, "add")
+
+    fragment = b'{\n "version": 1, "nodes": [\n {"id":"port","type":"ethernet","master":"br-test"},\n {"id":"br-test","type":"bridge"}\n ]\n}\n'
+    path.write_bytes(fragment)
+    test(["-f", str(path)], b"ADD " + fragment.replace(b"\n", b" ") + b"\n",
+         ADD_OK, True, "add")
+    test(["-f", str(path)], b"ADD " + fragment.replace(b"\n", b" ") + b"\n",
+         b'{ "error": "dependency cycle" }\n', False, "add")
+
+    # Exact maximum request size (the ADD prefix uses four bytes).
+    content = node.encode() + b" " * (16384 - 4 - len(node))
+    path.write_bytes(content)
+    test(["-f", str(path)], b"ADD " + content + b"\n", ADD_OK, True, "add")
+
+    # All local errors must be rejected before attempting to connect.
+    def rejected(args, message):
+        proc = subprocess.run(["./build-test-wait-cli", "add", *args],
+                              capture_output=True, timeout=3)
+        assert proc.returncode == 1 and not proc.stdout and message in proc.stderr, proc.stderr
+
+    rejected(["-f"], b"usage:")
+    rejected(["-f", str(path), "extra"], b"usage:")
+    rejected(["-f", str(path) + ".missing"], b".missing")
+    for data, message in (
+        (b"", b"empty JSON file"),
+        (content + b" ", b"exceeds command limit"),
+        (b'{"id":"wan"}\0\n', b"NUL in JSON file"),
+        (b'{"id":"wan\n0"}', b"newline inside JSON string"),
+        (b'{"id":"wan\r0"}', b"newline inside JSON string"),
+    ):
+        path.write_bytes(data)
+        rejected(["-f", str(path)], message)
+print("runtime ADD file CLI: OK")
 
 REPLACE_OK = b'{ "type": "replace", "result": "ok" }\n'
 test([node], b"REPLACE " + node.encode() + b"\n", REPLACE_OK, True, "replace")

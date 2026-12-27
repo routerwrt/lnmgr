@@ -776,6 +776,113 @@ static bool runtime_name(const char *s)
     return true;
 }
 
+/* ADD accepts either one node or the versioned SAVE/config envelope.
+ * The strict JSON shape has already been checked by config_token().
+ * Only additive intent is permitted: no flush or implicit replacement. */
+static int config_add_nodes(struct graph *g, const char *js,
+                            const jsmntok_t *toks, int count)
+{
+    int first = 0, end = count, nodes_n = 1;
+    int version = -1, array = -1;
+    bool envelope = false;
+    for (int i = 1; i < count; ) {
+        const jsmntok_t *k = &toks[i++];
+        if (!jsoneq(js, k, "version")) {
+            envelope = true;
+            if (tok_int(js, &toks[i], &version) < 0)
+                return -EINVAL;
+        } else if (!jsoneq(js, k, "nodes")) {
+            envelope = true;
+            array = i;
+        }
+        i = tok_skip(toks, i);
+    }
+    if (envelope) {
+        /* No other top-level keys, including flush. */
+        if (toks[0].size != 2 || version != 1 || array < 0 ||
+            toks[array].type != JSMN_ARRAY || !toks[array].size)
+            return -EINVAL;
+        first = array + 1;
+        end = tok_skip(toks, array);
+        nodes_n = toks[array].size;
+    }
+
+    struct node_tmp *nodes = calloc((size_t)nodes_n, sizeof(*nodes));
+    struct graph *staged = graph_create();
+    struct node *tail = NULL;
+    int ret = -ENOMEM;
+    if (!nodes || !staged)
+        goto out;
+
+    /* Parse and create all detached nodes before resolving references. */
+    int pos = first;
+    for (int i = 0; i < nodes_n; i++) {
+        struct node_tmp *tmp = &nodes[i];
+        ret = -EINVAL;
+        if (parse_node_object(js, toks, &pos, tmp, NULL) < 0 ||
+            !runtime_name(tmp->id))
+            goto out;
+        if (graph_find_node(g, tmp->id) || graph_find_node(staged, tmp->id)) {
+            ret = -EEXIST;
+            goto out;
+        }
+        struct node *n = graph_add_node(staged, tmp->id, tmp->kind);
+        if (!n) {
+            ret = -ENOMEM;
+            goto out;
+        }
+        if (!tail)
+            tail = n;
+        tmp->gn = n;
+        n->enabled = tmp->enabled;
+        n->auto_up = tmp->auto_up;
+        n->features = tmp->features;
+        tmp->features = NULL;
+    }
+    ret = -EINVAL;
+    if (pos != end)
+        goto out;
+
+    /* Borrow the existing list for lookup only. No live next pointer,
+     * reverse edge, observation or activation latch is changed. */
+    tail->next = g->nodes;
+    for (int i = 0; i < nodes_n; i++) {
+        struct node_tmp *tmp = &nodes[i];
+        for (int j = 0; j < tmp->signals_n; j++) {
+            if (!runtime_name(tmp->signals[j]) ||
+                graph_add_signal(staged, tmp->id, tmp->signals[j]) < 0)
+                goto out;
+        }
+        for (int j = 0; j < tmp->requires_n; j++) {
+            if (!graph_find_node(staged, tmp->requires[j])) {
+                ret = -ENOENT;
+                goto out;
+            }
+            if (graph_add_require(staged, tmp->id, tmp->requires[j]) < 0) {
+                ret = -ENOMEM;
+                goto out;
+            }
+        }
+    }
+
+    ret = graph_install_nodes(g, staged->nodes);
+    if (!ret) {
+        staged->nodes = NULL; /* ownership transferred */
+        tail = NULL;
+    }
+out:
+    if (tail)
+        tail->next = NULL; /* never free the borrowed live graph */
+    if (staged)
+        graph_destroy(staged);
+    if (nodes) {
+        for (int i = 0; i < nodes_n; i++)
+            node_tmp_free(&nodes[i]);
+        free(nodes);
+    }
+    return ret;
+}
+
 static int config_update_node_json(struct graph *g, const char *js, bool replace)
 {
     if (!g->prepared)
@@ -799,6 +906,11 @@ static int config_update_node_json(struct graph *g, const char *js, bool replace
     skip_space(&p);
     if (*p)
         goto out;
+
+    if (!replace) {
+        ret = config_add_nodes(g, js, toks, count);
+        goto out;
+    }
 
     i = 0;
     if (parse_node_object(js, toks, &i, &tmp, NULL) < 0 ||

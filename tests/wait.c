@@ -3253,6 +3253,150 @@ static void test_runtime_nodes(void)
     puts("runtime add/delete: OK");
 }
 
+static void test_runtime_add_fragment(void)
+{
+    struct graph *g = graph_create();
+    assert(g && config_load_file(g, "examples/basic_vlan.json") == 0 &&
+           graph_prepare(g) == 0);
+    struct node *wan = graph_find_node(g, "wan");
+    struct node *vlan = graph_find_node(g, "wan.7");
+    assert(wan && vlan);
+    wan->actions = vlan->actions = &count_ops;
+    action_calls = 0;
+    observe_link(g, "wan", 2, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
+                 AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(wan->activated && wan->auto_latched);
+    vlan->state = NODE_FAILED;
+    vlan->fail_reason = FAIL_ACTION;
+    vlan->action_errno = ENOSPC;
+    vlan->action_operation = "vlan_create";
+
+    assert(!config_add_node_json(g, "{\"id\":\"br-old\",\"type\":\"bridge\"}"));
+    assert(!config_add_node_json(g, "{\"id\":\"port-old\",\"type\":\"ethernet\","
+                                  "\"master\":\"br-old\"}"));
+    /* An existing pair may have its other endpoint outside the graph. */
+    assert(!config_add_node_json(g, "{\"id\":\"pair-old\",\"type\":\"veth\","
+                                  "\"peer\":\"peer-old\"}"));
+    struct node *br_old = graph_find_node(g, "br-old");
+    struct node *port_old = graph_find_node(g, "port-old");
+    assert(br_old->topo.slaves == port_old);
+    struct node *head = g->nodes;
+    struct node old_wan, old_vlan, old_br;
+    memcpy(&old_wan, wan, sizeof(old_wan));
+    memcpy(&old_vlan, vlan, sizeof(old_vlan));
+    memcpy(&old_br, br_old, sizeof(old_br));
+    unsigned int previous_calls = action_calls;
+
+    int watch = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"type\": \"snapshot\"");
+
+    const char *invalid[] = {
+        "{\"version\":1,\"nodes\":[]}",
+        "{\"version\":2,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"}]}",
+        "{\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"}]}",
+        "{\"version\":1,\"nodes\":{}}",
+        "{\"version\":1,\"flush\":true,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"}]}",
+        "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"},null]}",
+        "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"},"
+            "{\"id\":\"a\",\"type\":\"dummy\"}]}",
+        "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"ethernet\",\"master\":\"br-old\"},"
+            "{\"id\":\"wan\",\"type\":\"ethernet\"}]}",
+        "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"ethernet\",\"master\":\"br-old\"},"
+            "{\"id\":\"b\",\"type\":\"vlan\",\"parent\":\"missing\",\"vid\":7}]}",
+        "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\",\"requires\":[\"missing\"]},"
+            "{\"id\":\"b\",\"type\":\"dummy\"}]}",
+        "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"bridge\",\"requires\":[\"b\"]},"
+            "{\"id\":\"b\",\"type\":\"ethernet\",\"master\":\"a\"}]}",
+        "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\",\"requires\":[\"a\"]}]}",
+        "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"veth\",\"peer\":\"b\"},"
+            "{\"id\":\"b\",\"type\":\"veth\",\"peer\":\"c\"}]}",
+        "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"},"
+            "{\"id\":\"peer-old\",\"type\":\"bridge\"}]}",
+        "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"ethernet\",\"master\":\"b\","
+            "\"bridge-port\":{\"vlans\":[{\"vid\":100}]}},"
+            "{\"id\":\"b\",\"type\":\"bridge\"}]}",
+        "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"ipvlan\",\"parent\":\"wan\","
+            "\"enabled\":true,\"auto\":true,\"ipvlan\":{\"mode\":\"l2\"}},"
+            "{\"id\":\"b\",\"type\":\"ipvlan\",\"parent\":\"wan\","
+            "\"enabled\":true,\"auto\":true,\"ipvlan\":{\"mode\":\"l3\"}}]}",
+        "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"},]}",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); i++) {
+        assert(config_add_node_json(g, invalid[i]) < 0);
+        assert(g->nodes == head && !graph_find_node(g, "a") &&
+               !graph_find_node(g, "b") && !graph_find_node(g, "peer-old"));
+        assert(!memcmp(wan, &old_wan, sizeof(old_wan)));
+        assert(!memcmp(vlan, &old_vlan, sizeof(old_vlan)));
+        assert(!memcmp(br_old, &old_br, sizeof(old_br)));
+        assert(g->prepared && action_calls == previous_calls);
+    }
+    expect(request(g, "ADD {\"version\":1,\"nodes\":["
+                      "{\"id\":\"a\",\"type\":\"bridge\",\"requires\":[\"b\"]},"
+                      "{\"id\":\"b\",\"type\":\"ethernet\",\"master\":\"a\"}]}\n",
+                   SOCKET_CLOSE), "{ \"error\": \"dependency cycle\" }\n");
+    socket_notify_subscribers(g, true);
+    expect_pending(watch);
+
+    /* Forward references, a reciprocal veth pair, VLAN membership,
+     * and a dependency on an existing live node. No action before ACK. */
+    const char fragment[] =
+        "ADD {\"nodes\":["
+        "{\"id\":\"br-new.100\",\"type\":\"vlan\",\"parent\":\"br-new\",\"vid\":100},"
+        "{\"id\":\"pair-a\",\"type\":\"veth\",\"peer\":\"pair-b\",\"master\":\"br-new\","
+        "\"bridge-port\":{\"vlans\":[{\"vid\":100,\"pvid\":true,\"untagged\":true}]},"
+        "\"requires\":[\"wan\"]},"
+        "{\"id\":\"pair-b\",\"type\":\"veth\",\"peer\":\"pair-a\",\"master\":\"br-old\"},"
+        "{\"id\":\"br-new\",\"type\":\"bridge\",\"bridge\":{\"vlan_filtering\":true,"
+        "\"vlans\":[{\"vid\":100}]}}],\"version\":1}\n";
+    expect(request(g, fragment, SOCKET_ADDED), LNMGR_ADD_OK);
+    struct node *br = graph_find_node(g, "br-new");
+    struct node *port = graph_find_node(g, "pair-a");
+    struct node *peer = graph_find_node(g, "pair-b");
+    struct node *upper = graph_find_node(g, "br-new.100");
+    assert(br && port && peer && upper);
+    assert(br->topo.slaves == port && port->topo.master == br);
+    assert(port->topo.vlans && port->topo.vlans->vid == 100 &&
+           port->requires->node == wan);
+    assert(br_old->topo.slaves == peer && peer->topo.slave_next == port_old);
+    assert(upper->topo.parent == br && upper->topo.vid == 100);
+    assert(!memcmp(wan, &old_wan, sizeof(old_wan)) &&
+           !memcmp(vlan, &old_vlan, sizeof(old_vlan)));
+    assert(action_calls == previous_calls);
+    expect(request(g, fragment, SOCKET_CLOSE), "{ \"error\": \"node exists\" }\n");
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"change\": \"add\", \"id\": \"br-new\"");
+    expect_line_contains(watch, "\"change\": \"add\", \"id\": \"pair-b\"");
+    expect_line_contains(watch, "\"change\": \"add\", \"id\": \"pair-a\"");
+    expect_line_contains(watch, "\"change\": \"add\", \"id\": \"br-new.100\"");
+    expect_pending(watch);
+    int save = request(g, "SAVE\n", SOCKET_CLOSE);
+    expect_line_contains(save, "\"id\": \"br-new.100\"");
+    close(save);
+    /* SAVE uses the same versioned envelope and must round-trip into
+     * an empty, prepared graph, without invoking kernel actions. */
+    FILE *file = tmpfile();
+    assert(file && !graph_save_stream(g, file));
+    rewind(file);
+    char saved[LNMGR_COMMAND_MAX];
+    size_t len = fread(saved, 1, sizeof(saved) - 1, file);
+    assert(feof(file) && !ferror(file));
+    fclose(file);
+    saved[len] = 0;
+    struct graph *copy = graph_create();
+    assert(copy && !graph_prepare(copy));
+    assert(!config_add_node_json(copy, saved));
+    struct node *copy_port = graph_find_node(copy, "pair-a");
+    assert(copy_port && copy_port->topo.master == graph_find_node(copy, "br-new") &&
+           copy_port->topo.vlans && copy_port->topo.vlans->vid == 100);
+    assert(action_calls == previous_calls);
+    graph_destroy(copy);
+    close(watch);
+    socket_close(-1, NULL);
+    graph_destroy(g);
+    puts("transactional runtime ADD fragment: OK");
+}
+
 static action_result_t fail_action(struct node *n)
 {
     action_calls++;
@@ -4358,6 +4502,7 @@ int main(void)
     test_sta_signals();
     reap_disconnected();
     test_runtime_nodes();
+    test_runtime_add_fragment();
     test_runtime_replace();
     test_replace_topology();
     test_selective_watch();

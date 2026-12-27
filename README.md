@@ -79,7 +79,7 @@ coexistence with other network managers.
 | `lnmgr wait NODE [CONDITION] [--timeout SECONDS]` | Wait for a level or change condition; optional deadline (exit 124). |
 | `lnmgr dump` | Inspect graph structure, action availability and master information. |
 | `lnmgr save` | Export current configuration intent to stdout. |
-| `lnmgr add 'JSON'` | Add one new node. |
+| `lnmgr add 'JSON'` or `lnmgr add -f FILE` | Add one node or a complete topology fragment atomically to the graph. |
 | `lnmgr replace 'JSON'` | Replace one existing node's complete intent (same type). |
 | `lnmgr delete NODE` | Remove a node from the graph only. |
 | `lnmgr signal NODE NAME true\|false\|unset` | Publish an external boolean observation. |

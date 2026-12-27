@@ -203,6 +203,9 @@ int graph_disable_node(struct graph *g, const char *id);
 int graph_prepare(struct graph *g);
 /* Takes ownership of candidate on success; on failure it remains detached. */
 int graph_install_node(struct graph *g, struct node *candidate, struct node *old);
+/* Validate/commit a private prefix whose final next points to g->nodes.
+ * On failure the caller still owns that prefix; live nodes are unchanged. */
+int graph_install_nodes(struct graph *g, struct node *first);
 
 bool graph_state_machine(struct graph *g);
 

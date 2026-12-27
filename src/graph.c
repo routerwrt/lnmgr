@@ -1658,6 +1658,61 @@ static int graph_resolve_vlans(struct graph *g)
     return 0;
 }
 
+/* The staged list is a private prefix of the live graph. All IDs are
+ * already installed in this lookup view, but reverse edges and runtime
+ * state remain untouched until every new node has passed validation. */
+int graph_install_nodes(struct graph *g, struct node *first)
+{
+    struct node *live = g->nodes;
+    struct graph view = { .nodes = first };
+
+    for (struct node *n = first; n != live; n = n->next) {
+        node_topology_reset(n);
+        if (graph_features_validate(&view, n))
+            return -EINVAL;
+    }
+    for (struct node *n = first; n != live; n = n->next)
+        if (graph_features_resolve(&view, n))
+            return -EINVAL;
+    for (struct node *n = first; n != live; n = n->next)
+        if (graph_features_cap_check(&view, n))
+            return -EINVAL;
+
+    /* All lower links and masters must have derived topology before
+     * cross-node checks (e.g. bridge VLANs or ipvlan port settings). */
+    for (struct node *n = first; n != live; n = n->next) {
+        int ret = graph_build_node_topology(n);
+        if (ret)
+            return ret;
+    }
+    for (struct node *n = first; n != live; n = n->next)
+        if (graph_validate_node_topology(&view, n) ||
+            graph_validate_node_vlans(n))
+            return -EINVAL;
+
+    /* Existing dependency edges are already valid and cannot reference
+     * new IDs. Treat that subgraph as visited, bounding recursion by
+     * the number of nodes in this request, not the live graph size. */
+    for (struct node *n = live; n; n = n->next)
+        n->validation_seen = true;
+    bool cycle = false;
+    for (struct node *n = first; n != live && !cycle; n = n->next)
+        cycle = dependency_cycle(&view, n);
+    for (struct node *n = first; n; n = n->next)
+        n->validation_seen = n->validation_visiting = false;
+    if (cycle)
+        return -ELOOP;
+
+    /* Commit: no allocation or other fallible operation remains. */
+    for (struct node *n = first; n != live; n = n->next) {
+        if (!(node_kind_lookup(n->kind)->flags & (NKF_PHYSICAL | NKF_EXTERNAL)))
+            n->present = true;
+        graph_link_slave(n);
+    }
+    g->nodes = first;
+    return 0;
+}
+
 /* Prepare detached intent. Resolution reads the live graph but does not
  * change it; reverse edges are installed only after validation succeeds. */
 static int graph_prepare_candidate(struct graph *g, struct node *n)

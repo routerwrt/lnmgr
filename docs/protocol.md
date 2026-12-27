@@ -74,7 +74,7 @@ allows a response. The maximum runtime command length is 16384 bytes.
 | save | SAVE | Startup-compatible JSON intent |
 | watch [node] | SUBSCRIBE [node] | Initial snapshot, then events |
 | wait node [condition] [--timeout seconds] | WAIT node [condition] [--timeout seconds] | One success, timeout or error |
-| add JSON | ADD JSON | Accepted intent or error |
+| add JSON / add -f file | ADD JSON | Accepted node or topology fragment, or error |
 | replace JSON | REPLACE JSON | Accepted intent or error |
 | delete node | DELETE node | Graph removal or error |
 | signal node name value | SIGNAL node name value | Observation update or error |
@@ -455,28 +455,39 @@ externally assigned addresses.
 
 ## 15. Runtime node configuration
 
-Add one complete node object using the same fields as a startup
-configuration node, or delete an existing node by ID:
+Add a complete node object or a versioned topology fragment using the
+same node fields as startup configuration, or delete an existing node by ID:
 
 ```sh
 lnmgr add '{"id":"wan.35","type":"vlan","parent":"wan","vid":35,"auto":true,"enabled":true}'
+lnmgr add -f examples/runtime_add_bridge.json
 lnmgr delete wan.35
 ```
 
 Wire requests are `ADD <JSON object>` and `DELETE <id>`. Commands are
 newline-terminated, with a maximum line length of 16384 bytes. The CLI
-also accepts pretty-printed JSON as a single shell argument and converts
-line breaks outside strings to spaces. The existing 2048-token parser
-budget applies per ADD. Runtime JSON must contain a complete object
-with unique keys, without escapes in strings (the shared parser copies
+also accepts pretty-printed JSON as a single shell argument or reads it
+from a file with `add -f FILE`, converting line breaks outside strings
+to spaces. A file must fit the same request limit (16380 bytes, excluding
+the ADD prefix). The existing 2048-token parser budget applies per ADD.
+Runtime JSON must contain a complete object with unique keys, without
+escapes in strings (the shared parser copies
 strings verbatim). New IDs and signal names must be nonempty,
 whitespace-free printable ASCII and at most 63 bytes.
 
-ADD rejects an existing ID and any invalid intent or unknown structural
-dependency. The new node is validated and resolved without rebuilding
-the existing graph. On acceptance the daemon takes a fresh kernel
-observation snapshot and evaluates the normal one-shot activation
-rules. An absent physical interface can be monitored until it appears.
+ADD accepts either a single node or a version 1 object with a nonempty
+`nodes` array. Forward references within the fragment and dependencies
+on already configured nodes are allowed. Existing IDs, duplicates within
+the fragment, cycles, unknown structural dependencies and invalid
+topology are rejected. Only `version` and `nodes` are permitted in the
+fragment envelope; ADD never flushes or replaces existing intent.
+
+All new nodes are staged and validated together against the live graph.
+On failure no new node is installed, no reverse edge is changed and no
+kernel operation is attempted. On acceptance the daemon commits all new
+nodes, takes a fresh kernel observation snapshot and evaluates the normal
+one-shot activation rules. Kernel activation is not transactional.
+An absent physical interface can be monitored until it appears.
 Omitting auto creates a passive monitor (set enabled true to participate
 in readiness). Kernel failures after acceptance are reported in STATUS
 and WATCH; the accepted intent remains in the graph.

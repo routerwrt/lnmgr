@@ -224,6 +224,43 @@ fail:
     return 1;
 }
 
+/* A file may contain a JSON node or a topology fragment. Bound the raw input by the
+ * existing command limit before connecting to the daemon. */
+static char *read_add_file(const char *path, const char *verb)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        perror(path);
+        return NULL;
+    }
+
+    size_t prefix = strlen(verb);
+    size_t limit = LNMGR_COMMAND_MAX - prefix;
+    char *command = malloc(LNMGR_COMMAND_MAX + 1);
+    if (!command) {
+        perror("lnmgr: malloc");
+        fclose(f);
+        return NULL;
+    }
+    memcpy(command, verb, prefix);
+    size_t n = fread(command + prefix, 1, limit + 1, f);
+    bool failed = ferror(f);
+    if (failed)
+        perror(path);
+    fclose(f);
+
+    if (failed || n > limit || !n || memchr(command + prefix, '\0', n)) {
+        if (!failed)
+            fprintf(stderr, "lnmgr: %s: %s\n", path,
+                    n > limit ? "JSON input exceeds command limit" :
+                    !n ? "empty JSON file" : "NUL in JSON file");
+        free(command);
+        return NULL;
+    }
+    command[prefix + n] = '\0';
+    return command;
+}
+
 static void usage(const char *argv0)
 {
     fprintf(stderr,
@@ -234,7 +271,7 @@ static void usage(const char *argv0)
         "  %s save\n"
         "  %s watch [node]\n"
         "  %s wait <node> [condition] [--timeout SECONDS]\n"
-        "  %s add '{JSON node}'\n"
+        "  %s add '{JSON node}' | -f <file.json>\n"
         "  %s delete <node>\n"
         "  %s replace '{JSON node}'\n"
         "  %s signal <node> <signal> <true|false|unset>\n"
@@ -351,18 +388,25 @@ int main(int argc, char **argv)
         bool replace = !strcmp(argv[1], "replace");
         const char *verb = replace ? "REPLACE " : "ADD ";
         size_t prefix = strlen(verb);
-        if (argc != 3 || strlen(argv[2]) > LNMGR_COMMAND_MAX - prefix) {
-            usage(argv[0]);
-            return 1;
+        if (!replace && argc == 4 && !strcmp(argv[2], "-f")) {
+            large_cmd = read_add_file(argv[3], verb);
+            if (!large_cmd)
+                return 1;
+        } else {
+            if (argc != 3 || !strcmp(argv[2], "-f") ||
+                strlen(argv[2]) > LNMGR_COMMAND_MAX - prefix) {
+                usage(argv[0]);
+                return 1;
+            }
+            large_cmd = malloc(strlen(argv[2]) + prefix + 1);
+            if (!large_cmd) {
+                perror("lnmgr: malloc");
+                return 1;
+            }
+            strcpy(large_cmd, verb);
+            strcpy(large_cmd + prefix, argv[2]);
         }
-        large_cmd = malloc(strlen(argv[2]) + prefix + 1);
-        if (!large_cmd) {
-            perror("lnmgr: malloc");
-            return 1;
-        }
-        strcpy(large_cmd, verb);
-        strcpy(large_cmd + prefix, argv[2]);
-        /* Accept pretty-printed JSON in a single quoted shell argument. */
+        /* Accept pretty-printed JSON from an argument or file. */
         bool quoted = false, escaped = false;
         for (char *p = large_cmd + prefix; *p; p++) {
             if (*p == '\n' || *p == '\r') {
