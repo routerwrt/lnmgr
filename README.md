@@ -6,11 +6,14 @@ Link Manager is a standalone project, originally developed alongside RouterWRT.
 It runs on ordinary Linux distributions and embedded systems without an
 OpenWrt, UCI, systemd or other distribution-specific runtime dependency.
 
-The v0.6 milestone provides a declarative, dependency-aware alternative to
+Link Manager provides a declarative, dependency-aware alternative to
 many of the interface setup operations traditionally performed by ifupdown
 and its external executors. The daemon uses Linux netlink and ioctls directly;
 it does not need to launch ip, bridge, iw or ethtool to configure supported
 features. Those tools remain useful for independent inspection and debugging.
+
+**v0.7** builds on v0.6 with hardened control-stream I/O, on-demand interface
+statistics, optional wait deadlines and event-driven Wi-Fi STA observations.
 
 ## Features
 
@@ -27,8 +30,10 @@ features. Those tools remain useful for independent inspection and debugging.
 - MTU, Ethernet MAC address, alias, nine ethtool offload groups, multiple
   static IPv4/IPv6 addresses and routes, including explicit routing tables.
 - Offline configuration validation with file, location and node diagnostics.
-- JSON status and event streams, one-shot readiness/change waits, external
-  boolean signals and runtime add/delete/replace of configuration nodes.
+- JSON status and bounded, nonblocking event streams, one-shot readiness/change
+  waits with optional timeouts, external boolean signals and runtime
+  add/delete/replace of configuration nodes.
+- On-demand 64-bit interface statistics, without polling or status/watch noise.
 
 ## Three distinct concepts
 

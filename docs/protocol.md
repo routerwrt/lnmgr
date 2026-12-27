@@ -82,8 +82,8 @@ allows a response. The maximum runtime command length is 16384 bytes.
 
 The CLI dump also prints the HELLO reply. DUMP is not a configuration
 export or full runtime status listing. Use SAVE to export intent. The
-CLI writes request diagnostics to stderr; JSON responses go to stdout
-except error diagnostics for mutation/wait commands.
+CLI does not print routine command traces. JSON responses go to stdout;
+error diagnostics (including failed mutation and WAIT requests) use stderr.
 
 
 ### Interface statistics
@@ -134,7 +134,7 @@ on the CLI exit status.
 
 ## 8. Compatibility rules
 
-The protocol and configuration version remain 1 in v0.6.
+The protocol and configuration version remain 1 in v0.7.
 Clients should handle optional/new fields and unknown enum values.
 JSON field order is not a contract. No automatic kernel mutation
 is implied by a new observation.

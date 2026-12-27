@@ -1,4 +1,4 @@
-# Configuration reference (v0.6)
+# Configuration reference (v0.7)
 
 The file format and socket protocol remain at **version 1** independently
 of the software release number. The daemon takes a configuration filename

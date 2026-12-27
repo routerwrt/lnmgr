@@ -3,7 +3,7 @@
 Link Manager manages explicitly configured topology and local static
 network configuration, and observes runtime state. It is not a policy engine.
 
-The following remain outside v0.6:
+The following remain outside v0.7:
 
 - Automatic selection of a "best" link, WAN failover or reachability probing.
 - DHCP, DNS, routing protocols, policy-routing rules and firewall rules.
