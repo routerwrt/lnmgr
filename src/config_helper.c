@@ -50,16 +50,12 @@ int tok_int(const char *js, const jsmntok_t *t, int *out)
     if (t->type != JSMN_PRIMITIVE)
         return -1;
 
-    char *tmp = tok_strdup(js, t);
-    if (!tmp)
-        return -1;
-
+    const char *start = js + t->start;
     char *end = NULL;
     errno = 0;
-    long v = strtol(tmp, &end, 10);
-    int ok = !errno && end != tmp && *end == '\0' &&
+    long v = strtol(start, &end, 10);
+    int ok = !errno && end != start && end == js + t->end &&
              v >= INT_MIN && v <= INT_MAX;
-    free(tmp);
     if (!ok)
         return -1;
     *out = (int)v;

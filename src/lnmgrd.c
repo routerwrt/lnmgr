@@ -166,7 +166,13 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    bool config_valid = graph_prepare(g) == 0;
+    int prepared = graph_prepare(g);
+    if (prepared == -ENOMEM) {
+        fprintf(stderr, "%s: out of memory preparing graph\n", path);
+        graph_destroy(g);
+        return 1;
+    }
+    bool config_valid = prepared == 0;
     if (check) {
         graph_destroy(g);
         if (!config_valid) {

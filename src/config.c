@@ -2,6 +2,7 @@
 #include "json/jsmn.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,7 @@ int parse_vlan_array(const char *js,
         return -EINVAL;
 
     struct l2_vlan_tmp *head = NULL;
+    int ret = -EINVAL;
 
     int count = a->size;
     int i = *idx + 1;
@@ -38,8 +40,10 @@ int parse_vlan_array(const char *js,
             goto fail;
 
         struct l2_vlan_tmp *v = calloc(1, sizeof(*v));
-        if (!v)
+        if (!v) {
+            ret = -ENOMEM;
             goto fail;
+        }
 
         v->next = head;
         head = v;
@@ -88,7 +92,7 @@ int parse_vlan_array(const char *js,
 
 fail:
     free_l2_vlan_tmp(head);
-    return -EINVAL;
+    return ret;
 }
 
 void free_l2_vlan_tmp(struct l2_vlan_tmp *v)
@@ -141,27 +145,23 @@ static int parse_string_array(const char *js, const jsmntok_t *toks, int *i,
 {
     const jsmntok_t *a = &toks[*i];
     if (a->type != JSMN_ARRAY)
-        return -1;
+        return -EINVAL;
 
     int n = a->size;
-    char **arr = calloc((size_t)n, sizeof(char *));
+    char **arr = n ? calloc((size_t)n, sizeof(*arr)) : NULL;
     if (!arr && n)
-        return -1;
+        return -ENOMEM;
 
     int idx = *i + 1;
-    for (int k = 0; k < n; k++) {
-        if (toks[idx].type != JSMN_STRING) {
-            for (int x = 0; x < k; x++) free(arr[x]);
-                free(arr);
-
-            return -1;
-        }
+    int ret = -EINVAL;
+    int k = 0;
+    for (; k < n; k++) {
+        if (toks[idx].type != JSMN_STRING)
+            goto fail;
         arr[k] = tok_strdup(js, &toks[idx]);
         if (!arr[k]) {
-            for (int x = 0; x < k; x++) free(arr[x]);
-                    free(arr);
- 
-                    return -1;
+            ret = -ENOMEM;
+            goto fail;
         }
         idx = tok_skip(toks, idx);
     }
@@ -171,6 +171,12 @@ static int parse_string_array(const char *js, const jsmntok_t *toks, int *i,
     *i = idx;
  
     return 0;
+
+fail:
+    while (k)
+        free(arr[--k]);
+    free(arr);
+    return ret;
 }
 
 static int parse_feature(const char *js,
@@ -239,6 +245,7 @@ static int parse_node_object(const char *js,
     int pairs = o->size;
     int idx = *i + 1;
     const jsmntok_t *field = NULL;
+    int ret = -EINVAL;
 
     for (int p = 0; p < pairs; p++) {
 
@@ -257,7 +264,7 @@ static int parse_node_object(const char *js,
             if (v->type != JSMN_STRING) goto fail;
 
             n.id = tok_strdup(js, v);
-            if (!n.id) goto fail;
+            if (!n.id) { ret = -ENOMEM; goto fail; }
 
             idx = tok_skip(toks, idx);
             continue;
@@ -267,7 +274,7 @@ static int parse_node_object(const char *js,
             if (v->type != JSMN_STRING) goto fail;
 
             char *ts = tok_strdup(js, v);
-            if (!ts) goto fail;
+            if (!ts) { ret = -ENOMEM; goto fail; }
 
             int rc = parse_kind(ts, &n.kind, &n.type);
             free(ts);
@@ -298,31 +305,32 @@ static int parse_node_object(const char *js,
         }
 
         if (jsoneq(js, k, "signals") == 0) {
-            if (parse_string_array(js, toks,
-                                   &idx,
-                                   &n.signals,
-                                   &n.signals_n) < 0)
+            int rc = parse_string_array(js, toks, &idx,
+                                        &n.signals, &n.signals_n);
+            if (rc < 0) {
+                ret = rc;
                 goto fail;
+            }
             continue;
         }
 
         if (jsoneq(js, k, "requires") == 0) {
-            if (parse_string_array(js, toks,
-                                   &idx,
-                                   &n.requires,
-                                   &n.requires_n) < 0)
+            int rc = parse_string_array(js, toks, &idx,
+                                        &n.requires, &n.requires_n);
+            if (rc < 0) {
+                ret = rc;
                 goto fail;
+            }
             continue;
         }
 
         /* ---------- feature dispatch ---------- */
 
-        if (parse_feature(js, toks, &idx, &n) < 0)
-                goto fail;
-        continue;
-
-        /* ---------- unknown key ---------- */
-        goto fail;
+        int rc = parse_feature(js, toks, &idx, &n);
+        if (rc < 0) {
+            ret = rc;
+            goto fail;
+        }
     }
 
     /* ---------- required fields ---------- */
@@ -339,14 +347,16 @@ fail:
     if (path) {
         config_location(path, js, field ? field->start - 1 : o->start);
         fprintf(stderr, "node '%s': ", n.id ? n.id : "(unknown)");
-        if (field)
+        if (ret == -ENOMEM)
+            fprintf(stderr, "out of memory\n");
+        else if (field)
             fprintf(stderr, "invalid field '%.*s'\n",
                     field->end - field->start, js + field->start);
         else
             fprintf(stderr, "missing id or type\n");
     }
     node_tmp_free(&n);
-    return -EINVAL;
+    return ret;
 }
 
 /* Read file into memory */
@@ -365,12 +375,18 @@ static int read_whole_file(const char *path, char **out, size_t *out_len)
         fclose(f);
         return -1;
     }
+    /* jsmn uses signed int token offsets. */
+    if (sz > INT_MAX) {
+        fclose(f);
+        errno = EFBIG;
+        return -1;
+    }
     if (fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
         return -1;
     }
 
-    char *buf = calloc(1, (size_t)sz + 1);
+    char *buf = malloc((size_t)sz + 1);
     if (!buf) {
         fclose(f);
         errno = ENOMEM;
@@ -378,9 +394,16 @@ static int read_whole_file(const char *path, char **out, size_t *out_len)
     }
 
     size_t r = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    if (r != (size_t)sz) {
+    int err = 0;
+    if (r != (size_t)sz || fgetc(f) != EOF)
+        err = EIO; /* file changed while being read */
+    if (ferror(f))
+        err = errno ? errno : EIO;
+    if (fclose(f) == EOF && !err)
+        err = errno;
+    if (err) {
         free(buf);
+        errno = err;
         return -1;
     }
 
@@ -458,6 +481,32 @@ static void syntax_node(const char *js, const jsmntok_t *toks, int count,
     }
 }
 
+/* Grow only as needed, retaining the existing v1 token limit. jsmn
+ * resumes at the token that did not fit; partial tokens remain available
+ * for file diagnostics. NULL means allocation failure, not invalid JSON. */
+static jsmntok_t *config_parse_tokens(const char *js, size_t len,
+                                     jsmn_parser *p, int *count)
+{
+    enum { TOKMAX = 2048 };
+    unsigned cap = 64;
+    jsmntok_t *toks = calloc(cap, sizeof(*toks));
+    if (!toks)
+        return NULL;
+    jsmn_init(p);
+    for (;;) {
+        *count = jsmn_parse(p, js, len, toks, cap);
+        if (*count != JSMN_ERROR_NOMEM || cap == TOKMAX)
+            return toks;
+        cap *= 2;
+        jsmntok_t *next = realloc(toks, cap * sizeof(*toks));
+        if (!next) {
+            free(toks);
+            return NULL;
+        }
+        toks = next;
+    }
+}
+
 int config_load_file(struct graph *g, const char *path)
 {
     char *js = NULL;
@@ -468,9 +517,9 @@ int config_load_file(struct graph *g, const char *path)
         return -1;
     }
 
-    /* Token buffer: v1 keeps this fixed. Increase later if needed. */
-    enum { TOKMAX = 2048 };
-    jsmntok_t *toks = calloc(TOKMAX, sizeof(jsmntok_t));
+    jsmn_parser p;
+    int ntok;
+    jsmntok_t *toks = config_parse_tokens(js, len, &p, &ntok);
     if (!toks) {
         free(js);
         fprintf(stderr, "%s: out of memory\n", path);
@@ -478,9 +527,6 @@ int config_load_file(struct graph *g, const char *path)
         return -1;
     }
 
-    jsmn_parser p;
-    jsmn_init(&p);
-    int ntok = jsmn_parse(&p, js, len, toks, TOKMAX);
     int pos = 0;
     const char *end = js;
     const char *nul = memchr(js, 0, len);
@@ -530,6 +576,7 @@ int config_load_file(struct graph *g, const char *path)
     struct node_tmp *nodes = NULL;
     int nodes_n = 0;
     bool have_nodes = false;
+    int err = EINVAL;
 
     int pairs = toks[0].size;
     int idx = 1;
@@ -570,8 +617,9 @@ int config_load_file(struct graph *g, const char *path)
             have_nodes = true;
             int n = v->size;
 
-            nodes = calloc((size_t)n, sizeof(struct node_tmp));
+            nodes = n ? calloc((size_t)n, sizeof(*nodes)) : NULL;
             if (!nodes && n) {
+                err = ENOMEM;
                 fprintf(stderr, "%s: out of memory\n", path);
                 goto fail;
             }
@@ -580,8 +628,11 @@ int config_load_file(struct graph *g, const char *path)
             idx++; /* enter array */
 
             for (int i = 0; i < n; i++) {
-                if (parse_node_object(js, toks, &idx, &nodes[i], path) < 0)
+                int rc = parse_node_object(js, toks, &idx, &nodes[i], path);
+                if (rc < 0) {
+                    err = -rc;
                     goto fail;
+                }
             }
             continue;
         }
@@ -612,6 +663,7 @@ int config_load_file(struct graph *g, const char *path)
         }
         struct node *gn = graph_add_node(g, nodes[i].id, nodes[i].kind);
         if (!gn) {
+            err = ENOMEM;
             fprintf(stderr, "%s: out of memory\n", path);
             goto fail;
         }
@@ -622,11 +674,15 @@ int config_load_file(struct graph *g, const char *path)
  
     for (int i = 0; i < nodes_n; i++) {
         for (int s = 0; s < nodes[i].signals_n; s++) {
-            if (!runtime_name(nodes[i].signals[s]) ||
-                graph_add_signal(g, nodes[i].id, nodes[i].signals[s]) < 0) {
+            int rc = runtime_name(nodes[i].signals[s]) ?
+                graph_add_signal(g, nodes[i].id, nodes[i].signals[s]) : -EINVAL;
+            if (rc < 0) {
+                err = -rc;
                 config_location(path, js, nodes[i].source_offset);
-                fprintf(stderr, "node '%s': invalid signal '%s'\n",
-                        nodes[i].id, nodes[i].signals[s]);
+                fprintf(stderr, "node '%s': %s '%s'\n",
+                        nodes[i].id,
+                        rc == -ENOMEM ? "out of memory adding signal" : "invalid signal",
+                        nodes[i].signals[s]);
                 goto fail;
             }
         }
@@ -634,10 +690,13 @@ int config_load_file(struct graph *g, const char *path)
 
     for (int i = 0; i < nodes_n; i++) {
         for (int r = 0; r < nodes[i].requires_n; r++) {
-            if (graph_add_require(g, nodes[i].id, nodes[i].requires[r]) < 0) {
+            int rc = graph_add_require(g, nodes[i].id, nodes[i].requires[r]);
+            if (rc < 0) {
+                err = -rc;
                 config_location(path, js, nodes[i].source_offset);
-                fprintf(stderr, "node '%s': cannot resolve requires '%s'\n",
-                        nodes[i].id, nodes[i].requires[r]);
+                fprintf(stderr, "node '%s': cannot resolve requires '%s'%s\n",
+                        nodes[i].id, nodes[i].requires[r],
+                        rc == -ENOMEM ? ": out of memory" : "");
                 goto fail;
             }
         }
@@ -671,7 +730,7 @@ fail:
     free(nodes);
     free(toks);
     free(js);
-    errno = EINVAL;
+    errno = err;
     return -1;
 }
 /* Shared shape check before walking jsmn tokens. File input retains its
@@ -818,9 +877,11 @@ static int config_add_nodes(struct graph *g, const char *js,
     int pos = first;
     for (int i = 0; i < nodes_n; i++) {
         struct node_tmp *tmp = &nodes[i];
+        ret = parse_node_object(js, toks, &pos, tmp, NULL);
+        if (ret < 0)
+            goto out;
         ret = -EINVAL;
-        if (parse_node_object(js, toks, &pos, tmp, NULL) < 0 ||
-            !runtime_name(tmp->id))
+        if (!runtime_name(tmp->id))
             goto out;
         if (graph_find_node(g, tmp->id) || graph_find_node(staged, tmp->id)) {
             ret = -EEXIST;
@@ -849,9 +910,12 @@ static int config_add_nodes(struct graph *g, const char *js,
     for (int i = 0; i < nodes_n; i++) {
         struct node_tmp *tmp = &nodes[i];
         for (int j = 0; j < tmp->signals_n; j++) {
-            if (!runtime_name(tmp->signals[j]) ||
-                graph_add_signal(staged, tmp->id, tmp->signals[j]) < 0)
+            int rc = runtime_name(tmp->signals[j]) ?
+                graph_add_signal(staged, tmp->id, tmp->signals[j]) : -EINVAL;
+            if (rc < 0) {
+                ret = rc;
                 goto out;
+            }
         }
         for (int j = 0; j < tmp->requires_n; j++) {
             if (!graph_find_node(staged, tmp->requires[j])) {
@@ -888,15 +952,13 @@ static int config_update_node_json(struct graph *g, const char *js, bool replace
     if (!g->prepared)
         return -EPERM;
 
-    enum { TOKMAX = 2048 };
-    jsmntok_t *toks = calloc(TOKMAX, sizeof(*toks));
+    jsmn_parser parser;
+    int count;
+    jsmntok_t *toks = config_parse_tokens(js, strlen(js), &parser, &count);
     if (!toks)
         return -ENOMEM;
 
     struct node_tmp tmp = {0};
-    jsmn_parser parser;
-    jsmn_init(&parser);
-    int count = jsmn_parse(&parser, js, strlen(js), toks, TOKMAX);
     int i = 0;
     const char *p = js;
     int ret = -EINVAL;
@@ -913,8 +975,11 @@ static int config_update_node_json(struct graph *g, const char *js, bool replace
     }
 
     i = 0;
-    if (parse_node_object(js, toks, &i, &tmp, NULL) < 0 ||
-        i != count || !runtime_name(tmp.id))
+    ret = parse_node_object(js, toks, &i, &tmp, NULL);
+    if (ret < 0)
+        goto out;
+    ret = -EINVAL;
+    if (i != count || !runtime_name(tmp.id))
         goto out;
     struct node *old = graph_find_node(g, tmp.id);
     if (replace ? !old : !!old) {
@@ -947,12 +1012,16 @@ static int config_update_node_json(struct graph *g, const char *js, bool replace
     tmp.features = NULL;
 
     n->next = g->nodes;
-    for (int j = 0; j < tmp.signals_n; j++)
-        if (graph_add_signal(&staged, n->id, tmp.signals[j]) < 0)
+    for (int j = 0; j < tmp.signals_n; j++) {
+        ret = graph_add_signal(&staged, n->id, tmp.signals[j]);
+        if (ret < 0)
             goto rollback;
-    for (int r = 0; r < tmp.requires_n; r++)
-        if (graph_add_require(&staged, n->id, tmp.requires[r]) < 0)
+    }
+    for (int r = 0; r < tmp.requires_n; r++) {
+        ret = graph_add_require(&staged, n->id, tmp.requires[r]);
+        if (ret < 0)
             goto rollback;
+    }
 
     n->next = NULL;
     ret = graph_install_node(g, n, old);

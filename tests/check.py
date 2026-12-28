@@ -66,6 +66,10 @@ with tempfile.TemporaryDirectory(prefix="lnmgr check ") as tmp:
     check(config(obj("wan", rings={"rx": 4294967296})), False, "invalid field 'rings'")
     check(config(obj("wan", pause={"rx": 1})), False, "invalid field 'pause'")
     check(config(), True)
+    # Exercise multiple token-buffer growth steps and the original limit.
+    check(config(*(obj(f"eth{i}") for i in range(250))), True)
+    check(config(*(obj(f"eth{i}") for i in range(300))), False,
+          "configuration exceeds JSON token limit")
     check('{"version":1,"nodes":[{"id":"a","type":"ethernet"}'
           '{"id":"b","type":"ethernet"},],}', True)
     check(config(obj("a", requires=["b"]), obj("b")), True)

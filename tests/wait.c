@@ -77,15 +77,48 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *ts)
 
 /* Inject one allocation failure without changing the normal allocator. */
 static int fail_calloc_after = -1;
+static int fail_alloc_after = -1;
+
+static bool allocation_fails(void)
+{
+    if (fail_alloc_after >= 0 && fail_alloc_after-- == 0) {
+        errno = ENOMEM;
+        return true;
+    }
+    return false;
+}
+
 void *__real_calloc(size_t count, size_t size);
 void *__wrap_calloc(size_t count, size_t size);
 void *__wrap_calloc(size_t count, size_t size)
 {
-    if (fail_calloc_after >= 0 && fail_calloc_after-- == 0) {
+    if (allocation_fails() ||
+        (fail_calloc_after >= 0 && fail_calloc_after-- == 0)) {
         errno = ENOMEM;
         return NULL;
     }
     return __real_calloc(count, size);
+}
+
+void *__real_malloc(size_t size);
+void *__wrap_malloc(size_t size);
+void *__wrap_malloc(size_t size)
+{
+    return allocation_fails() ? NULL : __real_malloc(size);
+}
+
+void *__real_realloc(void *ptr, size_t size);
+void *__wrap_realloc(void *ptr, size_t size);
+void *__wrap_realloc(void *ptr, size_t size)
+{
+    return allocation_fails() ? NULL : __real_realloc(ptr, size);
+}
+
+char *__real_strdup(const char *s);
+char *__wrap_strdup(const char *s);
+char *__wrap_strdup(const char *s)
+{
+    return allocation_fails() ? NULL : __real_strdup(s);
 }
 
 static int epfd;
@@ -4485,6 +4518,105 @@ static void test_graph_robustness(void)
     puts("graph validation, observation loss, dependency order and OOM: OK");
 }
 
+/* Fail each allocation in turn, including token growth, nested VLAN
+ * parsing, candidate resolution and preservation of observed signals.
+ * Every rejected mutation must leave the live graph unchanged. */
+static void test_memory_robustness(void)
+{
+    struct graph *g = graph_create();
+    assert(g);
+    struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
+    assert(wan && !graph_prepare(g));
+    assert(graph_set_signal(g, "wan", "external_ready", true));
+    assert(config_add_node_json(g, "{\"id\":\"bad\",\"type\":\"ethernet\","
+                                   "\"signals\":true}") == -EINVAL);
+    assert(g->nodes == wan);
+
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    fail_calloc_after = 0;
+    socket_client_open(pair[1]);
+    expect(pair[0], "{ \"error\": \"out of memory\" }\n");
+    assert(fail_calloc_after == -1);
+
+    char json[4096];
+    size_t len = (size_t)snprintf(json, sizeof(json),
+        "{\"version\":1,\"nodes\":[{\"id\":\"br0\",\"type\":\"bridge\","
+        "\"requires\":[\"wan\"],\"signals\":[\"ready\"],"
+        "\"bridge\":{\"vlan_filtering\":true,\"vlans\":[");
+    for (unsigned i = 1; i <= 20; i++)
+        len += (size_t)snprintf(json + len, sizeof(json) - len,
+                               "%s{\"vid\":%u}", i == 1 ? "" : ",", i);
+    snprintf(json + len, sizeof(json) - len,
+        "]}},{\"id\":\"port0\",\"type\":\"ethernet\",\"master\":\"br0\","
+        "\"bridge-port\":{\"vlans\":[{\"vid\":10,\"pvid\":true}]}}]}");
+
+    int failures = 0;
+    for (int i = 0; i < 256; i++) {
+        fail_alloc_after = i;
+        int ret = config_add_node_json(g, json);
+        bool failed = fail_alloc_after == -1;
+        fail_alloc_after = -1;
+        if (!failed) {
+            assert(!ret);
+            break;
+        }
+        assert(ret == -ENOMEM);
+        failures++;
+        assert(g->nodes == wan && !wan->next);
+        assert(!graph_find_node(g, "br0") && !graph_find_node(g, "port0"));
+    }
+    assert(failures > 30);
+    struct node *br = graph_find_node(g, "br0");
+    struct node *port = graph_find_node(g, "port0");
+    assert(br && port && port->topo.master == br);
+    assert(br->topo.slaves == port);
+    assert(graph_set_signal(g, "br0", "custom", true));
+
+    const char *replace =
+        "{\"id\":\"br0\",\"type\":\"bridge\",\"enabled\":true,"
+        "\"bridge\":{\"vlan_filtering\":true,\"vlans\":[{\"vid\":20}]},"
+        "\"requires\":[\"wan\"],\"signals\":[\"new_ready\"]}";
+    struct l2_vlan *vlans = br->topo.vlans;
+    failures = 0;
+    for (int i = 0; i < 256; i++) {
+        fail_alloc_after = i;
+        int ret = config_replace_node_json(g, replace);
+        bool failed = fail_alloc_after == -1;
+        fail_alloc_after = -1;
+        if (!failed) {
+            assert(!ret);
+            break;
+        }
+        assert(ret == -ENOMEM);
+        failures++;
+        assert(!br->enabled && br->topo.vlans == vlans);
+        assert(br->topo.slaves == port && port->topo.master == br);
+    }
+    assert(failures > 10 && br->enabled && br->topo.vlans->vid == 20);
+    assert(graph_find_node(g, "br0") == br);
+    int status = request(g, "STATUS br0\n", SOCKET_CLOSE);
+    expect_line_contains(status, "\"custom\": true");
+    close(status);
+
+    fail_calloc_after = 0;
+    expect(request(g, "SAVE\n", SOCKET_CLOSE),
+           "{ \"error\": \"out of memory\" }\n");
+    assert(fail_calloc_after == -1);
+    graph_destroy(g);
+
+    /* No sort allocation for an empty graph. */
+    g = graph_create();
+    assert(g);
+    fail_calloc_after = 0;
+    expect(request(g, "SAVE\n", SOCKET_CLOSE),
+           "{ \"version\": 1, \"nodes\": [] }\n");
+    assert(fail_calloc_after == 0);
+    fail_calloc_after = -1;
+    graph_destroy(g);
+    puts("allocation failures, atomic ADD/REPLACE and empty SAVE: OK");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -4672,6 +4804,7 @@ int main(void)
     test_control_stream();
     test_wait_timeouts();
     test_graph_robustness();
+    test_memory_robustness();
     close(epfd);
     return 0;
 }

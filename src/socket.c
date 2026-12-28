@@ -55,16 +55,15 @@ struct listener {
 };
 
 struct signal_state {
-    char *name;
     bool value;
     bool initialized;
     bool observed;
     bool seen;
     struct signal_state *next;
+    char name[];
 };
 
 struct node_state {
-    char *id;
     struct lnmgr_explain last;
     unsigned int ifindex;
     unsigned int master_ifindex;
@@ -80,6 +79,7 @@ struct node_state {
     uint32_t intent_revision;
     struct signal_state *signals;
     struct node_state *next;
+    char id[];
 };
 
 struct subscriber {
@@ -174,7 +174,6 @@ static void free_signal_states(struct node_state *ns)
     while (ns->signals) {
         struct signal_state *ss = ns->signals;
         ns->signals = ss->next;
-        free(ss->name);
         free(ss);
     }
 }
@@ -182,7 +181,6 @@ static void free_signal_states(struct node_state *ns)
 static void free_node_state(struct node_state *ns)
 {
     free_signal_states(ns);
-    free(ns->id);
     free(ns);
 }
 
@@ -1529,6 +1527,15 @@ static bool json_emit_routes(int fd, const struct node *n)
     return write_all(fd, "]", 1);
 }
 
+static struct node_state *node_state_create(const char *id)
+{
+    size_t len = strlen(id) + 1;
+    struct node_state *ns = calloc(1, sizeof(*ns) + len);
+    if (ns)
+        memcpy(ns->id, id, len);
+    return ns;
+}
+
 static struct node_state *
 subscriber_get_node(struct subscriber *s, const char *id)
 {
@@ -1537,15 +1544,9 @@ subscriber_get_node(struct subscriber *s, const char *id)
             return ns;
     }
 
-    struct node_state *ns = calloc(1, sizeof(*ns));
+    struct node_state *ns = node_state_create(id);
     if (!ns)
         return NULL;
-
-    ns->id = strdup(id);
-    if (!ns->id) {
-        free(ns);
-        return NULL;
-    }
 
     ns->last.status = LNMGR_STATUS_UNKNOWN;
     ns->last.code   = LNMGR_CODE_NONE;
@@ -1564,15 +1565,11 @@ signal_state_get(struct signal_state **list, const char *name)
             return ss;
     }
 
-    struct signal_state *ss = calloc(1, sizeof(*ss));
+    size_t len = strlen(name) + 1;
+    struct signal_state *ss = calloc(1, sizeof(*ss) + len);
     if (!ss)
         return NULL;
-
-    ss->name = strdup(name);
-    if (!ss->name) {
-        free(ss);
-        return NULL;
-    }
+    memcpy(ss->name, name, len);
 
     ss->value = false;
 
@@ -1611,7 +1608,6 @@ signals_changed(struct node_state *ns, struct node *n, bool *changed)
             pp = &ss->next;
         } else {
             *pp = ss->next;
-            free(ss->name);
             free(ss);
             *changed = true;
         }
@@ -1754,15 +1750,9 @@ static bool subscriber_init_states(struct subscriber *s, struct graph *g)
 
     struct node *first = s->filter[0] ? graph_find_node(g, s->filter) : g->nodes;
     for (struct node *n = first; n; n = s->filter[0] ? NULL : n->next) {
-        struct node_state *ns = calloc(1, sizeof(*ns));
+        struct node_state *ns = node_state_create(n->id);
         if (!ns)
             return false;
-
-        ns->id = strdup(n->id);
-        if (!ns->id) {
-            free(ns);
-            return false;
-        }
         ns->last = lnmgr_status_for_node(g, n, true /* admin_up placeholder */);
         master_changed(ns, n);
         readiness_changed(ns, n);
@@ -2075,7 +2065,8 @@ static bool reply_stats(int fd, struct graph *g, const char *id)
     if (snapshot.count && (!selected || netdev_node(selected)))
         ret = kernel_stats_snapshot(id, collect_stats, &snapshot);
     if (ret) {
-        ok = fd_printf_nb(fd, "{ \"error\": \"statistics snapshot failed\" }\n");
+        ok = fd_printf_nb(fd, "{ \"error\": \"%s\" }\n",
+                          ret == -ENOMEM ? "out of memory" : "statistics snapshot failed");
     } else if (selected) {
         ok = fd_printf_nb(fd, "{ \"type\": \"stats\", ") &&
              emit_stats(fd, snapshot.rows) && fd_printf_nb(fd, " }\n");
@@ -2168,11 +2159,14 @@ static bool reply_save(int fd, struct graph *g)
     cookie_io_functions_t io = { .write = save_write };
     FILE *out = fopencookie(&fd, "w", io);
     if (!out)
-        return false;
-    bool ok = graph_save_stream(g, out) == 0;
+        return fd_printf_nb(fd, "{ \"error\": \"cannot allocate SAVE stream\" }\n");
+    int ret = graph_save_stream(g, out);
     if (fclose(out) == EOF)
-        ok = false;
-    return ok;
+        return false;
+    /* The sort array is allocated before any JSON is written. */
+    if (ret == -ENOMEM)
+        return fd_printf_nb(fd, "{ \"error\": \"out of memory\" }\n");
+    return ret == 0;
 }
 
 /* Mutating the graph can initiate privileged kernel operations. Keep
@@ -2449,6 +2443,7 @@ void socket_client_open(int fd)
     struct pending_client *c = calloc(1, sizeof(*c));
     int64_t now = monotonic_ms();
     if (!c || now < 0) {
+        wait_reply(fd, c ? "clock unavailable" : "out of memory");
         free(c);
         close(fd);
         return;

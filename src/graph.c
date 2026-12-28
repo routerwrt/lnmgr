@@ -58,15 +58,11 @@ static struct node *node_create(const char *id, node_kind_t kind)
     if (!kd)
         return NULL;
 
-    n = calloc(1, sizeof(*n));
+    size_t len = strlen(id) + 1;
+    n = calloc(1, sizeof(*n) + len);
     if (!n)
         return NULL;
-
-    n->id        = strdup(id);
-    if (!n->id) {
-        free(n);
-        return NULL;
-    }
+    memcpy(n->id, id, len);
     n->kind      = kind;
     n->type      = kd->type;
 
@@ -97,7 +93,6 @@ static void node_free_intent(struct node *n)
     while (s) {
         struct signal *tmp = s;
         s = s->next;
-        free((char *)tmp->name);
         free(tmp);
     }
 
@@ -119,7 +114,6 @@ static void node_destroy(struct node *n)
     graph_clear_link_attrs(n);
     signal_address_clear(n);
     signal_route_clear(n);
-    free(n->id);
     free(n);
 }
 
@@ -242,25 +236,29 @@ static bool implicit_signal(const struct node *n, const char *name)
             !strcmp(name, "ap_mode"));
 }
 
+static struct signal *signal_create(const char *name)
+{
+    size_t len = strlen(name) + 1;
+    struct signal *s = calloc(1, sizeof(*s) + len);
+    if (s)
+        memcpy(s->name, name, len);
+    return s;
+}
+
 static int node_add_signal(struct node *n, const char *signal, bool configured)
 {
     if (!n || !signal)
-        return -1;
+        return -EINVAL;
 
     if (signal_address_family(signal) != AF_UNSPEC || signal_route_family(signal) != AF_UNSPEC ||
         !strcmp(signal, "slaac") || !strcmp(signal, "ra_managed") || !strcmp(signal, "ra_other") ||
         find_signal(n, signal))
-        return -1;  /* duplicate */
+        return -EINVAL;  /* duplicate or built-in */
 
-    struct signal *s = calloc(1, sizeof(*s));
+    struct signal *s = signal_create(signal);
     if (!s)
-        return -1;
+        return -ENOMEM;
 
-    s->name = strdup(signal);
-    if (!s->name) {
-        free(s);
-        return -1;
-    }
     s->value = false;
     s->configured = configured;
     s->required = configured || implicit_signal(n, signal);
@@ -298,15 +296,9 @@ bool graph_set_signal(struct graph *g,
     struct signal *s = find_signal(n, signal);
     if (!s) {
         /* dynamic signal */
-        s = calloc(1, sizeof(*s));
+        s = signal_create(signal);
         if (!s)
             return false;
-
-        s->name = strdup(signal);
-        if (!s->name) {
-            free(s);
-            return false;
-        }
 
         s->value = value;
         s->required = implicit_signal(n, signal);
@@ -346,7 +338,6 @@ bool graph_unset_signal(struct graph *g, const char *node_id, const char *signal
     }
 
     *pp = s->next;
-    free((char *)s->name);
     free(s);
     return true;
 }
@@ -380,11 +371,11 @@ int graph_add_require(struct graph *g,
     struct node *r = graph_find_node(g, require_id);
 
     if (!n || !r)
-        return -1;
+        return -ENOENT;
 
     struct require *req = calloc(1, sizeof(*req));
     if (!req)
-        return -1;
+        return -ENOMEM;
 
     req->node = r;
     req->next = n->requires;
@@ -493,7 +484,12 @@ static int graph_features_resolve(struct graph *g, struct node *n)
         if (!ops || !ops->resolve)
             continue;
 
-        if (ops->resolve(g, n, f) != 0) {
+        int ret = ops->resolve(g, n, f);
+        if (ret != 0) {
+            if (ret == -ENOMEM) {
+                graph_error(g, n, "out of memory resolving feature '%s'", ops->name);
+                return ret;
+            }
             if (f->type == FEAT_PARENT)
                 graph_error(g, n, "cannot resolve parent '%s'",
                             ((struct feat_parent *)f)->parent_id);
@@ -1255,15 +1251,16 @@ int graph_save_stream(struct graph *g, FILE *out)
     for (struct node *n = g->nodes; n; n = n->next)
         count++;
 
-    struct node **arr = calloc(count, sizeof(*arr));
-    if (!arr)
-        return -1;
+    struct node **arr = count ? calloc(count, sizeof(*arr)) : NULL;
+    if (count && !arr)
+        return -ENOMEM;
 
     size_t i = 0;
     for (struct node *n = g->nodes; n; n = n->next)
         arr[i++] = n;
 
-    qsort(arr, count, sizeof(*arr), node_cmp_id);
+    if (count > 1)
+        qsort(arr, count, sizeof(*arr), node_cmp_id);
 
     fprintf(out, "{ \"version\": 1, \"nodes\": [");
 
@@ -1707,9 +1704,11 @@ int graph_install_nodes(struct graph *g, struct node *first)
         if (graph_features_validate(&view, n))
             return -EINVAL;
     }
-    for (struct node *n = first; n != live; n = n->next)
-        if (graph_features_resolve(&view, n))
-            return -EINVAL;
+    for (struct node *n = first; n != live; n = n->next) {
+        int ret = graph_features_resolve(&view, n);
+        if (ret)
+            return ret == -ENOMEM ? ret : -EINVAL;
+    }
     for (struct node *n = first; n != live; n = n->next)
         if (graph_features_cap_check(&view, n))
             return -EINVAL;
@@ -1754,12 +1753,17 @@ int graph_install_nodes(struct graph *g, struct node *first)
 static int graph_prepare_candidate(struct graph *g, struct node *n)
 {
     node_topology_reset(n);
-    if (graph_features_validate(g, n) ||
-        graph_features_resolve(g, n) ||
-        graph_features_cap_check(g, n) ||
-        graph_build_node_topology(n) ||
-        graph_validate_node_topology(g, n) ||
-        graph_validate_node_vlans(n))
+    if (graph_features_validate(g, n))
+        return -EINVAL;
+    int ret = graph_features_resolve(g, n);
+    if (ret)
+        return ret == -ENOMEM ? ret : -EINVAL;
+    if (graph_features_cap_check(g, n))
+        return -EINVAL;
+    ret = graph_build_node_topology(n);
+    if (ret)
+        return ret;
+    if (graph_validate_node_topology(g, n) || graph_validate_node_vlans(n))
         return -EINVAL;
 
     if (!(node_kind_lookup(n->kind)->flags & (NKF_PHYSICAL | NKF_EXTERNAL)))

@@ -28,6 +28,7 @@ static int feat_bridge_port_parse(const char *js,
     bp->base.type = FEAT_BRIDGE_PORT;
 
     bool have_vlans = false;
+    int ret = -EINVAL;
     int pairs = obj->size;
     int i = *idx + 1;
 
@@ -43,8 +44,11 @@ static int feat_bridge_port_parse(const char *js,
                 goto fail;
             have_vlans = true;
 
-            if (parse_vlan_array(js, toks, &i, &bp->vlans) < 0)
+            int rc = parse_vlan_array(js, toks, &i, &bp->vlans);
+            if (rc < 0) {
+                ret = rc;
                 goto fail;
+            }
 
             continue;
         }
@@ -61,7 +65,7 @@ static int feat_bridge_port_parse(const char *js,
 fail:
     free_l2_vlan_tmp(bp->vlans);
     free(bp);
-    return -EINVAL;
+    return ret;
 }
 
 static int feat_bridge_port_validate(struct graph *g,

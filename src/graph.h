@@ -46,12 +46,12 @@ struct explain {
 };
 
 struct signal {
-    const char *name;
     bool value;
     bool required; /* explicit or implicit readiness requirement */
     bool configured; /* explicitly listed in node intent (SAVE) */
     bool observed; /* value supplied by an observation/signal update */
     struct signal *next;
+    char name[];
 };
 
 struct node;
@@ -80,7 +80,6 @@ struct require {
  * Graph node
  */ 
 struct node {
-    char                *id;
     node_kind_t         kind;
     node_type_t         type;
     int                 have_kind;
@@ -160,6 +159,7 @@ struct node {
     struct node_topology topo;
 
     struct node         *next;
+    char id[];
 };
 
 /*
