@@ -337,7 +337,7 @@ int main(void)
     assert(!byname("lmvrftrunk.100")->index); /* bond MAC not observed yet */
     struct node *trunk = graph_find_node(g,"lmvrftrunk");
     struct link_attrs mac = { .address_known = true, .address = {2,0,0,0,0,1} };
-    trunk->kernel_present = true;
+    trunk->link_known = trunk->kernel_present = true;
     graph_observe_link_attrs(trunk, &mac);
     graph_evaluate(g);
     assert(byname("lmvrftrunk.100")->master == red->index && routes == 4 && addresses == 7);
@@ -356,7 +356,7 @@ int main(void)
         graph_find_node(g,"lmvrfred"), FEAT_VRF);
     assert(f && f->table == 2000);
     trunk = graph_find_node(g,"lmvrftrunk");
-    trunk->kernel_present = true;
+    trunk->link_known = trunk->kernel_present = true;
     graph_observe_link_attrs(trunk, &mac);
     graph_evaluate(g);
     assert(attaches == before && creates == created && routes == 8);

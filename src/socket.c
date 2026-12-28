@@ -1563,15 +1563,13 @@ signal_state_get(struct signal_state **list, const char *name)
 }
 
 static bool
-signals_changed(struct node_state *ns, struct node *n)
+signals_changed(struct node_state *ns, struct node *n, bool *changed)
 {
-    bool changed = false;
-
     for (struct signal *s = n->signals; s; s = s->next) {
         struct signal_state *ss =
             signal_state_get(&ns->signals, s->name);
         if (!ss)
-            continue;
+            return false;
 
         ss->seen = true;
         if (!ss->initialized || ss->observed != s->observed ||
@@ -1579,7 +1577,7 @@ signals_changed(struct node_state *ns, struct node *n)
             ss->initialized = true;
             ss->observed = s->observed;
             ss->value = s->value;
-            changed = true;
+            *changed = true;
         }
     }
 
@@ -1595,10 +1593,10 @@ signals_changed(struct node_state *ns, struct node *n)
             *pp = ss->next;
             free(ss->name);
             free(ss);
-            changed = true;
+            *changed = true;
         }
     }
-    return changed;
+    return true;
 }
 
 /* Common node fields for STATUS and SUBSCRIBE. The enclosing "type"
@@ -1665,7 +1663,8 @@ static bool subscriber_notify_node(struct subscriber *s, struct graph *g,
         changed = true;
     }
 
-    changed |= signals_changed(ns, n);
+    if (!signals_changed(ns, n, &changed))
+        return false;
     changed |= master_changed(ns, n);
     changed |= readiness_changed(ns, n);
 
@@ -1748,7 +1747,11 @@ static bool subscriber_init_states(struct subscriber *s, struct graph *g)
         master_changed(ns, n);
         readiness_changed(ns, n);
         ns->intent_revision = n->intent_revision;
-        signals_changed(ns, n);
+        bool changed = false;
+        if (!signals_changed(ns, n, &changed)) {
+            free_node_state(ns);
+            return false;
+        }
 
         if (!tail)
             s->states = ns;

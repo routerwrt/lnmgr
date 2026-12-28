@@ -208,7 +208,9 @@ static bool clear_link_state(struct graph *g, const char *ifname)
     if (n->kind == KIND_LINK_WIFI && n->topo.is_bridge_port) {
         changed |= graph_set_signal(g, ifname, "ap_mode", false);
         for (struct signal *s = n->signals; s; s = s->next)
-            if (!strcmp(s->name, "ap_mode"))
+            if ((n->type == NODE_LINK || n->type == NODE_L2_AGGREGATE) &&
+                (!strcmp(s->name, "ap_mode") || !strcmp(s->name, "running") ||
+                 !strcmp(s->name, "admin_up") || !strcmp(s->name, "carrier")))
                 s->observed = false;
     }
 
@@ -795,7 +797,9 @@ void signal_netlink_invalidate(struct graph *g)
         if (n->kind == KIND_LINK_WIFI)
             signal_nl80211_clear_sta(n);
         for (struct signal *s = n->signals; s; s = s->next)
-            if (!strcmp(s->name, "ap_mode"))
+            if ((n->type == NODE_LINK || n->type == NODE_L2_AGGREGATE) &&
+                (!strcmp(s->name, "ap_mode") || !strcmp(s->name, "running") ||
+                 !strcmp(s->name, "admin_up") || !strcmp(s->name, "carrier")))
                 s->observed = false;
     }
 }

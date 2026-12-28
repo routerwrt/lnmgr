@@ -919,7 +919,7 @@ static const struct action_ops *materialize_ops(struct node *n)
 static bool bond_address_ready(const struct node *n)
 {
     static const uint8_t zero[LINK_ADDRESS_SIZE];
-    return n->kernel_present && n->link_address_known &&
+    return n->link_known && n->kernel_present && n->link_address_known &&
            !(n->link_address[0] & 1) &&
            memcmp(n->link_address, zero, sizeof(zero));
 }
@@ -937,7 +937,10 @@ static bool lower_address_ready(const struct node *n)
  */
 static bool activation_ready(struct node *n)
 {
-    if (!lower_address_ready(n))
+    /* A lost observation is different from a not-yet-created virtual
+     * device. Never act on stale presence or a stale lower link. */
+    if (((n->type == NODE_LINK || n->type == NODE_L2_AGGREGATE) &&
+         !n->link_known && n->link_epoch) || !lower_address_ready(n))
         return false;
     /* Existing-only interfaces must appear before applying link attributes,
      * addresses or routes. Materializers create their device in the same attempt. */
@@ -961,15 +964,26 @@ static bool activation_ready(struct node *n)
         return true;
     struct signal *mode = find_signal(n, "ap_mode");
     struct signal *admin = find_signal(n, "admin_up");
-    return mode && mode->value && admin && admin->value;
+    return mode && mode->observed && mode->value &&
+           admin && admin->observed && admin->value;
 }
 
 static bool signals_met(struct node *n)
 {
-    /* Logical presence permits materialization, not operational readiness. */
-    if ((n->type == NODE_LINK || n->type == NODE_L2_AGGREGATE) ?
-        !n->kernel_present : !n->present)
+    /* Missing implicit signals (including allocation failure) must not
+     * make readiness vacuously true. */
+    if (n->type == NODE_LINK || n->type == NODE_L2_AGGREGATE) {
+        if (!n->link_known || !n->kernel_present)
+            return false;
+        static const char *const names[] = {"running", "admin_up", "carrier"};
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            struct signal *s = find_signal(n, names[i]);
+            if (!s || !s->observed || !s->value)
+                return false;
+        }
+    } else if (!n->present) {
         return false;
+    }
 
     for (struct signal *s = n->signals; s; s = s->next) {
         if (s->required && (!s->observed || !s->value))
@@ -1031,6 +1045,7 @@ static bool graph_activate_node(struct graph *g, struct node *n)
 static bool topology_ready(const struct node *n)
 {
     return !n || (n->enabled && n->state != NODE_FAILED &&
+                  (n->link_known || !n->link_epoch) &&
                   (n->activated || (!n->auto_up && n->kernel_present)));
 }
 
@@ -1042,15 +1057,40 @@ static bool master_ready(const struct node *n)
     const struct node *m = n->topo.master;
     return topology_ready(m) ||
            (m && m->kind == KIND_L2_BOND && m->enabled &&
-            m->state != NODE_FAILED && m->bond_prepared);
+            m->state != NODE_FAILED && (m->link_known || !m->link_epoch) &&
+            m->bond_prepared);
+}
+
+/* Settle readiness before performing any irreversible activation attempt.
+ * In particular, dependants can precede their prerequisites in the list.
+ * Readiness reflects the observed link, not configured master membership. */
+static bool graph_update_readiness(struct graph *g)
+{
+    bool changed = false, progress;
+    do {
+        progress = false;
+        for (struct node *n = g->nodes; n; n = n->next) {
+            if (!n->enabled || n->state == NODE_FAILED)
+                continue;
+            node_state_t next = requirements_met(n) && signals_met(n) ?
+                                NODE_ACTIVE : NODE_WAITING;
+            if (n->state != next) {
+                n->state = next;
+                changed = progress = true;
+            }
+        }
+    } while (progress);
+    return changed;
 }
 
 bool graph_state_machine(struct graph *g)
 {
-    bool changed = false;
-    bool progress;
+    if (!g->prepared)
+        return false;
 
+    bool changed = false, progress;
     do {
+        changed |= graph_update_readiness(g);
         progress = false;
 
         for (struct node *n = g->nodes; n; n = n->next) {
@@ -1058,7 +1098,7 @@ bool graph_state_machine(struct graph *g)
                 continue;
 
             /* Auto permits one activation attempt per lifecycle, not
-             * enforcement. Readiness is evaluated independently below.
+             * enforcement. Readiness is evaluated independently.
              */
             if (n->auto_up && !n->auto_latched && !n->activated &&
                 n->present && requirements_met(n) &&
@@ -1071,13 +1111,13 @@ bool graph_state_machine(struct graph *g)
                         if (!prepare_link(n)) {
                             n->auto_latched = true;
                             changed = progress = true;
-                            continue;
+                            break;
                         }
                         n->bond_prepared = true;
                         changed = progress = true;
                     }
                     if (!bond_address_ready(n))
-                        goto observed_state;
+                        continue;
                 }
 
                 n->auto_latched = true;
@@ -1085,26 +1125,13 @@ bool graph_state_machine(struct graph *g)
                     n->state = NODE_FAILED;
                     n->fail_reason = FAIL_ACTION;
                     changed = progress = true;
-                    continue;
+                    break;
                 }
 
                 n->activated = true;
                 changed = progress = true;
             }
-
-observed_state: ;
-            /* Observed readiness applies equally to manual and auto nodes.
-             * Configured topology is not an implicit readiness requirement:
-             * a manual nomaster still reports the actual link state.
-             */
-            node_state_t next = requirements_met(n) && signals_met(n) ?
-                                NODE_ACTIVE : NODE_WAITING;
-            if (n->state != next) {
-                n->state = next;
-                changed = progress = true;
-            }
         }
-
     } while (progress);
 
     return changed;
@@ -1113,6 +1140,8 @@ observed_state: ;
 
 void graph_materialize_topology(struct graph *g)
 {
+    if (!g->prepared)
+        return;
     for (struct node *n = g->nodes; n; n = n->next) {
         if (!n->enabled || !n->auto_up)
             continue;
@@ -1480,6 +1509,13 @@ static int graph_validate_node_topology(struct graph *g, struct node *n)
         return -EINVAL;
     }
 
+
+    if ((n->type == NODE_LINK || n->type == NODE_L2_AGGREGATE) &&
+        !kernel_virtual_name_valid(n->id)) {
+        n->fail_reason = FAIL_TOPOLOGY;
+        graph_error(g, n, "invalid interface name");
+        return -EINVAL;
+    }
 
     if (feature_macipvlan_validate_node(g, n)) {
         n->fail_reason = FAIL_TOPOLOGY;

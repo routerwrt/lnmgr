@@ -139,7 +139,7 @@ test-basic-bridge: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 .PHONY: test-basic-bridge
 
 test-wait: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-wait tests/wait.c $^ -Wl,--wrap=getsockopt,--wrap=if_indextoname,--wrap=clock_gettime
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-wait tests/wait.c $^ -Wl,--wrap=getsockopt,--wrap=if_indextoname,--wrap=clock_gettime,--wrap=calloc
 	./build-test-wait
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-wait-cli cli/lnmgr.c tests/wait_cli_socket.c -Wl,--wrap=socket,--wrap=connect
 	python3 tests/wait_cli.py

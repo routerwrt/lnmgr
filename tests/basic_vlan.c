@@ -179,7 +179,9 @@ static struct graph *load_vlan(void)
     assert(vlan->topo.parent == wan && vlan->topo.vid == 7);
     assert(!vlan->topo.master);
     node_on_present(wan);
-    wan->kernel_present = true;
+    wan->link_known = wan->kernel_present = true;
+    graph_set_signal(g, "wan", "running", true);
+    graph_set_signal(g, "wan", "admin_up", true);
     graph_set_signal(g, "wan", "carrier", false);
     return g;
 }
@@ -213,7 +215,9 @@ int main(void)
     graph_evaluate(g);
     assert(count == 3);
 
-    vlan->kernel_present = true;
+    vlan->link_known = vlan->kernel_present = true;
+    graph_set_signal(g, "wan.7", "running", true);
+    graph_set_signal(g, "wan.7", "admin_up", true);
     graph_set_signal(g, "wan.7", "carrier", false);
     graph_evaluate(g);
     assert(vlan->state == NODE_WAITING);

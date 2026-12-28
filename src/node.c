@@ -136,5 +136,6 @@ void node_on_absent(struct node *n)
     n->bond_prepared = false;
     n->auto_latched = false;
     n->activated    = false;
-    n->state        = NODE_INACTIVE;
+    if (n->fail_reason != FAIL_TOPOLOGY)
+        n->state = NODE_INACTIVE;
 }

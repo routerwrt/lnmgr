@@ -301,6 +301,7 @@ int main(void)
     struct link_attrs mac = { .address_known = true, .address = {2,0,0,0,0,1} };
     struct node *b0 = graph_find_node(g,"lmbond0");
     struct node *b1 = graph_find_node(g,"lmbond1");
+    b0->link_known = b1->link_known = true;
     b0->kernel_present = b1->kernel_present = true;
     struct link_attrs zero = { .address_known = true };
     graph_observe_link_attrs(b0, &zero);
@@ -320,6 +321,7 @@ int main(void)
     assert(g);
     b0 = graph_find_node(g,"lmbond0");
     b1 = graph_find_node(g,"lmbond1");
+    b0->link_known = b1->link_known = true;
     b0->kernel_present = b1->kernel_present = true;
     graph_observe_link_attrs(b0, &mac);
     graph_observe_link_attrs(b1, &mac);

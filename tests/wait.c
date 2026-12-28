@@ -21,6 +21,7 @@
 #include "socket.h"
 #include "protocol.h"
 #include "signal/signal_address.h"
+#include "signal/signal_netlink.h"
 #include "signal/signal_route.h"
 #include "signal/signal_nl80211.h"
 #include "kernel/kernel_bond.h"
@@ -72,6 +73,19 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *ts)
         return 0;
     }
     return __real_clock_gettime(clock, ts);
+}
+
+/* Inject one allocation failure without changing the normal allocator. */
+static int fail_calloc_after = -1;
+void *__real_calloc(size_t count, size_t size);
+void *__wrap_calloc(size_t count, size_t size);
+void *__wrap_calloc(size_t count, size_t size)
+{
+    if (fail_calloc_after >= 0 && fail_calloc_after-- == 0) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __real_calloc(count, size);
 }
 
 static int epfd;
@@ -480,6 +494,7 @@ static void test_wait_conditions(void)
     struct node *n = graph_add_node(g, "usb-eth", KIND_LINK_ETHERNET);
     assert(n);
     n->enabled = true;
+    assert(!graph_prepare(g));
     const unsigned int flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
 
     /* Unknown is neither false nor true; first observation is a baseline. */
@@ -2260,6 +2275,7 @@ static void test_ipv6_ra_observation(void)
     struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
     assert(wan);
     wan->enabled = true;
+    assert(!graph_prepare(g));
     const unsigned int flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
     observe_link(g, "wan", 2, 0, flags, AF_UNSPEC, RTM_NEWLINK);
     signal_address_dump_begin(g);
@@ -2332,6 +2348,7 @@ static void test_address_observation(void)
     struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
     assert(wan);
     wan->enabled = true;
+    assert(!graph_prepare(g));
     const unsigned int link_flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
     observe_link(g, "wan", 2, 0, link_flags, AF_UNSPEC, RTM_NEWLINK);
     signal_address_dump_begin(g);
@@ -2615,6 +2632,7 @@ static void test_route_observation(void)
     struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
     assert(wan);
     wan->enabled = true;
+    assert(!graph_prepare(g));
     observe_link(g, "wan", 2, 0, IFF_UP | IFF_RUNNING | IFF_LOWER_UP,
                  AF_UNSPEC, RTM_NEWLINK);
     graph_evaluate(g);
@@ -4322,6 +4340,105 @@ static void test_bridge_observation(void)
     puts("bridge and bridge-port observation: OK");
 }
 
+static void test_graph_robustness(void)
+{
+    struct graph *g = graph_create();
+    assert(g);
+    struct node *wan = graph_add_node(g, "wan", KIND_LINK_ETHERNET);
+    struct node *mid = graph_add_node(g, "monitor-long-logical-name", KIND_SVC_MONITOR);
+    struct node *leaf = graph_add_node(g, "leaf", KIND_SVC_MONITOR);
+    assert(wan && mid && leaf);
+    wan->enabled = mid->enabled = leaf->enabled = true;
+    /* Preparing the graph is a prerequisite for evaluation. */
+    mid->present = true;
+    mid->auto_up = true;
+    assert(!graph_evaluate(g) && !mid->activated);
+    mid->auto_up = false;
+    assert(!graph_add_require(g, mid->id, wan->id));
+    assert(!graph_add_require(g, leaf->id, mid->id));
+    assert(!graph_prepare(g));
+    const unsigned int flags = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
+
+    /* Allocation failure of an implicit flag cannot create readiness. */
+    wan->link_known = wan->kernel_present = wan->present = true;
+    assert(graph_set_signal(g, "wan", "running", true));
+    assert(graph_set_signal(g, "wan", "admin_up", true));
+    fail_calloc_after = 0;
+    assert(!graph_set_signal(g, "wan", "carrier", true));
+    assert(fail_calloc_after == -1);
+    graph_evaluate(g);
+    assert(wan->state == NODE_WAITING && mid->state == NODE_WAITING &&
+           leaf->state == NODE_WAITING);
+
+    observe_link(g, "wan", 2, 0, flags, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    assert(wan->state == NODE_ACTIVE && mid->state == NODE_ACTIVE &&
+           leaf->state == NODE_ACTIVE);
+    wan->activated = wan->auto_latched = true;
+    assert(graph_set_signal(g, "wan", "external_ready", true));
+
+    /* Leaf precedes both prerequisites in graph order. It may not latch
+     * an activation based on the previous sample after an RTNL gap. */
+    leaf->auto_up = true;
+    signal_netlink_invalidate(g);
+    assert(graph_evaluate(g));
+    assert(wan->state == NODE_WAITING && mid->state == NODE_WAITING &&
+           leaf->state == NODE_WAITING && !leaf->activated && !leaf->auto_latched);
+    assert(wan->activated && wan->auto_latched);
+    int status = request(g, "STATUS wan\n", SOCKET_CLOSE);
+    expect_line_contains(status, "\"carrier\": null");
+    close(status);
+    status = request(g, "STATUS wan\n", SOCKET_CLOSE);
+    expect_line_contains(status, "\"external_ready\": true");
+    close(status);
+    int up = request(g, "WAIT wan up\n", SOCKET_KEEP);
+    socket_notify_subscribers(g, true);
+    expect_pending(up);
+    observe_link(g, "wan", 2, 0, flags, AF_UNSPEC, RTM_NEWLINK);
+    graph_evaluate(g);
+    socket_notify_subscribers(g, true);
+    expect(up, ok);
+    assert(wan->activated && wan->auto_latched);
+    assert(leaf->state == NODE_ACTIVE && leaf->activated && leaf->auto_latched);
+
+    /* Initial and incremental WATCH caches must fail closed on OOM.
+     * The third calloc is the first signal cache entry for this node. */
+    fail_calloc_after = 2;
+    expect(request(g, "SUBSCRIBE wan\n", SOCKET_CLOSE),
+           "{ \"error\": \"out of memory\" }\n");
+    assert(fail_calloc_after == -1);
+    int watch = request(g, "SUBSCRIBE wan\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"type\": \"snapshot\"");
+    assert(graph_set_signal(g, "wan", "new_signal", true));
+    fail_calloc_after = 0;
+    socket_notify_subscribers(g, true);
+    assert(fail_calloc_after == -1);
+    expect(watch, "");
+    watch = request(g, "SUBSCRIBE wan\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"new_signal\": true");
+    close(watch);
+    assert(reap_disconnected() == 1);
+
+    /* Runtime and startup use the same interface-name constraints. */
+    assert(config_add_node_json(g, "{\"id\":\"too-long-netdev-name\","
+               "\"type\":\"ethernet\"}") < 0);
+    assert(!graph_find_node(g, "too-long-netdev-name"));
+    graph_destroy(g);
+
+    g = graph_create();
+    struct node *bad = graph_add_node(g, "too-long-netdev-name", KIND_LINK_ETHERNET);
+    assert(bad);
+    bad->enabled = bad->auto_up = true;
+    assert(graph_prepare(g) < 0 && bad->state == NODE_FAILED);
+    node_on_present(bad);
+    node_on_absent(bad);
+    assert(bad->state == NODE_FAILED && bad->fail_reason == FAIL_TOPOLOGY);
+    node_on_present(bad);
+    assert(!graph_evaluate(g) && !bad->activated);
+    graph_destroy(g);
+    puts("graph validation, observation loss, dependency order and OOM: OK");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -4508,6 +4625,7 @@ int main(void)
     test_selective_watch();
     test_control_stream();
     test_wait_timeouts();
+    test_graph_robustness();
     close(epfd);
     return 0;
 }
