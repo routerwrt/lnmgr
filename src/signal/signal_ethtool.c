@@ -9,6 +9,7 @@
 #include "kernel/kernel_ethtool.h"
 #include "signal_ethtool.h"
 #include "signal_genl.h"
+#include "kernel/kernel_netlink.h"
 
 static int nl_fd = -1;
 static uint16_t family_id;
@@ -139,7 +140,7 @@ bool signal_ethtool_clear(struct graph *g)
 
 void signal_ethtool_handle(struct graph *g)
 {
-    for (;;) {
+    for (unsigned int i = 0; i < NETLINK_EVENT_BATCH_MAX; i++) {
         union { struct nlmsghdr align; char bytes[8192]; } buf;
         struct sockaddr_nl sender;
         socklen_t slen = sizeof(sender);

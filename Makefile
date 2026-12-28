@@ -127,7 +127,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload build-test-basic-can build-test-stats build-test-basic-batadv build-test-netlink-wait build-test-daemon-lifecycle build-test-control-socket
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload build-test-basic-can build-test-stats build-test-basic-batadv build-test-netlink-wait build-test-netlink-batch build-test-daemon-lifecycle build-test-control-socket
 
 .PHONY: all clean test-protocol
 
@@ -345,3 +345,12 @@ test-control-socket: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	rm -f build-test-control-socket
 
 .PHONY: test-control-socket
+
+
+test-netlink-batch: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-netlink-batch tests/netlink_batch.c $^ \
+	    -Wl,--wrap=recvmsg,--wrap=recvfrom
+	./build-test-netlink-batch
+	rm -f build-test-netlink-batch
+
+.PHONY: test-netlink-batch

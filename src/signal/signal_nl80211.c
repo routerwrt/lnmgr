@@ -13,6 +13,7 @@
 
 #include "signal_nl80211.h"
 #include "signal_genl.h"
+#include "kernel/kernel_netlink.h"
 #include "graph.h"
 
 enum { STA_MODE, STA_AUTH, STA_ASSOC, STA_AUTHORIZED };
@@ -477,7 +478,7 @@ bool signal_nl80211_invalidate(struct graph *g)
 bool signal_nl80211_handle(struct graph *g)
 {
     bool changed = false;
-    for (;;) {
+    for (unsigned int i = 0; i < NETLINK_EVENT_BATCH_MAX; i++) {
         union { struct nlmsghdr align; char buf[8192]; } reply;
         struct sockaddr_nl sender;
         socklen_t slen = sizeof(sender);

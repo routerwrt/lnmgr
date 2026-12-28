@@ -123,6 +123,8 @@ static bool listener_limit(unsigned int *limit)
 
 /* Static sources use their address as a unique tag. All other event
  * pointers refer to registered, dynamically allocated socket listeners.
+ * Keep Netlink sources level-triggered: a bounded receive batch leaves
+ * unread datagrams ready for a later iteration, without timer/polling.
  */
 static int register_source(int epfd, int *fd)
 {

@@ -9,6 +9,7 @@
 #include "kernel/kernel_batadv.h"
 #include "signal_batadv.h"
 #include "signal_genl.h"
+#include "kernel/kernel_netlink.h"
 
 static int nl_fd = -1;
 static uint16_t family_id;
@@ -119,7 +120,7 @@ bool signal_batadv_refresh(struct graph *g)
 
 void signal_batadv_handle(struct graph *g)
 {
-    for (;;) {
+    for (unsigned int i = 0; i < NETLINK_EVENT_BATCH_MAX; i++) {
         union { struct nlmsghdr align; char bytes[8192]; } buf;
         struct sockaddr_nl sender;
         socklen_t slen = sizeof(sender);

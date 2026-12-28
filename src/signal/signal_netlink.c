@@ -855,7 +855,7 @@ bool signal_netlink_handle(struct graph *g, bool *link_activity)
 {
     bool changed = false;
     *link_activity = false;
-    for (;;) {
+    for (unsigned int i = 0; i < NETLINK_EVENT_BATCH_MAX; i++) {
         union { struct nlmsghdr align; char bytes[8192]; } buf;
         uint32_t groups;
         ssize_t len = receive(buf.bytes, sizeof(buf.bytes), &groups);
