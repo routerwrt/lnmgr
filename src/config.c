@@ -649,10 +649,8 @@ int config_load_file(struct graph *g, const char *path)
         goto fail;
     }
 
-    if (flush) {
-        /* You need to implement graph_flush(g) (Step 2 below) */
-        /* graph_flush(g); */
-    }
+    /* Startup loads into an empty graph; flush is only meaningful for ADD. */
+    (void)flush;
 
     /* Apply in 3 phases so requires can refer to nodes defined later in file */
     for (int i = 0; i < nodes_n; i++) {
@@ -837,40 +835,48 @@ static bool runtime_name(const char *s)
 
 /* ADD accepts either one node or the versioned SAVE/config envelope.
  * The strict JSON shape has already been checked by config_token().
- * Only additive intent is permitted: no flush or implicit replacement. */
+ * A flush envelope validates against an empty graph, never live intent. */
 static int config_add_nodes(struct graph *g, const char *js,
-                            const jsmntok_t *toks, int count)
+                            const jsmntok_t *toks, int count, bool *flushed)
 {
     int first = 0, end = count, nodes_n = 1;
-    int version = -1, array = -1;
+    int version = -1, array = -1, flush = 0, keys = 0;
     bool envelope = false;
     for (int i = 1; i < count; ) {
         const jsmntok_t *k = &toks[i++];
         if (!jsoneq(js, k, "version")) {
             envelope = true;
+            keys++;
             if (tok_int(js, &toks[i], &version) < 0)
                 return -EINVAL;
         } else if (!jsoneq(js, k, "nodes")) {
             envelope = true;
             array = i;
+            keys++;
+        } else if (!jsoneq(js, k, "flush")) {
+            envelope = true;
+            keys++;
+            if (tok_bool(js, &toks[i], &flush) < 0)
+                return -EINVAL;
         }
         i = tok_skip(toks, i);
     }
     if (envelope) {
-        /* No other top-level keys, including flush. */
-        if (toks[0].size != 2 || version != 1 || array < 0 ||
-            toks[array].type != JSMN_ARRAY || !toks[array].size)
+        if (toks[0].size != keys || version != 1 || array < 0 ||
+            toks[array].type != JSMN_ARRAY || (!flush && !toks[array].size))
             return -EINVAL;
         first = array + 1;
         end = tok_skip(toks, array);
         nodes_n = toks[array].size;
     }
 
-    struct node_tmp *nodes = calloc((size_t)nodes_n, sizeof(*nodes));
+    struct node_tmp *nodes = nodes_n ? calloc((size_t)nodes_n, sizeof(*nodes)) : NULL;
     struct graph *staged = graph_create();
+    struct graph empty = { .prepared = true };
+    struct graph *target = flush ? &empty : g;
     struct node *tail = NULL;
     int ret = -ENOMEM;
-    if (!nodes || !staged)
+    if ((nodes_n && !nodes) || !staged)
         goto out;
 
     /* Parse and create all detached nodes before resolving references. */
@@ -883,7 +889,7 @@ static int config_add_nodes(struct graph *g, const char *js,
         ret = -EINVAL;
         if (!runtime_name(tmp->id))
             goto out;
-        if (graph_find_node(g, tmp->id) || graph_find_node(staged, tmp->id)) {
+        if (graph_find_node(target, tmp->id) || graph_find_node(staged, tmp->id)) {
             ret = -EEXIST;
             goto out;
         }
@@ -906,7 +912,8 @@ static int config_add_nodes(struct graph *g, const char *js,
 
     /* Borrow the existing list for lookup only. No live next pointer,
      * reverse edge, observation or activation latch is changed. */
-    tail->next = g->nodes;
+    if (tail)
+        tail->next = target->nodes;
     for (int i = 0; i < nodes_n; i++) {
         struct node_tmp *tmp = &nodes[i];
         for (int j = 0; j < tmp->signals_n; j++) {
@@ -929,10 +936,17 @@ static int config_add_nodes(struct graph *g, const char *js,
         }
     }
 
-    ret = graph_install_nodes(g, staged->nodes);
+    ret = graph_install_nodes(target, staged->nodes);
     if (!ret) {
         staged->nodes = NULL; /* ownership transferred */
         tail = NULL;
+        if (flush) {
+            /* No fallible operation between validation and graph commit. */
+            graph_flush(g);
+            *g = empty;
+            if (flushed)
+                *flushed = true;
+        }
     }
 out:
     if (tail)
@@ -947,8 +961,11 @@ out:
     return ret;
 }
 
-static int config_update_node_json(struct graph *g, const char *js, bool replace)
+static int config_update_node_json(struct graph *g, const char *js, bool replace,
+                                   bool *flushed)
 {
+    if (flushed)
+        *flushed = false;
     if (!g->prepared)
         return -EPERM;
 
@@ -970,7 +987,7 @@ static int config_update_node_json(struct graph *g, const char *js, bool replace
         goto out;
 
     if (!replace) {
-        ret = config_add_nodes(g, js, toks, count);
+        ret = config_add_nodes(g, js, toks, count, flushed);
         goto out;
     }
 
@@ -1040,10 +1057,15 @@ out:
 
 int config_add_node_json(struct graph *g, const char *js)
 {
-    return config_update_node_json(g, js, false);
+    return config_update_node_json(g, js, false, NULL);
+}
+
+int config_add_node_json_report(struct graph *g, const char *js, bool *flushed)
+{
+    return config_update_node_json(g, js, false, flushed);
 }
 
 int config_replace_node_json(struct graph *g, const char *js)
 {
-    return config_update_node_json(g, js, true);
+    return config_update_node_json(g, js, true, NULL);
 }

@@ -246,6 +246,7 @@ bool graph_set_signal(struct graph *g,
 /* Withdraw a custom observation; retain any configured requirement. */
 bool graph_unset_signal(struct graph *g, const char *node_id, const char *signal);
 
+/* Forget all intent and observations, without kernel actions. */
 int graph_flush(struct graph *g);
 
 int graph_save_stream(struct graph *g, FILE *out);

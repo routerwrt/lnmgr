@@ -3347,7 +3347,7 @@ static void test_runtime_add_fragment(void)
         "{\"version\":2,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"}]}",
         "{\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"}]}",
         "{\"version\":1,\"nodes\":{}}",
-        "{\"version\":1,\"flush\":true,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"}]}",
+        "{\"version\":1,\"flush\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"}]}",
         "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"},null]}",
         "{\"version\":1,\"nodes\":[{\"id\":\"a\",\"type\":\"dummy\"},"
             "{\"id\":\"a\",\"type\":\"dummy\"}]}",
@@ -3446,6 +3446,157 @@ static void test_runtime_add_fragment(void)
     socket_close(-1, NULL);
     graph_destroy(g);
     puts("transactional runtime ADD fragment: OK");
+}
+
+static void test_runtime_flush(void)
+{
+    struct graph *g = graph_create();
+    assert(g && !graph_prepare(g));
+    assert(!config_add_node_json(g, "{\"version\":1,\"nodes\":["
+        "{\"id\":\"old\",\"type\":\"bridge\",\"enabled\":true},"
+        "{\"id\":\"port\",\"type\":\"ethernet\",\"enabled\":true,\"master\":\"old\"}]}"));
+    struct node *old = graph_find_node(g, "old");
+    struct node *port = graph_find_node(g, "port");
+    assert(old && port && old->topo.slaves == port);
+    old->actions = port->actions = &count_ops;
+    old->state = port->state = NODE_ACTIVE;
+    old->activated = port->activated = true;
+    old->auto_latched = port->auto_latched = true;
+    assert(graph_set_signal(g, "old", "custom", true));
+    unsigned int previous_calls = action_calls;
+
+    int watch = request(g, "SUBSCRIBE\n", SOCKET_KEEP);
+    expect_line_contains(watch, "\"type\": \"snapshot\"");
+    int selective = request(g, "SUBSCRIBE old\n", SOCKET_KEEP);
+    expect_line_contains(selective, "\"id\": \"old\"");
+    int gone = request(g, "WAIT port never\n", SOCKET_KEEP);
+    int reused = request(g, "WAIT old never\n", SOCKET_KEEP);
+
+    const char *invalid[] = {
+        "{\"version\":1,\"flush\":true,\"nodes\":[{\"id\":\"new\",\"type\":\"vlan\",\"parent\":\"old\",\"vid\":100}]}",
+        "{\"version\":1,\"flush\":true,\"nodes\":[{\"id\":\"new\",\"type\":\"dummy\",\"requires\":[\"port\"]}]}",
+        "{\"version\":1,\"flush\":true,\"nodes\":[{\"id\":\"new\",\"type\":\"bridge\",\"requires\":[\"new\"]}]}",
+        "{\"version\":1,\"flush\":true,\"nodes\":[{\"id\":\"new\",\"type\":\"dummy\"},{\"id\":\"new\",\"type\":\"dummy\"}]}",
+        "{\"version\":1,\"flush\":true,\"nodes\":[],\"extra\":true}",
+        "{\"version\":1,\"flush\":true,\"flush\":false,\"nodes\":[]}",
+        "{\"version\":1,\"flush\":null,\"nodes\":[]}",
+        "{\"version\":1,\"flush\":true}",
+        "{\"version\":2,\"flush\":true,\"nodes\":[]}",
+        "{\"version\":1,\"flush\":false,\"nodes\":[]}",
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(invalid); i++) {
+        char command[512];
+        snprintf(command, sizeof(command), "ADD %s\n", invalid[i]);
+        int fd = request(g, command, SOCKET_CLOSE);
+        expect_line_contains(fd, "\"error\":");
+        close(fd);
+        assert(g->nodes == port && port->next == old && old->topo.slaves == port);
+        assert(old->activated && port->activated && action_calls == previous_calls);
+    }
+    reject_peer = true;
+    expect(request(g, "FLUSH\n", SOCKET_CLOSE),
+           "{ \"error\": \"permission denied\" }\n");
+    expect(request(g, "ADD {\"version\":1,\"flush\":true,\"nodes\":[]}\n", SOCKET_CLOSE),
+           "{ \"error\": \"permission denied\" }\n");
+    reject_peer = false;
+    expect(request(g, "FLUSH old\n", SOCKET_CLOSE),
+           "{ \"error\": \"invalid node or configuration\" }\n");
+    socket_notify_subscribers(g, true);
+    expect_pending(watch);
+    expect_pending(selective);
+    expect_pending(gone);
+    expect_pending(reused);
+
+    /* Allocation failures at every staging step must leave old graph
+     * nodes, runtime signals, observations and activation intact. */
+    const char json[] =
+        "{\"version\":1,\"flush\":true,\"nodes\":["
+        "{\"id\":\"new\",\"type\":\"vlan\",\"parent\":\"old\",\"vid\":100},"
+        "{\"id\":\"old\",\"type\":\"bridge\",\"enabled\":true,"
+        "\"bridge\":{\"vlan_filtering\":true,\"vlans\":[{\"vid\":100}]}}]}";
+    /* Test the same validator independently, without protocol allocation. */
+    int failures = 0;
+    for (int i = 0; i < 256; i++) {
+        struct graph *copy = graph_create();
+        assert(copy && !graph_prepare(copy));
+        assert(!config_add_node_json(copy, "{\"id\":\"keep\",\"type\":\"dummy\"}"));
+        struct node *keep = copy->nodes;
+        fail_alloc_after = i;
+        bool flushed = false;
+        int ret = config_add_node_json_report(copy, json, &flushed);
+        bool failed = fail_alloc_after == -1;
+        fail_alloc_after = -1;
+        if (failed) {
+            assert(ret == -ENOMEM && !flushed && copy->nodes == keep && !keep->next);
+            failures++;
+        } else {
+            assert(!ret && flushed && !graph_find_node(copy, "keep"));
+        }
+        graph_destroy(copy);
+        if (!failed)
+            break;
+    }
+    assert(failures > 10);
+
+    char command[512];
+    snprintf(command, sizeof(command), "ADD %s\n", json);
+    expect(request(g, command, SOCKET_ADDED), LNMGR_ADD_OK);
+    struct node *br = graph_find_node(g, "old");
+    struct node *upper = graph_find_node(g, "new");
+    assert(br && upper && upper->topo.parent == br && upper->topo.vid == 100);
+    assert(!graph_find_node(g, "port") && !br->activated && !br->auto_latched);
+    assert(action_calls == previous_calls && g->prepared);
+    expect_line_contains(watch, "\"change\": \"delete\", \"id\": \"port\"");
+    expect_line_contains(watch, "\"change\": \"delete\", \"id\": \"old\"");
+    expect_line_contains(selective, "\"change\": \"delete\", \"id\": \"old\"");
+    expect(gone, "{ \"error\": \"unknown node\" }\n");
+    expect(reused, "{ \"error\": \"graph flushed\" }\n");
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"change\": \"add\", \"id\": \"old\"");
+    expect_line_contains(watch, "\"change\": \"add\", \"id\": \"new\"");
+    expect_line_contains(selective, "\"change\": \"add\", \"id\": \"old\"");
+    expect_pending(watch);
+    expect_pending(selective);
+
+    /* Explicit false is additive, not a replacement. */
+    expect(request(g, "ADD {\"version\":1,\"flush\":false,\"nodes\":["
+                      "{\"id\":\"extra\",\"type\":\"dummy\",\"requires\":[\"old\"]}]}\n",
+                   SOCKET_ADDED), LNMGR_ADD_OK);
+    assert(graph_find_node(g, "old") == br && graph_find_node(g, "extra"));
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"change\": \"add\", \"id\": \"extra\"");
+
+    br->actions = &count_ops;
+    br->state = NODE_ACTIVE;
+    br->activated = true;
+    int waiter = request(g, "WAIT old never\n", SOCKET_KEEP);
+    expect(request(g, "FLUSH\n", SOCKET_CLOSE), LNMGR_FLUSH_OK);
+    assert(!g->nodes && g->prepared && action_calls == previous_calls);
+    expect(waiter, "{ \"error\": \"unknown node\" }\n");
+    /* Cached subscriber order is extra, new, old. */
+    expect_line_contains(watch, "\"change\": \"delete\", \"id\": \"extra\"");
+    expect_line_contains(watch, "\"change\": \"delete\", \"id\": \"new\"");
+    expect_line_contains(watch, "\"change\": \"delete\", \"id\": \"old\"");
+    expect_line_contains(selective, "\"change\": \"delete\", \"id\": \"old\"");
+    expect(request(g, "SAVE\n", SOCKET_CLOSE), "{ \"version\": 1, \"nodes\": [] }\n");
+    expect(request(g, "FLUSH\n", SOCKET_CLOSE), LNMGR_FLUSH_OK);
+    expect_pending(watch);
+    expect_pending(selective);
+
+    /* Same daemon can accept new intent and flush via an empty envelope. */
+    expect(request(g, "ADD {\"id\":\"old\",\"type\":\"bridge\"}\n", SOCKET_ADDED), LNMGR_ADD_OK);
+    socket_notify_subscribers(g, true);
+    expect_line_contains(watch, "\"change\": \"add\", \"id\": \"old\"");
+    expect_line_contains(selective, "\"change\": \"add\", \"id\": \"old\"");
+    expect(request(g, "ADD {\"version\":1,\"flush\":true,\"nodes\":[]}\n", SOCKET_ADDED), LNMGR_ADD_OK);
+    expect_line_contains(watch, "\"change\": \"delete\", \"id\": \"old\"");
+    expect_line_contains(selective, "\"change\": \"delete\", \"id\": \"old\"");
+    assert(!g->nodes && g->prepared && action_calls == previous_calls);
+    close(watch);
+    close(selective);
+    socket_close(-1, NULL);
+    graph_destroy(g);
+    puts("transactional FLUSH and replacement graph: OK");
 }
 
 static action_result_t fail_action(struct node *n)
@@ -4798,6 +4949,7 @@ int main(void)
     reap_disconnected();
     test_runtime_nodes();
     test_runtime_add_fragment();
+    test_runtime_flush();
     test_runtime_replace();
     test_replace_topology();
     test_selective_watch();

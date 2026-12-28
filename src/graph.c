@@ -144,13 +144,7 @@ struct graph *graph_create(void)
 
 void graph_destroy(struct graph *g)
 {
-    struct node *n = g->nodes;
-    while (n) {
-        struct node *tmp = n;
-        n = n->next;
-        node_destroy(tmp);
-    }
-    signal_vrf_clear(g);
+    graph_flush(g);
     free(g);
 }
 
@@ -344,18 +338,14 @@ bool graph_unset_signal(struct graph *g, const char *node_id, const char *signal
 
 int graph_flush(struct graph *g)
 {
-    /* Disable everything first (deactivate where appropriate) */
-    for (struct node *n = g->nodes; n; n = n->next) {
-        if (n->enabled)
-            graph_disable_node(g, n->id);
-    }
-
-    /* Free all nodes (and attached requires/signals) */
+    /* Forget intent and observations only. Never deactivate a netdev. */
     while (g->nodes) {
         struct node *n = g->nodes;
         g->nodes = n->next;
         node_destroy(n);
     }
+    signal_vrf_clear(g);
+    *g = (struct graph){ .prepared = g->prepared };
     return 0;
 }
 

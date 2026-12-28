@@ -2283,6 +2283,38 @@ static void notify_deleted(struct graph *g, const char *id)
     notify_waiters(g); /* deleted ID now returns "unknown node" */
 }
 
+/* A flush ends all old node lifecycles, even for IDs in the new graph.
+ * Drop subscriber caches and terminate old waiters before new observations.
+ * This walks only existing listener state and allocates no new nodes. */
+static void notify_flushed(struct graph *g)
+{
+    for (struct listener *l = subscribers, *next; l; l = next) {
+        next = l->next;
+        struct subscriber *s = (struct subscriber *)l;
+        while (s->states) {
+            struct node_state *ns = s->states;
+            if (!fd_printf_nb(l->fd,
+                "{ \"type\": \"event\", \"change\": \"delete\", \"id\": \"%s\" }\n", ns->id)) {
+                socket_listener_reap(l);
+                break;
+            }
+            s->states = ns->next;
+            free_node_state(ns);
+        }
+    }
+
+    int64_t now = waiters ? monotonic_ms() : 0;
+    for (struct listener *l = waiters, *next; l; l = next) {
+        next = l->next;
+        struct waiter *w = (struct waiter *)l;
+        if (expire_waiter(w, now))
+            continue;
+        wait_reply(l->fd, graph_find_node(g, w->args) ?
+                   "graph flushed" : "unknown node");
+        socket_listener_reap(l);
+    }
+}
+
 static int handle_graph_cmd(int fd, struct graph *g, char *line)
 {
     if (!can_mutate(fd)) {
@@ -2292,14 +2324,18 @@ static int handle_graph_cmd(int fd, struct graph *g, char *line)
 
     bool add = !strncmp(line, "ADD", 3);
     bool replace = !strncmp(line, "REPLACE", 7);
+    bool flush = !strcmp(line, "FLUSH");
+    bool flushed = false;
     const char *arg = strchr(line, ' ');
     int ret = -EINVAL;
     if (!g->prepared)
         ret = -EPERM;
-    else if (arg && arg[1]) {
+    else if (flush)
+        ret = graph_flush(g);
+    else if (arg && arg[1] && strncmp(line, "FLUSH", 5)) {
         arg++;
         if (add)
-            ret = config_add_node_json(g, arg);
+            ret = config_add_node_json_report(g, arg, &flushed);
         else if (replace)
             ret = config_replace_node_json(g, arg);
         else if (!strpbrk(arg, " \t\r\n\"\\"))
@@ -2321,6 +2357,14 @@ static int handle_graph_cmd(int fd, struct graph *g, char *line)
         }
         wait_reply(fd, error);
         return SOCKET_CLOSE;
+    }
+
+    if (flush || flushed)
+        notify_flushed(g);
+
+    if (flush) {
+        write_all(fd, LNMGR_FLUSH_OK, sizeof(LNMGR_FLUSH_OK) - 1);
+        return SOCKET_CLOSE; /* No observation sync or graph evaluation. */
     }
 
     if (add) {
@@ -2348,13 +2392,14 @@ static int handle_command(int fd, struct graph *g, char *line)
     if (strcmp(line, "HELLO") == 0) {
         if (!fd_printf_nb(fd,
             "{ \"type\": \"hello\", \"version\": 1, "
-            "\"features\": [\"status\",\"stats\",\"dump\",\"save\",\"subscribe\",\"subscribe-node\",\"wait\",\"wait-timeout\",\"add\",\"delete\",\"replace\",\"signal\"] }\n"))
+            "\"features\": [\"status\",\"stats\",\"dump\",\"save\",\"subscribe\",\"subscribe-node\",\"wait\",\"wait-timeout\",\"add\",\"delete\",\"replace\",\"signal\",\"flush\"] }\n"))
             return SOCKET_ERROR;
         return SOCKET_CONTINUE;
     }
     if (!strcmp(line, "ADD") || !strncmp(line, "ADD ", 4) ||
         !strcmp(line, "DELETE") || !strncmp(line, "DELETE ", 7) ||
-        !strcmp(line, "REPLACE") || !strncmp(line, "REPLACE ", 8))
+        !strcmp(line, "REPLACE") || !strncmp(line, "REPLACE ", 8) ||
+        !strcmp(line, "FLUSH") || !strncmp(line, "FLUSH ", 6))
         return handle_graph_cmd(fd, g, line);
 
     if (strcmp(line, "SUBSCRIBE") == 0)

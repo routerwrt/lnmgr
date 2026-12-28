@@ -56,6 +56,15 @@ test(["wan"], b"DELETE wan\n", b"", False, "delete")
 test(["wan"], b"DELETE wan\n", DELETE_OK[:-1], False, "delete")
 print("runtime node CLI: OK")
 
+FLUSH_OK = b'{ "type": "flush", "result": "ok" }\n'
+test([], b"FLUSH\n", FLUSH_OK, True, "flush")
+test([], b"FLUSH\n", b'{ "error": "permission denied" }\n', False, "flush")
+test([], b"FLUSH\n", FLUSH_OK[:-1], False, "flush")
+proc = subprocess.run(["./build-test-wait-cli", "flush", "extra"],
+                      capture_output=True, timeout=3)
+assert proc.returncode == 1 and not proc.stdout and b"usage:" in proc.stderr
+print("flush CLI: OK")
+
 # File input uses exactly the same ADD wire request and acknowledgement.
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "node with spaces.json"
@@ -76,6 +85,11 @@ with tempfile.TemporaryDirectory() as directory:
          ADD_OK, True, "add")
     test(["-f", str(path)], b"ADD " + fragment.replace(b"\n", b" ") + b"\n",
          b'{ "error": "dependency cycle" }\n', False, "add")
+
+    replacement = b'{\n "version": 1, "flush": true, "nodes": []\n}\n'
+    path.write_bytes(replacement)
+    test(["-f", str(path)], b"ADD " + replacement.replace(b"\n", b" ") + b"\n",
+         ADD_OK, True, "add")
 
     # Exact maximum request size (the ADD prefix uses four bytes).
     content = node.encode() + b" " * (16384 - 4 - len(node))

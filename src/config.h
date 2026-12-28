@@ -50,6 +50,8 @@ struct node_tmp {
 
 int config_load_file(struct graph *g, const char *path);
 int config_add_node_json(struct graph *g, const char *js);
+/* Report whether a successful ADD replaced all graph intent. */
+int config_add_node_json_report(struct graph *g, const char *js, bool *flushed);
 int config_replace_node_json(struct graph *g, const char *js);
 
 void node_tmp_add_feature(struct node_tmp *n,

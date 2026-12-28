@@ -9,6 +9,7 @@
 #define LNMGR_SIGNAL_REPLY "{ \"type\": \"signal\", \"node\": \"%s\", \"signal\": \"%s\", \"value\": %s, \"changed\": %s }\n"
 #define LNMGR_ADD_OK "{ \"type\": \"add\", \"result\": \"ok\" }\n"
 #define LNMGR_REPLACE_OK "{ \"type\": \"replace\", \"result\": \"ok\" }\n"
+#define LNMGR_FLUSH_OK "{ \"type\": \"flush\", \"result\": \"ok\" }\n"
 #define LNMGR_DELETE_OK "{ \"type\": \"delete\", \"result\": \"ok\" }\n"
 
 #define LNMGR_WAIT_OK "{ \"type\": \"wait\", \"result\": \"ok\" }\n"

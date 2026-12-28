@@ -278,10 +278,11 @@ static void usage(const char *argv0)
         "  %s wait <node> [condition] [--timeout SECONDS]\n"
         "  %s add '{JSON node}' | -f <file.json>\n"
         "  %s delete <node>\n"
+        "  %s flush\n"
         "  %s replace '{JSON node}'\n"
         "  %s signal <node> <signal> <true|false|unset>\n"
         "  %s check <config.json>\n",
-        argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
+        argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv)
@@ -446,6 +447,14 @@ int main(int argc, char **argv)
                  argv[2], argv[3], value, "false");
         expected = signal_reply;
         alternate = signal_unchanged;
+
+    } else if (!strcmp(argv[1], "flush")) {
+        if (argc != 2) {
+            usage(argv[0]);
+            return 1;
+        }
+        strcpy(cmd, "FLUSH");
+        expected = LNMGR_FLUSH_OK;
 
     } else if (strcmp(argv[1], "delete") == 0) {
         if (argc != 3 || !valid_arg(argv[2]) ||
