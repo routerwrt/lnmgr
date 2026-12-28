@@ -241,7 +241,7 @@ ssize_t __wrap_send(int fd, const void *data, size_t len, int flags)
 ssize_t __wrap_recvfrom(int fd, void *data, size_t len, int flags,
                         struct sockaddr *addr, socklen_t *addrlen)
 {
-    assert(fd == 12345 && flags == MSG_TRUNC && len >= reply.nh.nlmsg_len);
+    assert(fd == 12345 && (flags & MSG_TRUNC) && len >= reply.nh.nlmsg_len);
     assert(*addrlen >= sizeof(struct sockaddr_nl));
     struct sockaddr_nl sa = {.nl_family = AF_NETLINK};
     memcpy(addr, &sa, sizeof(sa));
@@ -271,6 +271,15 @@ static struct graph *intent(const char *nodes)
     unlink(path);
     return g;
 }
+ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags);
+ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags)
+{
+    assert(msg->msg_iovlen == 1);
+    msg->msg_flags = 0;
+    return __wrap_recvfrom(fd, msg->msg_iov->iov_base, msg->msg_iov->iov_len,
+                           flags | MSG_TRUNC, msg->msg_name, &msg->msg_namelen);
+}
+
 int main(void)
 {
     struct graph *g = load("examples/basic_batadv.json");

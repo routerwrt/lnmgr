@@ -1,6 +1,7 @@
 /* Exercise the complete RTNL dump/notification path with kernel datagrams. */
 #include <assert.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -23,6 +24,15 @@ static size_t queued;
 static int pair[2];
 static bool lost, missing, interrupt_once, interleaved_delete;
 static unsigned int getlinks, getaddrs, getroutes;
+static unsigned int timeout_type;
+static uint32_t abandoned_seq, mock_groups;
+
+int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout);
+int __wrap_poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+    assert(count == 1 && fds[0].fd == pair[0] && timeout > 0 && timeout <= 1000);
+    return 0;
+}
 static const char *gateway = "192.0.2.254";
 static const char *name = "wan";
 static const char *v4 = "192.0.2.1";
@@ -35,7 +45,7 @@ ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags);
 
 int __wrap_socket(int domain, int type, int protocol)
 {
-    assert(domain == AF_NETLINK && type == SOCK_RAW && protocol == NETLINK_ROUTE);
+    assert(domain == AF_NETLINK && type == (SOCK_RAW | SOCK_CLOEXEC) && protocol == NETLINK_ROUTE);
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
     return pair[0];
 }
@@ -228,6 +238,11 @@ ssize_t __wrap_send(int fd, const void *buf, size_t len, int flags)
             route(RTM_NEWROUTE, nh->nlmsg_seq, AF_INET6, "fe80::1", vrf_dump ? vrf_table : RT_TABLE_MAIN, 1024);
         }
     }
+    if (timeout_type == nh->nlmsg_type) {
+        timeout_type = 0;
+        abandoned_seq = nh->nlmsg_seq;
+        return len;
+    }
     struct nlmsghdr *done = message(NLMSG_DONE, nh->nlmsg_seq, sizeof(int));
     if (interrupt_once && nh->nlmsg_type == RTM_GETADDR) {
         done->nlmsg_flags |= NLM_F_DUMP_INTR;
@@ -255,7 +270,8 @@ ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags)
     }
     assert(msg->msg_iovlen == 1 && msg->msg_iov->iov_len >= queued);
     memcpy(msg->msg_iov->iov_base, queue.bytes, queued);
-    memset(msg->msg_name, 0, sizeof(struct sockaddr_nl));
+    *(struct sockaddr_nl *)msg->msg_name = (struct sockaddr_nl){ .nl_family = AF_NETLINK, .nl_groups = mock_groups };
+    mock_groups = 0;
     size_t len = queued;
     queued = 0;
     return len;
@@ -529,5 +545,38 @@ int main(void)
     close(pair[1]);
     graph_destroy(g);
     puts("RTNL VRF snapshot and recovery: OK");
+
+    g = graph_create();
+    name = "timeout-test";
+    missing = vrf_dump = false;
+    wan = graph_add_node(g, name, KIND_LINK_ETHERNET);
+    assert(wan && signal_netlink_fd() >= 0);
+    timeout_type = RTM_GETLINK;
+    assert(signal_netlink_sync(g) < 0);
+    assert(!wan->link_known && !wan->address_known && !wan->route_known);
+    assert(signal_netlink_handle(g, &link_activity));
+    assert(wan->link_known && wan->address_known && wan->route_known);
+    /* Late unicast data is stale, even without NLM_F_MULTI. */
+    queue_link(abandoned_seq);
+    queue.align.nlmsg_flags = 0;
+    ((struct ifinfomsg *)NLMSG_DATA(&queue.align))->ifi_flags = 0;
+    assert(!signal_netlink_handle(g, &link_activity));
+    assert(!link_activity);
+    /* Actual multicast can carry the initiating request's sequence. */
+    queue_link(abandoned_seq);
+    queue.align.nlmsg_flags = 0;
+    ((struct ifinfomsg *)NLMSG_DATA(&queue.align))->ifi_flags = 0;
+    mock_groups = RTMGRP_LINK;
+    assert(signal_netlink_handle(g, &link_activity) && link_activity);
+    timeout_type = RTM_GETADDR;
+    assert(signal_netlink_sync(g) < 0 && !wan->address_known);
+    assert(signal_netlink_handle(g, &link_activity) && wan->address_known);
+    timeout_type = RTM_GETROUTE;
+    assert(signal_netlink_sync(g) < 0 && !wan->route_known);
+    assert(signal_netlink_handle(g, &link_activity) && wan->route_known);
+    signal_netlink_close();
+    close(pair[1]);
+    graph_destroy(g);
+    puts("RTNL bounded dumps and late reply isolation: OK");
     return 0;
 }

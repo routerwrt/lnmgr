@@ -102,6 +102,10 @@ ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags)
 {
     (void)flags;
     assert(fd == STATS_FD && msg->msg_iovlen == 1);
+    if (response == TIMEOUT) {
+        errno = EAGAIN;
+        return -1;
+    }
     struct sockaddr_nl *sender = msg->msg_name;
     *sender = (struct sockaddr_nl){ .nl_family = AF_NETLINK };
     msg->msg_namelen = sizeof(*sender);

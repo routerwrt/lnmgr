@@ -159,8 +159,11 @@ static int request(uint8_t cmd, uint16_t flags, uint32_t ifindex,
         },
         .ifindex = ifindex,
     };
-    if (send(nl_fd, &req, req.nlh.nlmsg_len, MSG_DONTWAIT) < 0)
+    ssize_t len = send(nl_fd, &req, req.nlh.nlmsg_len, MSG_DONTWAIT);
+    if (len < 0)
         return -errno;
+    if (len != (ssize_t)req.nlh.nlmsg_len)
+        return -EIO;
     *request_seq = seq;
     return 0;
 }

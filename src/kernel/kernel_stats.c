@@ -10,17 +10,9 @@
 #include <net/if.h>
 #include <linux/rtnetlink.h>
 #include "kernel_stats.h"
+#include "kernel_netlink.h"
 
-#define STATS_TIMEOUT_MS 1000
 #define STATS_RX_SIZE 32768
-
-static int64_t now_ms(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
-        return -1;
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 /* Attributes are only four-byte aligned: copy, never dereference a u64
  * pointer directly (important on 32-bit and strict-alignment targets). */
@@ -94,56 +86,26 @@ int kernel_stats_snapshot(const char *name, link_stats_fn fn, void *arg)
     int ret = -ENOMEM;
     if (!buf)
         goto out;
-    int64_t start = now_ms();
-    if (start < 0) {
-        ret = -errno;
+    int64_t deadline = kernel_nl_deadline();
+    if (deadline < 0) {
+        ret = (int)deadline;
         goto out;
     }
     struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
-    if (sendto(fd, &req, req.nh.nlmsg_len, 0,
-               (struct sockaddr *)&kernel, sizeof(kernel)) < 0) {
-        ret = -errno;
+    ssize_t sent = sendto(fd, &req, req.nh.nlmsg_len, MSG_DONTWAIT,
+                          (struct sockaddr *)&kernel, sizeof(kernel));
+    if (sent != (ssize_t)req.nh.nlmsg_len) {
+        ret = sent < 0 ? -errno : -EIO;
         goto out;
     }
 
     for (;;) {
-        int64_t now = now_ms();
-        if (now < 0) {
-            ret = -errno;
-            break;
-        }
-        int64_t remaining = start + STATS_TIMEOUT_MS - now;
-        if (remaining <= 0) {
-            ret = -ETIMEDOUT;
-            break;
-        }
-        struct pollfd pfd = { .fd = fd, .events = POLLIN };
-        int ready = poll(&pfd, 1, (int)remaining);
-        if (ready < 0 && errno == EINTR)
-            continue;
-        if (ready <= 0) {
-            ret = ready ? -errno : -ETIMEDOUT;
-            break;
-        }
-
-        struct sockaddr_nl sender = {0};
-        struct iovec iov = { .iov_base = buf, .iov_len = STATS_RX_SIZE };
-        struct msghdr msg = { .msg_name = &sender, .msg_namelen = sizeof(sender),
-                              .msg_iov = &iov, .msg_iovlen = 1 };
-        ssize_t len = recvmsg(fd, &msg, 0);
+        ssize_t len = kernel_nl_recv_until(fd, buf, STATS_RX_SIZE, deadline, NULL);
         if (len < 0) {
-            if (errno == EINTR || errno == EAGAIN)
-                continue;
-            ret = -errno;
+            ret = (int)len;
             break;
         }
         ret = -EPROTO;
-        if (!len || (msg.msg_flags & MSG_TRUNC))
-            break;
-        if (msg.msg_namelen < sizeof(sender) || sender.nl_family != AF_NETLINK ||
-            sender.nl_pid != 0)
-            continue;
-
         for (struct nlmsghdr *nh = buf; NLMSG_OK(nh, len);
              nh = NLMSG_NEXT(nh, len)) {
             if (nh->nlmsg_seq != req.nh.nlmsg_seq)
@@ -161,7 +123,7 @@ int kernel_stats_snapshot(const char *name, link_stats_fn fn, void *arg)
                 }
                 if (NLMSG_PAYLOAD(nh, 0) >= sizeof(result))
                     memcpy(&result, NLMSG_DATA(nh), sizeof(result));
-                ret = result <= 0 ? result : -EPROTO;
+                ret = result <= 0 && (size_t)len == NLMSG_ALIGN(nh->nlmsg_len) ? result : -EPROTO;
                 goto out;
             }
             if (nh->nlmsg_type == NLMSG_ERROR &&
@@ -176,6 +138,8 @@ int kernel_stats_snapshot(const char *name, link_stats_fn fn, void *arg)
                 ret = -EPROTO;
                 goto out;
             }
+            if (name && (size_t)len != NLMSG_ALIGN(nh->nlmsg_len))
+                goto out;
             ret = parse_link(nh, name, fn, arg);
             if (ret || name)
                 goto out;

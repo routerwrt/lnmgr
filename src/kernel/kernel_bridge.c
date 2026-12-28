@@ -131,49 +131,12 @@ static int bridge_matches(const char *br, bool vlan_filtering,
     if (br_ifindex < 0)
         return -ENOENT;
 
-    struct {
-        struct nlmsghdr nh;
-        struct ifinfomsg ifm;
-    } req = {0};
-
-    req.nh.nlmsg_len   = NLMSG_LENGTH(sizeof(struct ifinfomsg));
-    req.nh.nlmsg_type  = RTM_GETLINK;
-    req.nh.nlmsg_flags = NLM_F_REQUEST;
-    req.ifm.ifi_family = AF_UNSPEC;
-    req.ifm.ifi_index  = br_ifindex;
-
-    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
-    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
-    if (fd < 0)
-        return -errno;
-
-    if (sendto(fd, &req, req.nh.nlmsg_len, 0,
-               (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        int ret = -errno;
-        close(fd);
-        return ret;
-    }
-
-    char buf[4096];
-    ssize_t len = recv(fd, buf, sizeof(buf), 0);
-    int ret = len < 0 ? -errno : 0;
-    close(fd);
-
+    union { struct nlmsghdr align; char buf[4096]; } reply;
+    int ret = kernel_rtnl_getlink(br_ifindex, reply.buf, sizeof(reply.buf));
     if (ret)
         return ret;
 
-    struct nlmsghdr *nh = (struct nlmsghdr *)buf;
-    if (!NLMSG_OK(nh, len))
-        return -EPROTO;
-    if (nh->nlmsg_type == NLMSG_ERROR &&
-        nh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
-        const struct nlmsgerr *err = NLMSG_DATA(nh);
-        return err->error < 0 ? err->error : -EPROTO;
-    }
-    if (nh->nlmsg_type != RTM_NEWLINK ||
-        nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg)))
-        return -EPROTO;
-
+    struct nlmsghdr *nh = &reply.align;
     struct ifinfomsg *ifi = NLMSG_DATA(nh);
     int attrlen = IFLA_PAYLOAD(nh);
 

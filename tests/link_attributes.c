@@ -52,7 +52,7 @@ int __wrap_kernel_dummy_create(const char *name)
 }
 int __wrap_socket(int domain, int type, int protocol)
 {
-    assert(domain == AF_NETLINK && type == SOCK_RAW && protocol == NETLINK_ROUTE);
+    assert(domain == AF_NETLINK && type == (SOCK_RAW | SOCK_CLOEXEC) && protocol == NETLINK_ROUTE);
     return 12345;
 }
 int __wrap_close(int fd)
@@ -176,6 +176,17 @@ static struct node *node(struct graph *g)
     assert(n);
     return n;
 }
+ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags);
+ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags)
+{
+    assert(msg->msg_iovlen == 1);
+    struct sockaddr_nl *sender = msg->msg_name;
+    assert(msg->msg_namelen == sizeof(*sender));
+    *sender = (struct sockaddr_nl){ .nl_family = AF_NETLINK };
+    msg->msg_flags = 0;
+    return __wrap_recv(fd, msg->msg_iov->iov_base, msg->msg_iov->iov_len, flags);
+}
+
 int main(void)
 {
     struct graph *g = load_config(INTENT);

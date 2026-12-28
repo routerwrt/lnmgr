@@ -28,6 +28,7 @@
 #include "kernel/kernel_tuntap.h"
 #include "kernel/kernel_can.h"
 #include "kernel/kernel_virtual.h"
+#include "kernel/kernel_netlink.h"
 
 /* private netlink socket */
 static int nl_fd = -1;
@@ -41,7 +42,7 @@ static bool dump_link_activity;
 
 static int open_rtnetlink(void)
 {
-    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (fd < 0)
         return -1;
 
@@ -95,7 +96,14 @@ static int request_dump(unsigned int type, uint32_t seq)
         },
     };
     /* All family fields are zero (AF_UNSPEC). */
-    return send(nl_fd, &req, req.nh.nlmsg_len, 0) < 0 ? -1 : 0;
+    ssize_t len = send(nl_fd, &req, req.nh.nlmsg_len, MSG_DONTWAIT);
+    if (len < 0)
+        return -1;
+    if (len != (ssize_t)req.nh.nlmsg_len) {
+        errno = EIO;
+        return -1;
+    }
+    return 0;
 }
 
 int signal_ra_flag(const struct node *n, unsigned int flag)
@@ -604,23 +612,13 @@ int signal_netlink_fd(void)
 /* Read complete kernel datagrams. A truncated datagram is a lost
  * observation, just like ENOBUFS, and must trigger a resync.
  */
-static ssize_t receive(void *buf, size_t size)
+static ssize_t receive(void *buf, size_t size, uint32_t *groups)
 {
-    struct iovec iov = { .iov_base = buf, .iov_len = size };
-    struct sockaddr_nl sa = {0};
-    struct msghdr msg = {
-        .msg_name = &sa,
-        .msg_namelen = sizeof(sa),
-        .msg_iov = &iov,
-        .msg_iovlen = 1,
-    };
-    ssize_t len = recvmsg(nl_fd, &msg, 0);
-    if (len >= 0 && (msg.msg_flags & MSG_TRUNC)) {
-        errno = ENOBUFS;
+    ssize_t len = kernel_nl_recv(nl_fd, buf, size, groups);
+    if (len < 0) {
+        errno = len == -EMSGSIZE ? ENOBUFS : (int)-len;
         return -1;
     }
-    if (len >= 0 && sa.nl_pid != 0)
-        return 0;
     return len;
 }
 
@@ -629,29 +627,42 @@ static ssize_t receive(void *buf, size_t size)
 static int receive_dump(struct graph *g, unsigned int type)
 {
     uint32_t seq = ++dump_seq;
+    if (!seq)
+        seq = ++dump_seq;
+    int64_t deadline = kernel_nl_deadline();
+    if (deadline < 0) {
+        errno = (int)-deadline;
+        return -1;
+    }
     if (request_dump(type, seq) < 0)
         return -1;
 
+    unsigned int row_type = type == RTM_GETLINK ? RTM_NEWLINK :
+                            type == RTM_GETADDR ? RTM_NEWADDR : RTM_NEWROUTE;
     bool done = false, interrupted = false;
     int result = 0;
     while (!done) {
         union { struct nlmsghdr align; char bytes[8192]; } buf;
-        ssize_t len = receive(buf.bytes, sizeof(buf.bytes));
+        uint32_t groups;
+        ssize_t len = kernel_nl_recv_until(nl_fd, buf.bytes, sizeof(buf.bytes), deadline, &groups);
         if (len < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                struct pollfd pfd = { .fd = nl_fd, .events = POLLIN };
-                if (poll(&pfd, 1, -1) < 0)
-                    return -1;
-                continue;
-            }
+            errno = len == -EMSGSIZE ? ENOBUFS : (int)-len;
             return -1;
         }
 
         for (struct nlmsghdr *nh = (void *)buf.bytes;
              NLMSG_OK(nh, len); nh = NLMSG_NEXT(nh, len)) {
-            if (nh->nlmsg_seq == seq) {
+            if (!groups && nh->nlmsg_seq == seq) {
+                if (done) {
+                    errno = EPROTO;
+                    return -1;
+                }
                 interrupted |= !!(nh->nlmsg_flags & NLM_F_DUMP_INTR);
                 if (nh->nlmsg_type == NLMSG_DONE) {
+                    if (NLMSG_PAYLOAD(nh, 0) && NLMSG_PAYLOAD(nh, 0) < sizeof(int)) {
+                        errno = EPROTO;
+                        return -1;
+                    }
                     if (NLMSG_PAYLOAD(nh, 0) >= sizeof(int))
                         memcpy(&result, NLMSG_DATA(nh), sizeof(result));
                     done = true;
@@ -671,9 +682,13 @@ static int receive_dump(struct graph *g, unsigned int type)
                 errno = ENOBUFS;
                 return -1;
             }
-            if (nh->nlmsg_seq == seq && type == RTM_GETROUTE)
+            if (!groups && nh->nlmsg_seq == seq && nh->nlmsg_type != row_type) {
+                errno = EPROTO;
+                return -1;
+            }
+            if (!groups && nh->nlmsg_seq == seq && type == RTM_GETROUTE)
                 signal_route_apply(g, nh, true);
-            else if (nh->nlmsg_seq == seq || !(nh->nlmsg_flags & NLM_F_MULTI)) {
+            else if (groups || nh->nlmsg_seq == seq || !nh->nlmsg_seq) {
                 if (device_link_activity(nh))
                     dump_link_activity = true;
                 bool applied = signal_netlink_apply(g, nh);
@@ -692,7 +707,7 @@ static int receive_dump(struct graph *g, unsigned int type)
     }
 
     if (result || interrupted) {
-        errno = result < 0 ? -result : EINTR;
+        errno = result < 0 ? -result : result ? EPROTO : EINTR;
         return -1;
     }
     return 0;
@@ -700,33 +715,31 @@ static int receive_dump(struct graph *g, unsigned int type)
 
 static int sync_addresses(struct graph *g)
 {
-    do {
-        address_sync_needed = false;
+    address_sync_needed = false;
+    signal_address_dump_begin(g);
+    int ret = receive_dump(g, RTM_GETADDR);
+    if (ret < 0 && errno == EINTR) {
+        for (struct node *n = g->nodes; n; n = n->next)
+            n->address_epoch++;
         signal_address_dump_begin(g);
-        int ret = receive_dump(g, RTM_GETADDR);
-        if (ret < 0 && errno == EINTR) {
-            for (struct node *n = g->nodes; n; n = n->next)
-                n->address_epoch++;
-            signal_address_dump_begin(g);
-            ret = receive_dump(g, RTM_GETADDR);
+        ret = receive_dump(g, RTM_GETADDR);
+    }
+    if (!signal_address_dump_end(g, ret == 0) && ret == 0) {
+        errno = ENOMEM;
+        ret = -1;
+    }
+    if (ret < 0) {
+        if (errno == ENOBUFS || errno == EPROTO) {
+            signal_netlink_invalidate(g);
+            full_sync_needed = true;
         }
-        if (!signal_address_dump_end(g, ret == 0) && ret == 0) {
-            errno = ENOMEM;
-            ret = -1;
-        }
-        if (ret < 0) {
-            if (errno == ENOBUFS || errno == EPROTO) {
-                signal_netlink_invalidate(g);
-                full_sync_needed = true;
-            }
-            perror("RTM_GETADDR");
-            /* Retry on the next kernel activity, never on a timer. */
-            address_sync_needed = true;
-            return ret;
-        }
-        /* A link discovered during this dump may have appeared after its
-         * address records were traversed. Observe its initial state too. */
-    } while (address_sync_needed);
+        perror("RTM_GETADDR");
+        /* Retry on the next kernel activity, never on a timer. */
+        address_sync_needed = true;
+        return ret;
+    }
+    /* Recheck links discovered during this dump in sync_observations,
+     * under the same bounded pass count as route resynchronization. */
     return 0;
 }
 
@@ -761,20 +774,20 @@ static int sync_routes(struct graph *g)
  * so newly discovered devices receive both address and route baselines. */
 static int sync_observations(struct graph *g)
 {
-    unsigned int route_passes = 0;
+    unsigned int passes = 0;
     do {
+        if (passes++ == 3) {
+            if (address_sync_needed || g->address_incomplete)
+                signal_address_dump_end(g, false);
+            if (route_sync_needed || g->route_resync || g->route_incomplete)
+                signal_route_dump_end(g, false);
+            errno = EAGAIN;
+            return -1;
+        }
         if (address_sync_needed || g->address_incomplete)
             if (sync_addresses(g) < 0)
                 return -1;
         if (route_sync_needed || g->route_resync || g->route_incomplete) {
-            /* Bound work under continuous route churn. An uncertain view
-             * remains unknown and retries on subsequent kernel activity. */
-            if (route_passes++ == 3) {
-                signal_route_dump_end(g, false);
-                route_sync_needed = true;
-                errno = EAGAIN;
-                return -1;
-            }
             if (sync_routes(g) < 0)
                 return -1;
         }
@@ -844,9 +857,10 @@ bool signal_netlink_handle(struct graph *g, bool *link_activity)
     *link_activity = false;
     for (;;) {
         union { struct nlmsghdr align; char bytes[8192]; } buf;
-        ssize_t len = receive(buf.bytes, sizeof(buf.bytes));
+        uint32_t groups;
+        ssize_t len = receive(buf.bytes, sizeof(buf.bytes), &groups);
         if (len < 0) {
-            if (errno == ENOBUFS) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 *link_activity = true;
                 signal_netlink_invalidate(g);
                 signal_netlink_sync(g);
@@ -862,8 +876,8 @@ bool signal_netlink_handle(struct graph *g, bool *link_activity)
                 signal_netlink_sync(g);
                 return true;
             }
-            if (nh->nlmsg_flags & NLM_F_MULTI)
-                continue; /* stale dump after an earlier failed resync */
+            if (!groups && (nh->nlmsg_seq || (nh->nlmsg_flags & NLM_F_MULTI)))
+                continue; /* stale reply after an earlier failed resync */
             if (device_link_activity(nh))
                 *link_activity = true;
             changed |= signal_netlink_apply(g, nh);

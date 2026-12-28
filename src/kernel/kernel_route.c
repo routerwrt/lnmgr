@@ -8,6 +8,7 @@
 
 #include "kernel_route.h"
 #include "kernel_link.h"
+#include "kernel_netlink.h"
 
 int ip_route_format_json(const struct ip_route *route, char *buf, size_t len)
 {
@@ -115,7 +116,7 @@ static bool route_matches(const struct nlmsghdr *nh, unsigned int index,
  * read-only dump, not a subscription or persistent route cache. */
 static bool route_exists(unsigned int index, const struct ip_route *route)
 {
-    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     if (fd < 0)
         return false;
     struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
@@ -132,33 +133,27 @@ static bool route_exists(unsigned int index, const struct ip_route *route)
         .rtm = { .rtm_family = route->dst.family },
     };
     bool found = false, complete = false, success = false;
-    if (sendto(fd, &req, req.nh.nlmsg_len, 0,
-               (struct sockaddr *)&kernel, sizeof(kernel)) < 0)
+    int64_t deadline = kernel_nl_deadline();
+    if (deadline < 0 || sendto(fd, &req, req.nh.nlmsg_len, MSG_DONTWAIT,
+               (struct sockaddr *)&kernel, sizeof(kernel)) != (ssize_t)req.nh.nlmsg_len)
         goto out;
     while (!complete) {
         union { struct nlmsghdr align; char data[8192]; } reply;
-        struct sockaddr_nl sender = {0};
-        struct iovec iov = { .iov_base = reply.data, .iov_len = sizeof(reply.data) };
-        struct msghdr msg = { .msg_name = &sender, .msg_namelen = sizeof(sender),
-                              .msg_iov = &iov, .msg_iovlen = 1 };
-        ssize_t len;
-        do {
-            len = recvmsg(fd, &msg, 0);
-        } while (len < 0 && errno == EINTR);
-        if (len <= 0 || (msg.msg_flags & MSG_TRUNC))
+        ssize_t len = kernel_nl_recv_until(fd, reply.data, sizeof(reply.data), deadline, NULL);
+        if (len < 0)
             goto out;
-        if (sender.nl_pid)
-            continue;
         for (struct nlmsghdr *nh = (void *)reply.data;
              NLMSG_OK(nh, len); nh = NLMSG_NEXT(nh, len)) {
             if (nh->nlmsg_seq != req.nh.nlmsg_seq)
                 continue;
-            if (nh->nlmsg_flags & NLM_F_DUMP_INTR ||
+            if (complete || nh->nlmsg_flags & NLM_F_DUMP_INTR ||
                 nh->nlmsg_type == NLMSG_ERROR ||
                 nh->nlmsg_type == NLMSG_OVERRUN)
                 goto out;
             if (nh->nlmsg_type == NLMSG_DONE) {
                 int error = 0;
+                if (NLMSG_PAYLOAD(nh, 0) && NLMSG_PAYLOAD(nh, 0) < sizeof(error))
+                    goto out;
                 if (NLMSG_PAYLOAD(nh, 0) >= sizeof(error))
                     memcpy(&error, NLMSG_DATA(nh), sizeof(error));
                 if (error)

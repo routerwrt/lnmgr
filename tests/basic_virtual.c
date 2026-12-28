@@ -69,7 +69,7 @@ unsigned int __wrap_if_nametoindex(const char *id)
 }
 int __wrap_socket(int domain, int type, int protocol)
 {
-    assert(domain == AF_NETLINK && type == SOCK_RAW && protocol == NETLINK_ROUTE);
+    assert(domain == AF_NETLINK && type == (SOCK_RAW | SOCK_CLOEXEC) && protocol == NETLINK_ROUTE);
     return 12345;
 }
 int __wrap_close(int fd)
@@ -218,6 +218,17 @@ static struct graph *load_config(const char *nodes)
 #define DUMMY "{\"id\":\"dummy0\",\"type\":\"dummy\",\"enabled\":true,\"auto\":true}"
 #define VETH0 "{\"id\":\"veth0\",\"type\":\"veth\",\"peer\":\"veth1\",\"enabled\":true,\"auto\":true}"
 #define VETH1 "{\"id\":\"veth1\",\"type\":\"veth\",\"peer\":\"veth0\",\"enabled\":true,\"auto\":true}"
+
+ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags);
+ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags)
+{
+    assert(msg->msg_iovlen == 1);
+    struct sockaddr_nl *sender = msg->msg_name;
+    assert(msg->msg_namelen == sizeof(*sender));
+    *sender = (struct sockaddr_nl){ .nl_family = AF_NETLINK };
+    msg->msg_flags = 0;
+    return __wrap_recv(fd, msg->msg_iov->iov_base, msg->msg_iov->iov_len, flags);
+}
 
 int main(void)
 {

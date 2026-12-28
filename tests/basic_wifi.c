@@ -585,6 +585,15 @@ static void test_partial_link(void)
     puts("Partial wireless RTNL notifications preserve link snapshots: OK");
 }
 
+ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags);
+ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags)
+{
+    assert(msg->msg_iovlen == 1);
+    msg->msg_flags = 0;
+    return __wrap_recvfrom(fd, msg->msg_iov->iov_base, msg->msg_iov->iov_len,
+                           flags | MSG_TRUNC, msg->msg_name, &msg->msg_namelen);
+}
+
 int main(void)
 {
     assert(signal_nl80211_fd() == FD && joined && mlme_joined);

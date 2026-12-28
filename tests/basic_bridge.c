@@ -55,7 +55,7 @@ unsigned int __wrap_if_nametoindex(const char *id)
 
 int __wrap_socket(int domain, int type, int protocol)
 {
-    assert(domain == AF_NETLINK && type == SOCK_RAW &&
+    assert(domain == AF_NETLINK && type == (SOCK_RAW | SOCK_CLOEXEC) &&
            protocol == NETLINK_ROUTE);
     return 17;
 }
@@ -474,6 +474,17 @@ static void test_bridge_params(void)
     want_params = want_filtering = false;
     want_pvid = 0;
     puts("bridge and bridge-port parameters: OK");
+}
+
+ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags);
+ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags)
+{
+    assert(msg->msg_iovlen == 1);
+    struct sockaddr_nl *sender = msg->msg_name;
+    assert(msg->msg_namelen == sizeof(*sender));
+    *sender = (struct sockaddr_nl){ .nl_family = AF_NETLINK };
+    msg->msg_flags = 0;
+    return __wrap_recv(fd, msg->msg_iov->iov_base, msg->msg_iov->iov_len, flags);
 }
 
 int main(void)

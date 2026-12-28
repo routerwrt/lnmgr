@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include "signal_genl.h"
+#include "kernel/kernel_netlink.h"
 
 static uint32_t find_group(const struct nlattr *groups, const char *name)
 {
@@ -57,32 +58,36 @@ static int genl_resolve_family(int fd, const char *name, const char *group_name,
     };
 
     memcpy(req.name, name, strlen(name) + 1);
-    if (send(fd, &req, req.nlh.nlmsg_len, 0) < 0)
-        return -errno;
-
-    union { struct nlmsghdr align; char buf[8192]; } reply;
-    ssize_t len;
-    struct sockaddr_nl sender;
-    socklen_t slen = sizeof(sender);
-    do {
-        len = recvfrom(fd, reply.buf, sizeof(reply.buf), MSG_TRUNC,
-                       (struct sockaddr *)&sender, &slen);
-    } while (len < 0 && errno == EINTR);
+    int64_t deadline = kernel_nl_deadline();
+    if (deadline < 0)
+        return (int)deadline;
+    ssize_t len = send(fd, &req, req.nlh.nlmsg_len, MSG_DONTWAIT);
     if (len < 0)
         return -errno;
-    if (slen != sizeof(sender) || sender.nl_pid != 0)
-        return -EPROTO;
-    if ((size_t)len > sizeof(reply.buf))
-        return -EMSGSIZE;
+    if (len != (ssize_t)req.nlh.nlmsg_len)
+        return -EIO;
+
+    union { struct nlmsghdr align; char buf[8192]; } reply;
+    len = kernel_nl_recv_until(fd, reply.buf, sizeof(reply.buf), deadline, NULL);
+    if (len < 0)
+        return (int)len;
 
     for (struct nlmsghdr *nh = (void *)reply.buf; NLMSG_OK(nh, len);
          nh = NLMSG_NEXT(nh, len)) {
+        if (nh->nlmsg_seq == req.nlh.nlmsg_seq && nh->nlmsg_type == NLMSG_ERROR &&
+            nh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+            const struct nlmsgerr *err = NLMSG_DATA(nh);
+            return err->error < 0 ? err->error : -EPROTO;
+        }
         if (nh->nlmsg_type != GENL_ID_CTRL ||
             nh->nlmsg_seq != req.nlh.nlmsg_seq ||
             nh->nlmsg_len < NLMSG_LENGTH(GENL_HDRLEN))
             continue;
 
         struct genlmsghdr *genl = NLMSG_DATA(nh);
+        if (genl->cmd != CTRL_CMD_NEWFAMILY ||
+            (nh->nlmsg_flags & NLM_F_DUMP_INTR) || (size_t)len != NLMSG_ALIGN(nh->nlmsg_len))
+            return -EPROTO;
         uint16_t family = 0;
         int rem = nh->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN);
         for (struct nlattr *a = (void *)((char *)genl + GENL_HDRLEN);
@@ -98,7 +103,7 @@ static int genl_resolve_family(int fd, const char *name, const char *group_name,
                 break;
             }
         }
-        return family && *group ? family : -ENOENT;
+        return rem ? -EPROTO : family && *group ? family : -ENOENT;
     }
     return -ENOENT;
 }
@@ -112,9 +117,7 @@ int signal_genl_subscribe_extra(const char *family, const char *group,
     if (fd < 0)
         return -1;
     struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
-    struct timeval timeout = { .tv_sec = 1 };
-    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0)
         goto fail;
     uint32_t group_id = 0, extra_id = 0;
     int family_id = genl_resolve_family(fd, family, group, &group_id, extra, &extra_id);

@@ -9,6 +9,7 @@
 
 #include "kernel_batadv.h"
 #include "kernel_link.h"
+#include "kernel_netlink.h"
 #include "kernel_virtual.h"
 #include "signal/signal_genl.h"
 
@@ -106,35 +107,26 @@ static int exchange(int fd, struct genl_request *req, union genl_reply *reply,
                     uint32_t *seq)
 {
     req->nh.nlmsg_seq = ++*seq;
-    ssize_t n;
-    do {
-        n = send(fd, req, req->nh.nlmsg_len, 0);
-    } while (n < 0 && errno == EINTR);
+    int64_t deadline = kernel_nl_deadline();
+    if (deadline < 0)
+        return (int)deadline;
+    ssize_t n = send(fd, req, req->nh.nlmsg_len, MSG_DONTWAIT);
     if (n < 0)
         return -errno;
     if (n != (ssize_t)req->nh.nlmsg_len)
         return -EIO;
-
-    struct sockaddr_nl sender;
-    socklen_t slen;
-    do {
-        slen = sizeof(sender);
-        n = recvfrom(fd, reply->buf, sizeof(reply->buf), MSG_TRUNC,
-                     (struct sockaddr *)&sender, &slen);
-    } while (n < 0 && errno == EINTR);
+    n = kernel_nl_recv_until(fd, reply->buf, sizeof(reply->buf), deadline, NULL);
     if (n < 0)
-        return -errno;
-    if ((size_t)n > sizeof(reply->buf))
-        return -EMSGSIZE;
+        return (int)n;
     struct nlmsghdr *nh = &reply->nh;
-    if (slen != sizeof(sender) || sender.nl_family != AF_NETLINK ||
-        sender.nl_pid || !NLMSG_OK(nh, n) || nh->nlmsg_seq != *seq)
+    if (!NLMSG_OK(nh, n) || nh->nlmsg_seq != *seq ||
+        (size_t)n != NLMSG_ALIGN(nh->nlmsg_len) || (nh->nlmsg_flags & NLM_F_DUMP_INTR))
         return -EPROTO;
     if (nh->nlmsg_type == NLMSG_ERROR) {
         if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr)))
             return -EPROTO;
         const struct nlmsgerr *err = NLMSG_DATA(nh);
-        return err->error ? err->error :
+        return err->error < 0 ? err->error : err->error ? -EPROTO :
                (req->nh.nlmsg_flags & NLM_F_ACK) ? 0 : -EPROTO;
     }
     if ((req->nh.nlmsg_flags & NLM_F_ACK) || nh->nlmsg_type != req->nh.nlmsg_type ||
@@ -176,11 +168,8 @@ static int open_bat(struct bat_socket *s)
     if (s->fd < 0)
         return -errno;
     struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
-    struct timeval timeout = { .tv_sec = 1 };
     int ret;
-    if (bind(s->fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
-        setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-        setsockopt(s->fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
+    if (bind(s->fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
         ret = -errno;
         goto fail;
     }

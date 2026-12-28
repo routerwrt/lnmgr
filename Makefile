@@ -62,6 +62,7 @@ SRC = \
     src/signal/signal_ethtool.c \
     src/signal/signal_batadv.c \
     src/kernel/kernel_link.c \
+    src/kernel/kernel_netlink.c \
     src/kernel/kernel_stats.c \
     src/kernel/kernel_link_attrs.c \
     src/kernel/kernel_ethtool.c \
@@ -126,13 +127,13 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload build-test-basic-can build-test-stats build-test-basic-batadv
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload build-test-basic-can build-test-stats build-test-basic-batadv build-test-netlink-wait
 
 .PHONY: all clean test-protocol
 
 test-basic-bridge: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-bridge tests/basic_bridge.c $^ \
-	    -Wl,--wrap=if_nametoindex,--wrap=socket,--wrap=sendto,--wrap=recv,--wrap=close
+	    -Wl,--wrap=if_nametoindex,--wrap=socket,--wrap=sendto,--wrap=recvmsg,--wrap=close
 	./build-test-basic-bridge
 	rm -f build-test-basic-bridge
 
@@ -149,7 +150,7 @@ test-wait: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 
 test-basic-vlan: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-vlan tests/basic_vlan.c $^ \
-	    -Wl,--wrap=if_nametoindex,--wrap=socket,--wrap=sendto,--wrap=recv,--wrap=close
+	    -Wl,--wrap=if_nametoindex,--wrap=socket,--wrap=sendto,--wrap=recvmsg,--wrap=close
 	./build-test-basic-vlan
 	rm -f build-test-basic-vlan
 
@@ -157,7 +158,7 @@ test-basic-vlan: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 
 test-basic-wifi: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-wifi tests/basic_wifi.c $^ \
-	    -Wl,--wrap=socket,--wrap=bind,--wrap=setsockopt,--wrap=send,--wrap=recv,--wrap=recvfrom,--wrap=close \
+	    -Wl,--wrap=socket,--wrap=bind,--wrap=setsockopt,--wrap=send,--wrap=recvmsg,--wrap=recvfrom,--wrap=close \
 	    -Wl,--wrap=if_nametoindex,--wrap=if_indextoname,--wrap=kernel_link_exists \
 	    -Wl,--wrap=kernel_bridge_create,--wrap=kernel_bridge_add_port \
 	    -Wl,--wrap=kernel_link_set_updown,--wrap=kernel_bridge_vlan_add
@@ -178,7 +179,7 @@ test-basic-addresses: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 test-address-sync: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-address-sync tests/address_sync.c $^ \
 	    -Wl,--wrap=socket,--wrap=setsockopt,--wrap=bind,--wrap=send,--wrap=recvmsg \
-	    -Wl,--wrap=kernel_rtnl_getlink,--wrap=if_indextoname
+	    -Wl,--wrap=kernel_rtnl_getlink,--wrap=if_indextoname,--wrap=poll
 	./build-test-address-sync
 	rm -f build-test-address-sync
 
@@ -206,7 +207,7 @@ test-basic-routes: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 
 test-basic-virtual: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-virtual tests/basic_virtual.c $^ \
-	    -Wl,--wrap=if_nametoindex,--wrap=socket,--wrap=sendto,--wrap=recv,--wrap=close \
+	    -Wl,--wrap=if_nametoindex,--wrap=socket,--wrap=sendto,--wrap=recvmsg,--wrap=close \
 	    -Wl,--wrap=kernel_bridge_create,--wrap=kernel_bridge_add_port
 	./build-test-basic-virtual
 	rm -f build-test-basic-virtual
@@ -215,7 +216,7 @@ test-basic-virtual: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 
 test-link-attributes: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-link-attributes tests/link_attributes.c $^ \
-	    -Wl,--wrap=if_nametoindex,--wrap=socket,--wrap=sendto,--wrap=recv,--wrap=close \
+	    -Wl,--wrap=if_nametoindex,--wrap=socket,--wrap=sendto,--wrap=recvmsg,--wrap=close \
 	    -Wl,--wrap=kernel_dummy_create
 	./build-test-link-attributes
 	rm -f build-test-link-attributes
@@ -313,8 +314,16 @@ test-stats: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 test-basic-batadv: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-basic-batadv tests/basic_batadv.c $^ \
 	    -Wl,--wrap=if_nametoindex,--wrap=kernel_rtnl_ack,--wrap=kernel_rtnl_getlink,--wrap=kernel_link_set_updown \
-	    -Wl,--wrap=socket,--wrap=bind,--wrap=setsockopt,--wrap=close,--wrap=send,--wrap=recvfrom
+	    -Wl,--wrap=socket,--wrap=bind,--wrap=setsockopt,--wrap=close,--wrap=send,--wrap=recvmsg,--wrap=recvfrom
 	./build-test-basic-batadv
 	rm -f build-test-basic-batadv
 
 .PHONY: test-basic-batadv
+
+test-netlink-wait: src/kernel/kernel_link.daemon.o src/kernel/kernel_netlink.daemon.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-netlink-wait tests/netlink_wait.c $^ \
+	    -Wl,--wrap=socket,--wrap=sendto,--wrap=recvmsg,--wrap=poll,--wrap=close,--wrap=clock_gettime
+	./build-test-netlink-wait
+	rm -f build-test-netlink-wait
+
+.PHONY: test-netlink-wait

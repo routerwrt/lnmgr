@@ -147,7 +147,7 @@ int __wrap_kernel_rtnl_ack(struct nlmsghdr *nh)
 
 int __wrap_socket(int domain, int type, int protocol)
 {
-    assert(domain == AF_NETLINK && type == SOCK_RAW && protocol == NETLINK_ROUTE);
+    assert(domain == AF_NETLINK && type == (SOCK_RAW | SOCK_CLOEXEC) && protocol == NETLINK_ROUTE);
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, dump_pair) == 0);
     dump_sent = false;
     dumps++;
@@ -176,7 +176,7 @@ ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags)
     assert(fd == dump_pair[0] && dump_sent);
     dump_sent = false;
     close(dump_pair[1]);
-    memset(msg->msg_name, 0, sizeof(struct sockaddr_nl));
+    *(struct sockaddr_nl *)msg->msg_name = (struct sockaddr_nl){ .nl_family = AF_NETLINK };
     if (mismatch == DUMP_ERROR) {
         errno = EIO;
         return -1;
