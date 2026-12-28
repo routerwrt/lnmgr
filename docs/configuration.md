@@ -1,4 +1,4 @@
-# Configuration reference (v0.7)
+# Configuration reference (v1.0)
 
 The file format and socket protocol remain at **version 1** independently
 of the software release number. The daemon takes a configuration filename
@@ -37,8 +37,11 @@ Use plain JSON with unique keys, no comments or escaped strings. Use
 ordinary Linux interface names (at most 15 bytes), not descriptions or
 aliases. References must resolve to configured nodes (except peer names);
 startup files need not be in dependency order. Parent, master and requires
-cycles are rejected. Runtime ADD/REPLACE validates one complete object
-against the existing graph; for a new dependency add it first.
+cycles are rejected. Runtime ADD validates a single node or all nodes in
+a topology fragment against the resulting graph, including forward
+references. REPLACE validates one existing same-type node. For a graph
+replacement, use the optional top-level boolean `flush` in an ADD
+envelope (see below).
 
 The `requires` edges express readiness dependencies. Structural edges
 express kernel setup ordering, without automatically requiring lower-link
@@ -57,7 +60,7 @@ review them before starting the daemon.
 | `netdev` (alias `link`), `ppp` | Observe external devices; optionally apply supported attributes/addresses/routes without creating or raising the interface. | [external_netdevs.json](../examples/external_netdevs.json) |
 | `loopback`, `ethernet` | Existing devices; generic link attributes, static IP and routes. | [basic.json](../examples/basic.json) |
 | `wifi`, `dsa-port` | Existing interfaces; Wi-Fi AP bridge attachment, Ethernet-like DSA port attachment where supported (no standalone DSA-specific link-up action). No wireless or switch driver management. | [bridge_wifi.json](../examples/bridge_wifi.json) |
-| `bridge` | `bridge` object: VLAN filtering and bridge-local VLAN membership; members use master and optional bridge-port. | [bridge_vlan.json](../examples/bridge_vlan.json) |
+| `bridge` | `bridge` object: VLAN filtering, bridge-local VLANs, STP and multicast settings; members use master and optional bridge-port attributes. | [bridge_vlan.json](../examples/bridge_vlan.json) |
 | `vlan` | `parent`, `vid` (1–4094), native 802.1Q interface. | [basic_vlan.json](../examples/basic_vlan.json) |
 | `dummy`, `veth` | Standalone software interfaces and peer pairs. | [basic_virtual.json](../examples/basic_virtual.json) |
 | `bond` | `bond` object: mode, miimon, xmit_hash_policy, lacp_rate, min_links. Supports VLAN uppers and bridge membership. | [basic_bond.json](../examples/basic_bond.json), [bond_lacp.json](../examples/bond_lacp.json) |
@@ -278,9 +281,43 @@ A service may wait for presence, readiness, address or default route on
 this same node. No extra IPv6 device or separate DHCP graph node is needed.
 External PPP setup remains the responsibility of the PPP software.
 
-The same node fields are accepted by runtime ADD and REPLACE. DELETE
-removes intent only. SAVE produces a startup-compatible document and
-never imports discovered addresses, routes, master membership or flags.
+The same node fields are accepted by runtime ADD and REPLACE. ADD also
+accepts a versioned topology fragment, for example
+`lnmgr add -f examples/runtime_add_bridge.json`. A fragment with no
+`flush` field or `"flush": false` adds new IDs to existing intent;
+duplicate IDs are rejected.
+
+### Replace the entire graph
+
+A document intended for runtime graph replacement can use:
+
+```json
+{
+  "version": 1,
+  "flush": true,
+  "nodes": [
+    {"id": "lo", "type": "loopback", "enabled": true, "auto": false}
+  ]
+}
+```
+
+With `sudo lnmgr add -f FILE`, the daemon stages and validates all nodes
+against an empty graph. References must resolve within the replacement
+graph (except peer names). If validation or staging fails, the old graph
+is unchanged. An empty nodes array is allowed with flush true. Reusing an
+old ID starts a new graph lifecycle, not a same-node REPLACE.
+The startup parser also accepts the boolean directive; it has no effect
+when starting with an empty graph.
+
+Standalone `lnmgr flush` discards all nodes, and DELETE discards a single
+unreferenced node. Neither operation deletes, downs or detaches any kernel
+interface, nor removes its addresses, routes or VLAN memberships.
+A successful replacement may perform new one-shot activation actions
+after the graph swap. Kernel actions are not transactional.
+
+SAVE produces a startup-compatible version-1 document without a flush
+directive. It never imports discovered addresses, routes, master membership
+or flags. Runtime changes are not persisted automatically.
 See [runtime configuration](protocol.md#15-runtime-node-configuration).
 
 ## Validation and failures

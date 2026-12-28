@@ -113,6 +113,15 @@ also be observed present in the kernel. A manually configured interface
 can be `up` while `activated` is false. An activation error remains sticky.
 Neither manual admin changes nor master changes trigger activation.
 
+### Explicit graph changes
+
+Same-type REPLACE can reset activation for the selected node. DELETE and
+FLUSH discard old graph state without undoing kernel configuration. An ADD
+replacement envelope with flush true starts fresh lifecycles for all new
+nodes, including reused IDs. The new intent is validated before the old
+graph is discarded. Existing kernel interfaces are then observed and may
+be configured under the ordinary one-shot activation rules.
+
 ## State Transitions
 
 ### On device appearance

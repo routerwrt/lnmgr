@@ -104,7 +104,9 @@ remains available to STATUS, WATCH and WAIT regardless. For example:
 SAVE emits only names explicitly declared in configuration. Discovered
 link signals, AP-mode prerequisites and runtime custom signals do not
 become intent. REPLACE may add or remove a custom readiness requirement
-without losing its current observation.
+without losing its current observation. DELETE and FLUSH discard node
+observations, including custom values. A replacement graph with reused IDs
+starts new lifecycles; external producers must publish their signals again.
 
 ## Publishing a custom signal
 
@@ -141,7 +143,9 @@ the link manager.
 A monitor may observe reachability, VPN/session state or other application
 conditions, publish true or false on change, and withdraw its last
 observation with unset when it can no longer make that determination.
-The daemon does not send probes or select alternative routes. A configured
+The daemon does not send probes or select alternative routes. WATCH
+reports observed changes at batch boundaries, not an exhaustive history
+of all intermediate kernel or signal transitions. A configured
 custom requirement may affect readiness; activation is not retried just
 because an observed condition changes. See the [service examples](getting-started.md#6-coordinate-services-without-embedding-policy)
 and [wait conditions](protocol.md#9-blocking-readiness-checks).

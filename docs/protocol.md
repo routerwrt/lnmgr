@@ -17,8 +17,8 @@ It exposes **state**, **intent**, and **structure** — not policy.
 - Server: `lnmgrd`
 - Clients: CLI, UI, automation tools
 
-Socket filesystem permissions control connectivity. ADD, DELETE, REPLACE
-and SIGNAL additionally check Unix peer credentials (see section 15 and
+Socket filesystem permissions control connectivity. ADD, DELETE, REPLACE,
+FLUSH and SIGNAL additionally check Unix peer credentials (see section 15 and
 [security](security.md)).
 
 ---
@@ -46,7 +46,7 @@ HELLO
 Daemon:
 
 ```json
-{"type":"hello","version":1,"features":["status","stats","dump","save","subscribe","subscribe-node","wait","wait-timeout","add","delete","replace","signal"]}
+{"type":"hello","version":1,"features":["status","stats","dump","save","subscribe","subscribe-node","wait","wait-timeout","add","delete","replace","signal","flush"]}
 ```
 
 HELLO takes no argument and is optional at the wire level. The CLI
@@ -74,9 +74,10 @@ allows a response. The maximum runtime command length is 16384 bytes.
 | save | SAVE | Startup-compatible JSON intent |
 | watch [node] | SUBSCRIBE [node] | Initial snapshot, then events |
 | wait node [condition] [--timeout seconds] | WAIT node [condition] [--timeout seconds] | One success, timeout or error |
-| add JSON / add -f file | ADD JSON | Accepted node or topology fragment, or error |
+| add JSON / add -f file | ADD JSON | Accepted node, topology fragment or graph replacement, or error |
 | replace JSON | REPLACE JSON | Accepted intent or error |
 | delete node | DELETE node | Graph removal or error |
+| flush | FLUSH | Removal of all graph intent or error |
 | signal node name value | SIGNAL node name value | Observation update or error |
 | check file | (offline) | Local validation via lnmgrd --check |
 
@@ -134,7 +135,7 @@ on the CLI exit status.
 
 ## 8. Compatibility rules
 
-The protocol and configuration version remain 1 in v0.7.
+The protocol and configuration version remain 1 in v1.0.
 Clients should handle optional/new fields and unknown enum values.
 JSON field order is not a contract. No automatic kernel mutation
 is implied by a new observation.
@@ -346,6 +347,11 @@ a complete JSON frame; a WATCH ending at a frame boundary after at least
 one response retains its normal EOF behavior. Consumers should reconnect
 and obtain a fresh snapshot after a disconnect.
 
+Netlink notification handlers also limit each dispatch to 32 receive
+attempts per source. Observations and WAIT conditions are evaluated at
+batch boundaries; deadlines are not hard real-time guarantees during
+other synchronous work.
+
 These bounds reduce socket backpressure risks, but do not guarantee
 protection against local denial of service. Restrict access to trusted
 clients.
@@ -456,15 +462,16 @@ externally assigned addresses.
 ## 15. Runtime node configuration
 
 Add a complete node object or a versioned topology fragment using the
-same node fields as startup configuration, or delete an existing node by ID:
+same node fields as startup configuration, or remove graph intent:
 
 ```sh
 lnmgr add '{"id":"wan.35","type":"vlan","parent":"wan","vid":35,"auto":true,"enabled":true}'
 lnmgr add -f examples/runtime_add_bridge.json
 lnmgr delete wan.35
+lnmgr flush
 ```
 
-Wire requests are `ADD <JSON object>` and `DELETE <id>`. Commands are
+Wire requests are `ADD <JSON object>`, `DELETE <id>` and `FLUSH`. Commands are
 newline-terminated, with a maximum line length of 16384 bytes. The CLI
 also accepts pretty-printed JSON as a single shell argument or reads it
 from a file with `add -f FILE`, converting line breaks outside strings
@@ -475,14 +482,15 @@ escapes in strings (the shared parser copies
 strings verbatim). New IDs and signal names must be nonempty,
 whitespace-free printable ASCII and at most 63 bytes.
 
-ADD accepts either a single node or a version 1 object with a nonempty
-`nodes` array. Forward references within the fragment and dependencies
-on already configured nodes are allowed. Existing IDs, duplicates within
-the fragment, cycles, unknown structural dependencies and invalid
-topology are rejected. Only `version` and `nodes` are permitted in the
-fragment envelope; ADD never flushes or replaces existing intent.
+ADD accepts either a single node or a version 1 envelope containing
+`version`, `nodes` and optionally a boolean `flush`. With flush omitted
+or false, the nodes array must be nonempty. Forward references within
+the fragment and dependencies on already configured nodes are allowed.
+Existing IDs, duplicates within the fragment, cycles, unknown structural
+dependencies and invalid topology are rejected.
 
-All new nodes are staged and validated together against the live graph.
+For additive ADD, all new nodes are staged and validated together against
+the resulting graph.
 On failure no new node is installed, no reverse edge is changed and no
 kernel operation is attempted. On acceptance the daemon commits all new
 nodes, takes a fresh kernel observation snapshot and evaluates the normal
@@ -506,7 +514,7 @@ Success is exactly:
 ```
 
 An ADD acknowledgement means accepted intent, not successful activation.
-Use WAIT activated or STATUS for the outcome. Both CLI commands return
+Use WAIT activated or STATUS for the outcome. All three mutation commands return
 nonzero for an error or missing complete acknowledgement.
 
 WATCH reports an added node using the ordinary full node event with
@@ -516,13 +524,48 @@ These graph membership events are distinct from kernel presence changes.
 A subsequent add of the same ID starts fresh observations.
 
 Only clients whose Unix peer UID matches the daemon's effective UID
-(usually root) can ADD, DELETE, REPLACE or publish SIGNAL. An invalid startup
-graph does not accept runtime node edits. STATUS, DUMP, SAVE, SUBSCRIBE and
-WAIT remain readable by other users.
+(usually root) can ADD, DELETE, REPLACE, FLUSH or publish SIGNAL. An invalid startup
+graph does not accept runtime node edits. STATUS, STATS, DUMP, SAVE,
+SUBSCRIBE and WAIT remain readable by other users.
 
-Changes are in-memory only, with no automatic file writes. SAVE exports
-the current intent; to persist changes, explicitly save it to the startup
-configuration file. Multi-node transactions are not yet implemented.
+### FLUSH and validated replacement
+
+`FLUSH` takes no arguments and removes all graph nodes, features,
+observations, custom signals and activation latches. It does not
+perform kernel teardown. STATUS returns an empty nodes array and SAVE
+returns `{"version":1,"nodes":[]}`. Success:
+
+```json
+{ "type": "flush", "result": "ok" }
+```
+
+ADD may instead carry a replacement document:
+
+```json
+{"version":1,"flush":true,"nodes":[{"id":"lo","type":"loopback","enabled":true,"auto":false}]}
+```
+
+This stages and validates the complete new graph against an empty graph,
+not against existing intent. It allows an empty nodes array and reuse of
+old IDs. A validation or staging failure leaves the live graph unchanged.
+Once accepted, it discards old intent, installs the new graph, refreshes
+observations and evaluates activation as for normal ADD. Its response is
+the normal ADD acknowledgement. No kernel changes are made by the flush
+itself; new activation can change kernel configuration and may fail.
+There is no kernel rollback.
+
+Both forms end old node lifecycles. Pending WAITs on removed IDs receive
+`"unknown node"`; those on IDs retained in the replacement receive
+`"graph flushed"`. Already-expired wait deadlines take precedence.
+WATCH emits deletion events for its old tracked nodes and ADD emits new
+node events, even for reused IDs. A selective subscription remains
+filtered by name. Runtime-only signals and change baselines are not
+carried into replacement nodes.
+
+FLUSH requires the same peer UID authorization as ADD. Changes are
+in-memory only, with no automatic file writes. SAVE exports the current
+intent without a flush directive; to persist changes, validate and
+explicitly install the exported configuration as the startup file.
 
 
 ---

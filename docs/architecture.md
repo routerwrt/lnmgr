@@ -44,8 +44,8 @@ Signals **never** cause deactivation.
 - Activation does not require carrier; device-specific prerequisites (such as AP mode) still apply
 - Loss of signals does **not** trigger deactivation
 
-Graph DELETE, disabling a node and passive REPLACE do not deactivate an
-interface. Pure observation does not administratively change it.
+Graph DELETE, FLUSH, disabling a node and passive REPLACE do not
+deactivate an interface. Pure observation does not administratively change it.
 
 ## Signals
 
@@ -61,11 +61,54 @@ the initial activation attempt of a dependent node.
 
 ## Netlink handling
 
-- Netlink dumps are treated as streams, not snapshots
-- After an initial dump, the graph is re-evaluated once to converge
-- Runtime events trigger re-evaluation
-- Events report effective state, signals, activation, presence, topology and attributes
-- Event-driven targeted reads and resynchronization handle attributes and lost observations; no periodic polling is needed
+- Request/response paths validate kernel sender, message framing and
+  request sequence. A shared receive helper uses a one-second absolute
+  monotonic deadline for a request, including multipart replies and
+  interrupted receives. Waiting for socket readability is not periodic
+  polling of device state.
+- Complete dumps establish observation baselines; interrupted, truncated
+  or lost observations are invalidated rather than interpreted as empty
+  state. Resynchronization on kernel activity is bounded (up to three
+  snapshot passes per observation cycle for RTNL).
+- Partial RTNL notifications preserve unrelated known link attributes;
+  missing observations do not manufacture false values.
+- Each asynchronous RTNL, nl80211, ethtool or BATMAN-adv receive handler
+  processes at most 32 receive attempts per dispatch, including retries.
+  Whole datagrams are processed, not split at the batch boundary.
+  Level-triggered epoll reports unread messages again, allowing pending
+  control work, deadlines and shutdown to make progress between batches.
+- Runtime events trigger evaluation and notifications reporting effective
+  state, not a replay of every intermediate event. There are no periodic
+  device queries. Silent changes can remain unobserved until a relevant
+  kernel event or resync.
+
+These limits bound individual receive waits and event draining, not the
+total latency of every graph evaluation or multi-operation activation.
+
+## Graph and daemon robustness
+
+Startup and runtime ADD/REPLACE share the parser and dependency validator.
+New nodes are staged, checked for duplicate IDs, missing dependencies and
+cycles, and installed only after successful validation. Structural
+dependencies and explicit readiness requirements retain distinct roles.
+FLUSH discards graph ownership and runtime observations only. ADD with
+flush validates against a separate, empty graph before committing a new
+graph. Kernel operations occur afterwards, without rollback.
+
+Allocation failures are checked through graph construction, observer
+storage and control serialization. Incomplete observations are invalidated;
+failed staging is cleaned up rather than installed. Errors are propagated
+rather than treated as successful actions. Memory consumption still depends
+on actual configured topology, address/route sets and subscriber snapshots.
+
+The daemon uses nonblocking control I/O, epoll with close-on-exec,
+a signal pipe for shutdown, finite command/reply budgets and independent
+monotonic WAIT deadlines. Slow subscribers are disconnected; ordinary
+reply buffering is allocated on demand and bounded. Mandatory socket
+failure exits for supervisor recovery; optional observation sources can
+become unavailable without taking down the service. An exclusive flock
+protects the control socket lifecycle. See [protocol limits](protocol.md#12-listener-budget),
+[security](security.md) and [kernel requirements](kernel-requirements.md).
 
 ## Layering
 

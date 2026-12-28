@@ -19,7 +19,9 @@ Cross-compilation is supported through the normal Makefile variables:
 `CC`, `CFLAGS`, `CPPFLAGS` and `LDFLAGS`. Use headers from the target
 toolchain. The build is based on Linux APIs, not a macOS or BSD networking API.
 Different kernels and drivers support different device kinds and options;
-passing an offline check does not establish runtime support.
+passing an offline check does not establish runtime support. See
+[kernel requirements](kernel-requirements.md) for the baseline kernel
+options, optional device families and embedded deployment guidance.
 
 ## 2. First configuration
 
@@ -80,8 +82,7 @@ STATS reads fresh interface counters only when requested. It is not a
 periodic monitoring loop, and does not change STATUS, WATCH or configuration.
 
 WATCH sends an initial snapshot, then changes as newline-delimited JSON.
-The daemon requires Linux epoll support (CONFIG_EPOLL=y). A slow WATCH
-consumer may be disconnected; reconnect for a fresh snapshot.
+A slow WATCH consumer may be disconnected; reconnect for a fresh snapshot.
 In another terminal, with iproute2 available for independent testing:
 
 ```sh
@@ -114,7 +115,16 @@ and validate it with `lnmgr check /etc/lnmgr.json` before starting the service.
 
 Run only one daemon for the intended network namespace and control socket.
 The socket path is fixed at `/run/lnmgr.sock`; ensure /run exists and is writable
-by the daemon. Do not start a second daemon against a running instance.
+by the daemon. The persistent `/run/lnmgr.sock.lock` file is locked with
+flock for the daemon lifetime. Do not remove it to restart the daemon;
+the kernel releases the lock on exit. A second instance reports that
+another instance is already running. A different live socket or conflicting
+file at the path is reported separately. Stop the existing service or
+resolve the pathname conflict, rather than deleting a live endpoint.
+
+For namespace-isolated instances, also isolate the runtime directory:
+separate network namespaces that share /run must not share the control
+socket and lock. See [kernel requirements](kernel-requirements.md).
 
 ## 4. Start at boot
 
@@ -211,10 +221,28 @@ records the boolean observation. See [signals](signals.md).
 
 ## 7. Make and persist runtime changes
 
-Use ADD for a new ID; REPLACE for a complete same-type node; DELETE for
-graph removal. Commands acknowledge accepted intent, not successful
+Use ADD for a new ID or topology fragment; REPLACE for a complete
+same-type node; DELETE for graph removal. FLUSH removes all graph intent. Commands acknowledge accepted intent, not successful
 kernel actions. Inspect status or wait for activated before relying on
 an active change. No command automatically rewrites the startup file.
+
+For a new topology fragment, use the daemon's runtime validation:
+
+```sh
+sudo lnmgr add -f examples/runtime_add_bridge.json
+lnmgr wait lmaddbr.100 activated --timeout 10
+```
+
+Run examples only in a test environment, without conflicting names.
+To replace all intent, use a version-1 document with
+`"flush": true` and the desired nodes, and submit it with `add -f FILE`.
+The replacement is validated before the old graph is discarded.
+Alternatively, `sudo lnmgr flush` simply empties the graph.
+Both operations leave pre-existing kernel configuration intact during
+flush; a replacement can subsequently configure its new nodes.
+They are not interface shutdown or cleanup commands. Save a backup first
+if you need the previous intent, and explicitly clean up obsolete
+interfaces with the appropriate external tools when safe.
 
 Export into a separate file first (run the following as a user with
 permission to write the destination):
@@ -245,3 +273,20 @@ once. Other subscribers and waiters remain independent.
 
 For all wait conditions, listener limits, JSON protocol and mutation
 semantics see [the protocol reference](protocol.md).
+
+## 8. Regression tests
+
+The source includes standalone tests for graph/configuration, feature
+parsing and observations, protocol framing, socket ownership, Netlink
+deadlines and event batches. For example:
+
+```sh
+make test-check test-wait test-netlink-wait test-netlink-batch
+make test-control-socket test-daemon-lifecycle
+```
+
+`make test-protocol` is an integration test against a running daemon
+at /run/lnmgr.sock; it is not a standalone offline test. Run live
+device tests only in a disposable environment. Missing target kernel
+features or driver capabilities can prevent a valid topology from
+activating.
