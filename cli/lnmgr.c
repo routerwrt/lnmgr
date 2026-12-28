@@ -16,7 +16,7 @@
 
 static int connect_socket(void)
 {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return -1;
 
@@ -26,7 +26,9 @@ static int connect_socket(void)
     strncpy(addr.sun_path, LNMGR_SOCKET_PATH, sizeof(addr.sun_path) - 1);
 
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        int error = errno;
         close(fd);
+        errno = error;
         return -1;
     }
 
@@ -39,8 +41,11 @@ static int write_all(int fd, const char *buf, size_t len)
         ssize_t n = send(fd, buf, len, MSG_NOSIGNAL);
         if (n < 0 && errno == EINTR)
             continue;
-        if (n <= 0)
+        if (n <= 0) {
+            if (!n)
+                errno = EIO;
             return -1;
+        }
         buf += n;
         len -= n;
     }

@@ -127,7 +127,7 @@ test-protocol:
 	@tests/protocol_golden.sh
 
 clean:
-	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload build-test-basic-can build-test-stats build-test-basic-batadv build-test-netlink-wait
+	rm -f $(DAEMON_OBJ) $(CLI_OBJ) lnmgr lnmgrd build-test-basic-bridge build-test-wait build-test-wait-cli build-test-basic-vlan build-test-basic-wifi build-test-basic-addresses build-test-address-sync build-test-check build-test-basic-routes build-test-basic-virtual build-test-link-attributes build-test-basic-bond build-test-basic-macipvlan build-test-basic-vrf build-test-basic-tunnels build-test-basic-tuntap build-test-basic-vpn build-test-offload build-test-basic-can build-test-stats build-test-basic-batadv build-test-netlink-wait build-test-daemon-lifecycle build-test-control-socket
 
 .PHONY: all clean test-protocol
 
@@ -327,3 +327,21 @@ test-netlink-wait: src/kernel/kernel_link.daemon.o src/kernel/kernel_netlink.dae
 	rm -f build-test-netlink-wait
 
 .PHONY: test-netlink-wait
+
+test-daemon-lifecycle: $(DAEMON_OBJ)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-daemon-lifecycle tests/daemon_lifecycle.c $^ \
+	    -Wl,--wrap=socket_listen,--wrap=socket_close,--wrap=signal_netlink_fd,--wrap=signal_netlink_sync \
+	    -Wl,--wrap=signal_netlink_close,--wrap=signal_nl80211_fd,--wrap=signal_ethtool_fd \
+	    -Wl,--wrap=epoll_create1,--wrap=accept4
+	python3 tests/daemon_lifecycle.py
+	rm -f build-test-daemon-lifecycle
+
+.PHONY: test-daemon-lifecycle
+
+test-control-socket: $(filter-out src/lnmgrd.daemon.o,$(DAEMON_OBJ))
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o build-test-control-socket tests/control_socket.c $^ \
+	    -Wl,--wrap=socket,--wrap=bind,--wrap=connect,--wrap=listen
+	./build-test-control-socket
+	rm -f build-test-control-socket
+
+.PHONY: test-control-socket

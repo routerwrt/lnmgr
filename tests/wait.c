@@ -3918,6 +3918,52 @@ static void test_control_stream(void)
     close(slow);
     dispatch_client(g);
 
+    /* An epoll batch may spend time in kernel operations before dispatch.
+     * An already-expired complete command must not mutate intent. */
+    fake_ms = 10000;
+    fast = pending_pair(0);
+    const char *expired = "SIGNAL wan expired true\n";
+    assert(write(fast, expired, strlen(expired)) == (ssize_t)strlen(expired));
+    fake_ms += SOCKET_COMMAND_TIMEOUT_MS;
+    dispatch_client(g);
+    char byte;
+    ssize_t closed = recv(fast, &byte, 1, 0);
+    assert(closed == 0 || (closed < 0 && errno == ECONNRESET));
+    close(fast);
+    for (struct signal *sig = wan->signals; sig; sig = sig->next)
+        assert(strcmp(sig->name, "expired"));
+    fake_ms = -1;
+
+    /* Immediate WAIT replies must use the existing bounded response
+     * queue too, even if a pipelining client has filled its receive buffer. */
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    int sndbuf = 4096;
+    assert(setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) == 0);
+    char filler[1024] = {0};
+    size_t filled = 0;
+    for (;;) {
+        ssize_t n = send(pair[1], filler, sizeof(filler), MSG_DONTWAIT);
+        if (n < 0) {
+            assert(errno == EAGAIN || errno == EWOULDBLOCK);
+            break;
+        }
+        assert(n > 0);
+        filled += (size_t)n;
+    }
+    socket_client_open(pair[1]);
+    const char *immediate = "WAIT wan never --timeout 0\n";
+    assert(write(pair[0], immediate, strlen(immediate)) == (ssize_t)strlen(immediate));
+    dispatch_client(g);
+    while (filled) {
+        size_t count = filled < sizeof(filler) ? filled : sizeof(filler);
+        ssize_t n = read(pair[0], filler, count);
+        assert(n > 0);
+        filled -= (size_t)n;
+    }
+    dispatch_client(g);
+    expect(pair[0], LNMGR_WAIT_TIMEOUT);
+
     /* WATCH still disconnects rather than retaining an event backlog. */
     slow = pending_pair(32768);
     assert(write(slow, "SUBSCRIBE wan\n", 14) == 14);

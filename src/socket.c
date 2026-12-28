@@ -9,6 +9,7 @@
 #include <sys/epoll.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <fcntl.h>
 #include <time.h>
 #include <limits.h>
@@ -124,6 +125,19 @@ static unsigned int listener_count;
 static unsigned int listener_limit = SOCKET_DEFAULT_MAX_LISTENERS;
 static int listener_epfd = -1;
 
+/* Keep the lock file in place: unlinking a locked inode lets another
+ * daemon lock a newly created inode at the same path. */
+static int control_lock = -1, control_fd = -1;
+static struct stat control_inode;
+
+static bool same_inode(const char *path, const struct stat *expected)
+{
+    struct stat current;
+    return lstat(path, &current) == 0 &&
+           current.st_dev == expected->st_dev &&
+           current.st_ino == expected->st_ino && S_ISSOCK(current.st_mode);
+}
+
 void socket_listener_init(int epfd, unsigned int max_listeners)
 {
     listener_epfd = epfd;
@@ -237,9 +251,15 @@ static int64_t monotonic_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static bool write_all(int fd, const char *buf, size_t len);
+
 static bool wait_reply_frame(int fd, const char *reply)
 {
     size_t len = strlen(reply);
+    /* A synchronous WAIT/error reply is an ordinary pending response.
+     * Deferred WAIT completions remain best effort (no new queue). */
+    if (reply_client && reply_client->listener.fd == fd)
+        return write_all(fd, reply, len);
     return send(fd, reply, len, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)len;
 }
 
@@ -1813,29 +1833,93 @@ fail:
 
 int socket_listen(const char *path)
 {
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0)
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    size_t len = strlen(path);
+    if (!len || len >= sizeof(addr.sun_path)) {
+        errno = len ? ENAMETOOLONG : EINVAL;
         return -1;
-
-    struct sockaddr_un addr = {0};
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
-
-    unlink(path);
-
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+    }
+    if (control_lock >= 0) {
+        errno = EALREADY;
+        return -1;
+    }
+    memcpy(addr.sun_path, path, len + 1);
+    char lockpath[sizeof(addr.sun_path) + sizeof(".lock")];
+    snprintf(lockpath, sizeof(lockpath), "%s.lock", path);
+    int lock = open(lockpath, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
+                    O_NONBLOCK, 0600);
+    if (lock < 0)
+        return -1;
+    int fd = -1;
+    bool bound = false;
+    struct stat st;
+    if (fstat(lock, &st) < 0)
         goto fail;
-
-    chmod(path, 0666);
-
-    if (listen(fd, 5) < 0)
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1) {
+        errno = EACCES;
         goto fail;
+    }
+    if (flock(lock, LOCK_EX | LOCK_NB) < 0) {
+        /* Distinguish our ownership lock from a pathname conflict. */
+        if (errno == EWOULDBLOCK)
+            errno = EALREADY;
+        goto fail;
+    }
 
+    /* Only remove a demonstrably stale socket. Never remove a regular
+     * file/symlink, or steal a live endpoint from an older daemon. */
+    if (lstat(path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) {
+            errno = EEXIST;
+            goto fail;
+        }
+        int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (probe < 0)
+            goto fail;
+        int ret = connect(probe, (struct sockaddr *)&addr, sizeof(addr));
+        int error = errno;
+        close(probe);
+        if (ret == 0 || error != ECONNREFUSED) {
+            errno = ret == 0 || error == EAGAIN || error == EINPROGRESS ?
+                    EADDRINUSE : error;
+            goto fail;
+        }
+        if (!same_inode(path, &st)) {
+            errno = EADDRINUSE;
+            goto fail;
+        }
+        if (unlink(path) < 0)
+            goto fail;
+    } else if (errno != ENOENT) {
+        goto fail;
+    }
+
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+        goto fail;
+    if (lstat(path, &control_inode) < 0)
+        goto fail;
+    if (!S_ISSOCK(control_inode.st_mode) || control_inode.st_uid != geteuid()) {
+        errno = EACCES;
+        goto fail;
+    }
+    bound = true;
+    if (chmod(path, 0666) < 0 || listen(fd, 5) < 0)
+        goto fail;
+    control_lock = lock;
+    control_fd = fd;
     return fd;
 
-fail:
-    close(fd);
-    return -1;
+fail: {
+        int error = errno;
+        if (bound && same_inode(path, &control_inode))
+            unlink(path);
+        if (fd >= 0)
+            close(fd);
+        close(lock);
+        errno = error;
+        return -1;
+    }
 }
 
 /* Peek up to the newline so a coalesced next request remains in the
@@ -2398,7 +2482,10 @@ int socket_client_event(void *ptr, struct graph *g, uint32_t events)
 {
     struct pending_client *c = ptr;
     int fd = c->listener.fd;
-    if (events & (EPOLLERR | EPOLLHUP)) {
+    /* Kernel work earlier in this batch may have consumed the remaining
+     * command budget. Do not execute an already expired mutation. */
+    int64_t now = monotonic_ms();
+    if (now < 0 || now >= c->deadline || (events & (EPOLLERR | EPOLLHUP))) {
         client_free(c, true);
         return SOCKET_CLOSE;
     }
@@ -2436,8 +2523,8 @@ int socket_client_event(void *ptr, struct graph *g, uint32_t events)
         client_free(c, true);
         return SOCKET_CLOSE;
     }
-    /* A WATCH snapshot and subsequent events never queue. WAIT replies
-     * are already atomic best-effort sends; only other replies use EPOLLOUT. */
+    /* A WATCH snapshot and subsequent events never queue. Deferred WAIT
+     * completions are best effort; immediate replies may use EPOLLOUT. */
     if (strncmp(c->line, "SUBSCRIBE", 9))
         reply_client = c;
     int result = handle_command(fd, g, c->line);
@@ -2448,7 +2535,7 @@ int socket_client_event(void *ptr, struct graph *g, uint32_t events)
         return result;
     }
 
-    int64_t now = monotonic_ms();
+    now = monotonic_ms();
     c->deadline = now + SOCKET_COMMAND_TIMEOUT_MS;
     if (now >= 0 && !c->output_failed && result != SOCKET_ERROR &&
         (result == SOCKET_CONTINUE || c->out_len)) {
@@ -2489,8 +2576,17 @@ void socket_close(int fd, const char *path)
         socket_listener_reap(waiters);
     while (subscribers)
         socket_listener_reap(subscribers);
-    if (fd >= 0)
+    if (fd >= 0 && fd == control_fd) {
+        /* Do not unlink a replacement endpoint installed by another owner. */
+        if (path && same_inode(path, &control_inode))
+            unlink(path);
         close(fd);
-    if (path)
-        unlink(path);
+        control_fd = -1;
+        close(control_lock);
+        control_lock = -1;
+    } else if (fd >= 0) {
+        close(fd);
+    }
+    if (fd >= 0)
+        listener_epfd = -1;
 }

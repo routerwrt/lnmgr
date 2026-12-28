@@ -33,7 +33,6 @@
 /* libc */
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdio.h>
 #include <signal.h>
 #include <unistd.h>
 #include <errno.h>
@@ -64,55 +63,44 @@
 #define LNMGR_SOCKET_PATH "/run/lnmgr.sock"
 
 static int sigpipe[2] = { -1, -1 };
-/*
- * Minimal lnmgr v0
- *
- * - static intent
- * - no config
- * - no hotplug
- * - no signals
- * - no sockets
- */
-
-int signals_handle_netlink(struct graph *g, int nl_fd);
-
+static volatile sig_atomic_t signal_write_fd = -1;
 static volatile sig_atomic_t running = 1;
 
 static void on_sigint(int signo)
 {
     (void)signo;
+    int saved_errno = errno;
     running = false;
-
-    if (sigpipe[1] >= 0) {
-        /* wake epoll_wait */
-        ssize_t r = write(sigpipe[1], "x", 1);
+    if (signal_write_fd >= 0) {
+        /* Nonblocking: EAGAIN means the pipe is already readable. */
+        ssize_t r = write(signal_write_fd, "x", 1);
         (void)r;
     }
+    errno = saved_errno;
 }
 
-static void setup_signals(void)
+static int setup_signals(void)
 {
-    if (pipe(sigpipe) < 0) {
-        perror("pipe");
-        exit(1);
-    }
+    if (pipe2(sigpipe, O_NONBLOCK | O_CLOEXEC) < 0)
+        return -1;
+    signal_write_fd = sigpipe[1];
 
-    if (fcntl(sigpipe[0], F_SETFL, O_NONBLOCK) < 0)
-        perror("fcntl(sigpipe[0])");
-
-    if (fcntl(sigpipe[1], F_SETFL, O_NONBLOCK) < 0)
-        perror("fcntl(sigpipe[1])");
-
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_sigint;
+    struct sigaction sa = { .sa_handler = on_sigint };
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;   /* NO SA_RESTART */
+    if (sigaction(SIGINT, &sa, NULL) < 0 ||
+        sigaction(SIGTERM, &sa, NULL) < 0)
+        return -1;
 
-    sigaction(SIGINT,  &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
+    sa.sa_handler = SIG_IGN;
+    return sigaction(SIGPIPE, &sa, NULL);
+}
 
-    signal(SIGPIPE, SIG_IGN);
+static void close_signals(void)
+{
+    signal_write_fd = -1;
+    for (unsigned int i = 0; i < 2; i++)
+        if (sigpipe[i] >= 0)
+            close(sigpipe[i]);
 }
 
 /* Keep the small-router default; larger systems can opt in at startup. */
@@ -195,7 +183,14 @@ int main(int argc, char **argv)
         graph_destroy(g);
         return 1;
     }
-    setup_signals();
+    int ctl_fd = -1, nl_fd = -1, wifi_fd = -1, ethtool_fd = -1;
+    int batadv_fd = -1, epfd = -1;
+    int exit_status = 1;
+
+    if (setup_signals() < 0) {
+        perror("signal initialization");
+        goto cleanup;
+    }
 
     if (!config_valid) {
         fprintf(stderr, "invalid configuration\n");
@@ -212,36 +207,49 @@ int main(int argc, char **argv)
 
     /* ---------- control + signal init ---------- */
 
-    int ctl_fd  = socket_listen(LNMGR_SOCKET_PATH);
-    int nl_fd   = signal_netlink_fd();
-    int wifi_fd = signal_nl80211_fd();
-    int ethtool_fd = signal_ethtool_fd();
-    int batadv_fd = -1;
-
-    if (ctl_fd < 0 || nl_fd < 0) {
-        perror("initialization failed");
-        graph_destroy(g);
-        return 1;
+    ctl_fd = socket_listen(LNMGR_SOCKET_PATH);
+    if (ctl_fd < 0) {
+        if (errno == EALREADY)
+            fprintf(stderr, "lnmgrd: another instance is already running; stop it first\n");
+        else if (errno == EADDRINUSE)
+            fprintf(stderr, "lnmgrd: " LNMGR_SOCKET_PATH " is already in use; resolve the conflict first\n");
+        else if (errno == EEXIST)
+            fprintf(stderr, "lnmgrd: " LNMGR_SOCKET_PATH " exists; refusing to remove it\n");
+        else
+            perror("control socket initialization");
+        goto cleanup;
     }
+    nl_fd = signal_netlink_fd();
+    if (nl_fd < 0) {
+        perror("rtnetlink initialization");
+        goto cleanup;
+    }
+    wifi_fd = signal_nl80211_fd();
+    ethtool_fd = signal_ethtool_fd();
 
-    int epfd = epoll_create1(EPOLL_CLOEXEC);
+    epfd = epoll_create1(EPOLL_CLOEXEC);
     if (epfd < 0 ||
         register_source(epfd, &sigpipe[0]) < 0 ||
         register_source(epfd, &nl_fd) < 0 ||
-        (wifi_fd >= 0 && register_source(epfd, &wifi_fd) < 0) ||
-        (ethtool_fd >= 0 && register_source(epfd, &ethtool_fd) < 0) ||
         register_source(epfd, &ctl_fd) < 0) {
         perror("epoll initialization");
-        socket_close(ctl_fd, LNMGR_SOCKET_PATH);
-        signal_netlink_close();
+        goto cleanup;
+    }
+    if (wifi_fd >= 0 && register_source(epfd, &wifi_fd) < 0) {
+        perror("nl80211 epoll registration");
         signal_nl80211_close();
+        wifi_fd = -1;
+    }
+    if (ethtool_fd >= 0 && register_source(epfd, &ethtool_fd) < 0) {
+        perror("ethtool epoll registration");
         signal_ethtool_close();
-        graph_destroy(g);
-        if (epfd >= 0)
-            close(epfd);
-        return 1;
+        ethtool_fd = -1;
     }
     socket_listener_init(epfd, max_listeners);
+
+    exit_status = 0;
+    if (!running)
+        goto cleanup;
 
     /* topology, features, validation already done */
     graph_init_presence(g);
@@ -253,6 +261,8 @@ int main(int argc, char **argv)
 
     /* ---------- initial evaluation (AUTO + config) ---------- */
 
+    if (!running)
+        goto cleanup;
     if (config_valid)
         graph_evaluate(g);
     if (ethtool_fd >= 0)
@@ -265,7 +275,6 @@ int main(int argc, char **argv)
     /* ---------- main event loop ---------- */
     /* Batch size bounds stack use, not the number of registered fds. */
     struct epoll_event events[32];
-    int exit_status = 0;
     while (running) {
         int count = epoll_wait(epfd, events,
                                sizeof(events) / sizeof(events[0]),
@@ -323,13 +332,20 @@ int main(int argc, char **argv)
         }
 
         /* ---------- rtnetlink ---------- */
+        /* A hung-up mandatory source cannot recover by reading it again.
+         * Let the supervisor restart us instead of spinning in epoll. */
+        if (nl_events & EPOLLHUP) {
+            fprintf(stderr, "rtnetlink socket hung up\n");
+            exit_status = 1;
+            break;
+        }
         if (nl_events & EPOLLIN) {
             DPRINTF("epoll nl_fd=%d\n", nl_fd);
             nl_activity = signal_netlink_handle(g, &link_activity);
             changed |= nl_activity;
         }
 
-        if (nl_events & (EPOLLERR | EPOLLHUP)) {
+        if (nl_events & EPOLLERR) {
             DPRINTF("netlink error → resync\n");
             signal_netlink_invalidate(g);
             signal_netlink_sync(g);
@@ -344,13 +360,19 @@ int main(int argc, char **argv)
             signal_nl80211_sync(g);
 
         /* ---------- nl80211 ---------- */
-        if (wifi_events & EPOLLIN)
-            changed |= signal_nl80211_handle(g);
-
-        if (wifi_events & (EPOLLERR | EPOLLHUP)) {
+        if (wifi_events & EPOLLHUP) {
+            signal_nl80211_close();
+            wifi_fd = -1;
             signal_nl80211_invalidate(g);
-            signal_nl80211_sync(g);
             changed = true;
+        } else {
+            if (wifi_events & EPOLLIN)
+                changed |= signal_nl80211_handle(g);
+            if (wifi_events & EPOLLERR) {
+                signal_nl80211_invalidate(g);
+                signal_nl80211_sync(g);
+                changed = true;
+            }
         }
 
         /* ---------- ethtool feature notifications ---------- */
@@ -384,10 +406,14 @@ int main(int argc, char **argv)
             if (batadv_events & (EPOLLIN | EPOLLERR))
                 signal_batadv_handle(g);
         }
-        if (batadv_events || link_activity || nl_activity)
+        if (batadv_events & EPOLLHUP)
+            changed |= signal_batadv_refresh(g);
+        else if (batadv_events || link_activity || nl_activity)
             changed |= batadv_update(epfd, &batadv_fd, g);
 
         /* Resolve kernel events before serving a new WAIT or STATUS. */
+        if (!running)
+            break;
         if (changed || nl_activity) {
             if (config_valid)
                 graph_evaluate(g);
@@ -396,7 +422,7 @@ int main(int argc, char **argv)
         }
 
         /* ---------- pending control requests ---------- */
-        for (int i = 0; i < pending_count; i++) {
+        for (int i = 0; running && i < pending_count; i++) {
             int r = socket_client_event(pending[i].data.ptr, g, pending[i].events);
             if (r == SOCKET_ADDED || r == SOCKET_REPLACED) {
                 /* Preserve one mutation's observation/evaluation boundary
@@ -411,6 +437,8 @@ int main(int argc, char **argv)
             } else if (r == SOCKET_MUTATE) {
                 changed = true;
             }
+            if (!running)
+                break;
             if (changed) {
                 if (config_valid)
                     graph_evaluate(g);
@@ -420,12 +448,20 @@ int main(int argc, char **argv)
         }
 
         /* Accept one connection per batch; read it on its own epoll event. */
+        if (!running)
+            break;
         if (ctl_events & EPOLLIN) {
             int cfd = accept4(ctl_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (cfd >= 0)
                 socket_client_open(cfd);
-            else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
+            else if (errno != EINTR && errno != EAGAIN &&
+                     errno != EWOULDBLOCK && errno != ECONNABORTED) {
+                /* A full fd table (or broken listener) stays readable.
+                 * Exit rather than busy-loop under resource exhaustion. */
                 perror("accept");
+                exit_status = 1;
+                break;
+            }
         }
 
         if (ctl_events & (EPOLLERR | EPOLLHUP)) {
@@ -443,12 +479,15 @@ int main(int argc, char **argv)
     }    
     printf("lnmgrd: shutting down\n");
 
+cleanup:
     socket_close(ctl_fd, LNMGR_SOCKET_PATH);
-    close(epfd);
+    if (epfd >= 0)
+        close(epfd);
     signal_netlink_close();
     signal_nl80211_close();
     signal_ethtool_close();
     signal_batadv_close();
+    close_signals();
     graph_destroy(g);
 
     return exit_status;

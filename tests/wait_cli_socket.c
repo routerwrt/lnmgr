@@ -8,7 +8,7 @@ int __wrap_connect(int fd, const struct sockaddr *addr, socklen_t len);
 
 int __wrap_socket(int domain, int type, int protocol)
 {
-    assert(domain == AF_UNIX && type == SOCK_STREAM && protocol == 0);
+    assert(domain == AF_UNIX && type == (SOCK_STREAM | SOCK_CLOEXEC) && protocol == 0);
     const char *fd = getenv("LNMGR_TEST_FD");
     assert(fd);
     return atoi(fd);
